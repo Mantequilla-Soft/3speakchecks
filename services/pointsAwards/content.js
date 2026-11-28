@@ -89,7 +89,7 @@ async function firstAwards(ctx, { lookup = referralsFor } = {}) {
             const r = refs.get(invitee);
             if (!r || !PAID_SOURCES.has(r.source) || !r.referrer || r.referrer === invitee) continue;
             out.push({ id: `referral:${invitee}`, user: r.referrer, kind: 'referral', ref: invitee });
-            // Both sides are kind 'referral' on the points server; the id tells them apart.
+            // Both sides are kind 'referral' in services/points/awards.js; the id tells them apart.
             out.push({ id: `invited:${invitee}`, user: invitee, kind: 'referral', ref: r.referrer });
         }
     }

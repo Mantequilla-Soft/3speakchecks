@@ -160,6 +160,7 @@ app.use('/', require('./routes/shortsChallenges')); // weekly Shorts challenge +
 app.use('/', require('./routes/publishQuota')); // GET /publish-quota/:owner, the daily publish limit; same ordering rule
 app.use('/', require('./routes/pointsGrant')); // PUT /points/grant (+ /check), the points shop items; same ordering rule
 app.use('/', require('./routes/points'));      // 3Speak Points core: balances, history, transfers, spends, /points/internal/* (POINTS_ENABLED); same ordering rule
+app.use('/', require('./routes/pointsAwards')); // 3Speak Points awards, daily, pwa, streak, quests, events, bell (POINTS_ENABLED); same ordering rule
 app.use('/advertise', advertiseRoutes);   // same reason as above: must precede streamStatsRoutes
 app.use('/advertise', adCampaignRoutes);  // booking + payment, same mount, same ordering rule
 app.use('/advertise', adSelfPromoRoutes); // a creator promoting their OWN video, same mount
@@ -487,9 +488,9 @@ async function startServer() {
     // env (account + posting key); logs "disabled" when credentials aren't set.
     scheduleVerifiedFollow();
 
-    // 3Speak Points awards: last month's #1 of every main leaderboard board and
-    // remixes/reactions, sent to the points server (hangouts) that pays and
-    // mints them. Self-gated on POINTS_AWARD_URL + POINTS_AWARD_SECRET.
+    // 3Speak Points awards: last month's #1 of every main leaderboard board,
+    // remixes/reactions and the other finders, paid in process
+    // (services/points/awards.js). Self-gated on POINTS_ENABLED + POINTS_WRITER.
     schedulePointsAwards();
 
     // Pay-per-listen weekly payout (period ends Sun 00:00 UTC, checked every

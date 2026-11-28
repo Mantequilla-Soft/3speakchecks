@@ -1,7 +1,7 @@
 /**
  * challengewin: the winner of a weekly Shorts challenge (owner 2026-11-28: "the
  * users who are approved in the weekly shorts challenge and have the most unique
- * watch time", 100 points on the points server).
+ * watch time", 100 points in services/points/awards.js).
  *
  *   id    challengewin:<week>          one per week ('2026-W48'), so it pays once
  *   user  the Hive author of the winning entry
