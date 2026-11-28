@@ -261,13 +261,31 @@ describe('hangouts: earn, spend, complete, refund', () => {
         ctx.points.balances.set('fan', 5000);
         const { spendId } = (await post('/points/internal/spend', { user: 'fan', amount: 1000, kind: 'boost', ref: 'room1' }, INTERNAL).expect(201)).body;
         expect((await post('/points/internal/refund', { spendId, reason: 'Stream gone.' }, INTERNAL).expect(200)).body).toEqual({ refunded: true, spendId, balance: 5000 });
-        await post('/points/internal/refund', { spendId }, INTERNAL).expect(200);
+        // A second refund is a no-op, and says so.
+        expect((await post('/points/internal/refund', { spendId }, INTERNAL).expect(200)).body).toEqual({ refunded: true, already: true, spendId, balance: 5000 });
         expect(ctx.points.balances.get('fan')).toBe(5000);
         await post('/points/internal/complete', { spendId }, INTERNAL).expect(409);
         await post('/points/internal/refund', { spendId: 'sp-nope' }, INTERNAL).expect(404);
         await post('/points/internal/refund', {}, INTERNAL).expect(400);
         await tokenStore().insertSpend({ id: 'sp-f', user: 'fan', amount: 1, purpose: { type: 'boost', room: 'r' }, tx: 'f'.repeat(40), signedBy: 'server', status: 'failed', createdAt: 1 });
         expect((await post('/points/internal/refund', { spendId: 'sp-f' }, INTERNAL).expect(409)).body).toMatchObject({ code: 'not_refundable', status: 'failed' });
+    });
+
+    test('a completed live spend is never refunded: its effect played and the supporters were counted', async () => {
+        ctx.points.balances.set('fan', 5000);
+        const { spendId } = (await post('/points/internal/spend', { user: 'fan', amount: 2500, kind: 'boost', ref: 'room1', channel: 'host1' }, INTERNAL).expect(201)).body;
+        await post('/points/internal/complete', { spendId, result: { id: 'ev1' } }, INTERNAL).expect(200);
+        const res = await post('/points/internal/refund', { spendId, reason: 'late' }, INTERNAL).expect(409);
+        expect(res.body).toEqual({ message: 'That spend was completed: its effect played.', code: 'not_refundable', reason: 'completed', status: 'ok' });
+        expect(ctx.points.balances.get('fan')).toBe(2500);
+        expect(ctx.support).toEqual([['fan', 'host1', 2500]]);
+        expect((await tokenStore().getSpend(spendId)).status).toBe('ok');
+        // And the other way round: once refunded, completing it is refused (no supporters).
+        const other = (await post('/points/internal/spend', { user: 'fan', amount: 500, kind: 'boost', ref: 'room1', channel: 'host1' }, INTERNAL).expect(201)).body.spendId;
+        await post('/points/internal/refund', { spendId: other }, INTERNAL).expect(200);
+        expect((await post('/points/internal/complete', { spendId: other, result: {} }, INTERNAL).expect(409)).body).toMatchObject({ code: 'not_paid', status: 'refunded' });
+        expect(ctx.support).toHaveLength(1);
+        expect(ctx.points.balances.get('fan')).toBe(2500);
     });
 
     test('spend checks: the body, too few points, a suspended account, a repeat of a failed spend', async () => {

@@ -308,19 +308,28 @@ internal.post('/complete', writable, async (req, res) => {
     if (typeof b.spendId !== 'string' || b.spendId.length > 64) return bad(res, 'spendId is required');
     const s = await completeLiveSpend(b.spendId, b.result === undefined ? null : b.result);
     if (!s) return res.status(404).json({ message: 'No such spend.' });
-    if (s.status !== 'ok') return res.status(409).json({ message: 'That spend is not paid.', code: 'not_paid', status: s.status });
+    // Not paid, or a refund claimed it first (settled, never completed).
+    if (s.status !== 'ok' || s.completedAt === undefined) {
+        return res.status(409).json({ message: 'That spend is not paid.', code: 'not_paid', status: s.status === 'ok' ? 'refunded' : s.status });
+    }
     return res.json({ completed: true, spendId: s.id });
 });
 
-// The room effect could not happen: the points come back (once).
+// The room effect could not happen: the points come back (once, and never
+// after hangouts completed the spend).
 internal.post('/refund', writable, async (req, res) => {
     const b = plainObject(req.body) || {};
     if (typeof b.spendId !== 'string' || b.spendId.length > 64) return bad(res, 'spendId is required');
     const reason = typeof b.reason === 'string' && b.reason.trim() ? b.reason.trim().slice(0, 300) : undefined;
-    const s = await refundSpend(b.spendId, reason);
-    if (!s) return res.status(404).json({ message: 'No such spend.' });
-    if (s.status !== 'refunded') return res.status(409).json({ message: 'That spend cannot be refunded.', code: 'not_refundable', status: s.status });
-    return res.json({ refunded: true, spendId: s.id, balance: await pointsBalance(s.user) });
+    const r = await refundSpend(b.spendId, reason);
+    if (!r) return res.status(404).json({ message: 'No such spend.' });
+    const { outcome, spend: s } = r;
+    if (outcome === 'completed') {
+        return res.status(409).json({ message: 'That spend was completed: its effect played.', code: 'not_refundable', reason: 'completed', status: s.status });
+    }
+    if (outcome === 'not_refundable') return res.status(409).json({ message: 'That spend cannot be refunded.', code: 'not_refundable', status: s.status });
+    // `already`: refunded before, nothing changed now.
+    return res.json({ refunded: true, ...(outcome === 'already' ? { already: true } : {}), spendId: s.id, balance: await pointsBalance(s.user) });
 });
 
 // A prediction ended: the winners split the pot of its stakes; null gives every stake back.

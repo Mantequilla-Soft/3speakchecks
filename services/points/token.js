@@ -127,11 +127,17 @@ function memoryTokenStore() {
             }
             return out;
         },
-        async settleSpend(id) {
+        async settleSpend(id, { uncompleted = false } = {}) {
             const d = spends.get(id);
-            if (!d || d.settled) return false;
+            if (!d || d.settled || (uncompleted && d.completedAt !== undefined)) return false;
             d.settled = true;
             return true;
+        },
+        async completeSpend(id, patch) {
+            const d = spends.get(id);
+            if (!d || d.status !== 'ok' || d.settled || d.result !== undefined) return null;
+            Object.assign(d, patch);
+            return { ...d };
         },
         async setLivePolls(polls, at) { live = { polls: [...polls], at }; },
         async livePolls() { return live ? { polls: [...live.polls], at: live.at } : null; },
@@ -243,10 +249,19 @@ const mongoTokenStore = {
         }
         return out;
     },
-    async settleSpend(id) {
+    async settleSpend(id, { uncompleted = false } = {}) {
         const c = await collections();
-        if (!c) return fallback.settleSpend(id);
-        return !!(await c.spends.findOneAndUpdate({ id, settled: { $ne: true } }, { $set: { settled: true } }, noId));
+        if (!c) return fallback.settleSpend(id, { uncompleted });
+        const q = { id, settled: { $ne: true }, ...(uncompleted ? { completedAt: { $exists: false } } : {}) };
+        return !!(await c.spends.findOneAndUpdate(q, { $set: { settled: true } }, noId));
+    },
+    async completeSpend(id, patch) {
+        const c = await collections();
+        if (!c) return fallback.completeSpend(id, patch);
+        return c.spends.findOneAndUpdate(
+            { id, status: 'ok', settled: { $ne: true }, result: { $exists: false } },
+            { $set: patch }, { ...noId, returnDocument: 'after' },
+        );
     },
     async setLivePolls(polls, at) {
         const c = await collections();
@@ -631,8 +646,10 @@ async function checkSpend(spend, now = Date.now()) {
     return complete(won);
 }
 
-async function refund(spend, reason) {
-    if (!(await store.settleSpend(spend.id))) return false;
+/** Settle a spend once and give its points back. `uncompleted`: only while
+ *  hangouts has not completed it (its room effect has not played). */
+async function refund(spend, reason, { uncompleted = false } = {}) {
+    if (!(await store.settleSpend(spend.id, { uncompleted }))) return false;
     await store.updateSpend(spend.id, ['ok'], { status: 'refunded', error: reason });
     await applyPointsNow(new Map([[spend.user, spend.amount]]), 'refund', spend.purpose.room);
     return true;
@@ -640,16 +657,26 @@ async function refund(spend, reason) {
 
 /**
  * Give a confirmed spend's points back (POST /points/internal/refund: the live
- * side could not do what was paid for). Once: a spend already settled (a
- * stake paid out, an earlier refund) is returned unchanged. Null: no such
- * spend. A transfer is never refunded (the points are the receiver's).
+ * side could not do what was paid for). Null: no such spend. Otherwise
+ * { outcome, spend }:
+ *   refunded        the points are back now
+ *   already         it was refunded before (nothing changed this time)
+ *   completed       hangouts completed it: its room effect played, so it is
+ *                   never refunded (the supporters were counted too)
+ *   not_refundable  any other state (failed, pending, a stake paid out, a transfer)
+ * The claim is atomic with completeLiveSpend: exactly one of the two wins.
  */
 async function refundSpend(spendId, reason = 'It could not happen any more.') {
     const spend = await store.getSpend(spendId);
     if (!spend) return null;
-    if (spend.status !== 'ok' || spend.purpose.type === 'transfer') return spend;
-    await refund(spend, reason);
-    return store.getSpend(spendId);
+    if (spend.status === 'refunded') return { outcome: 'already', spend };
+    if (spend.completedAt !== undefined) return { outcome: 'completed', spend };
+    if (spend.status !== 'ok' || spend.purpose.type === 'transfer') return { outcome: 'not_refundable', spend };
+    if (await refund(spend, reason, { uncompleted: true })) return { outcome: 'refunded', spend: await store.getSpend(spendId) };
+    // Lost a race: completed or settled a moment ago.
+    const now = (await store.getSpend(spendId)) ?? spend;
+    if (now.status === 'refunded') return { outcome: 'already', spend: now };
+    return { outcome: now.completedAt !== undefined ? 'completed' : 'not_refundable', spend: now };
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -774,7 +801,8 @@ async function completeLiveSpend(spendId, result) {
     const spend = await store.getSpend(spendId);
     if (!spend) return null;
     if (spend.status !== 'ok' || spend.result !== undefined) return spend;
-    const done = await store.updateSpend(spendId, ['ok'], { result: result ?? null, completedAt: Date.now() });
+    // Never once a refund has claimed it (settled): exactly one of the two wins.
+    const done = await store.completeSpend(spendId, { result: result ?? null, completedAt: Date.now() });
     if (done && done.channel && done.purpose.type !== 'transfer') {
         await recordSupport(done.user, done.channel, done.amount).catch(() => undefined);
     }
@@ -786,7 +814,7 @@ async function completeLiveSpend(spendId, result) {
 async function refundUnfinishedLive(now = Date.now()) {
     let n = 0;
     for (const s of await store.unfinishedLive(now - LIVE_COMPLETE_MS, 100)) {
-        if (await refund(s, 'The stream did not take it.')) n += 1;
+        if (await refund(s, 'The stream did not take it.', { uncompleted: true })) n += 1;
     }
     return n;
 }

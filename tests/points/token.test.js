@@ -382,8 +382,10 @@ describe('the checker additions', () => {
         expect(res.spend).toMatchObject({ status: 'ok', offchain: true, tx: `mongo:${res.spend.id}`, live: true, clientId: 'ls-1', channel: 'host1' });
         expect(ledger.rows.at(-1)).toMatchObject({ user: 'alice', delta: -1200, kind: 'spend', ref: 'r1' });
         expect(magi.calls).toEqual([]);
-        expect((await refundSpend(res.spend.id, 'Stream gone.')).status).toBe('refunded');
-        expect((await refundSpend(res.spend.id, 'again')).status).toBe('refunded');
+        const first = await refundSpend(res.spend.id, 'Stream gone.');
+        expect(first.outcome).toBe('refunded');
+        expect(first.spend.status).toBe('refunded');
+        expect((await refundSpend(res.spend.id, 'again')).outcome).toBe('already');
         expect(await points.get('alice')).toBe(POINTS_START + 500);
         expect(await refundSpend('sp-nope')).toBeNull();
         await expect(spendNow('alice', 100_000, { type: 'gift', room: 'r1' })).rejects.toMatchObject({ code: 'insufficient' });
@@ -424,6 +426,41 @@ describe('the checker additions', () => {
         expect(await completeLiveSpend('sp-none', {})).toBeNull();
     });
 
+    test('refund and completion exclude each other: whichever comes first wins, the other changes nothing', async () => {
+        setTokenEnabled(false);
+        const a = await spendNow('alice', 300, { type: 'boost', room: 'r1' }, { doc: { live: true, channel: 'host1' } });
+        await completeLiveSpend(a.spend.id, { id: 'ev' });
+        expect(await refundSpend(a.spend.id, 'too late')).toMatchObject({ outcome: 'completed', spend: { status: 'ok' } });
+        expect(await points.get('alice')).toBe(POINTS_START - 300);
+        expect(support).toEqual([['alice', 'host1', 300]]);
+        // A completion that lands after a refund claimed the spend is refused.
+        const b = await spendNow('alice', 100, { type: 'boost', room: 'r1' }, { doc: { live: true, channel: 'host1' } });
+        expect(await token.settleSpend(b.spend.id)).toBe(true); // a refund's claim, mid-way
+        expect(await token.completeSpend(b.spend.id, { result: {}, completedAt: 1 })).toBeNull();
+        const after = await completeLiveSpend(b.spend.id, {});
+        expect(after.completedAt).toBeUndefined();
+        expect(support).toHaveLength(1);
+        // A refund that finds it completed a moment ago (after its read) refuses too.
+        const c = await spendNow('alice', 50, { type: 'boost', room: 'r1' }, { doc: { live: true } });
+        const stale = await token.getSpend(c.spend.id);
+        await completeLiveSpend(c.spend.id, {});
+        jest.spyOn(token, 'getSpend').mockResolvedValueOnce(stale);
+        expect((await refundSpend(c.spend.id)).outcome).toBe('completed');
+        expect(await token.settleSpend(c.spend.id, { uncompleted: true })).toBe(false);
+        // ...or refunded by someone else meanwhile: already.
+        const d = await spendNow('alice', 20, { type: 'boost', room: 'r1' }, { doc: { live: true } });
+        const staleD = await token.getSpend(d.spend.id);
+        expect((await refundSpend(d.spend.id)).outcome).toBe('refunded');
+        jest.spyOn(token, 'getSpend').mockResolvedValueOnce(staleD);
+        expect((await refundSpend(d.spend.id)).outcome).toBe('already');
+        // Not settled by a refund, not completed, but not ok: not refundable.
+        const e = await spendNow('alice', 10, { type: 'boost', room: 'r1' }, { doc: { live: true } });
+        const staleE = await token.getSpend(e.spend.id);
+        await token.settleSpend(e.spend.id); // a stake payout, say
+        jest.spyOn(token, 'getSpend').mockResolvedValueOnce(staleE);
+        expect((await refundSpend(e.spend.id)).outcome).toBe('not_refundable');
+    });
+
     test('a live spend nobody completed comes back after 10 minutes; completed ones stay', async () => {
         setTokenEnabled(false);
         const a = await spendNow('alice', 100, { type: 'boost', room: 'r1' }, { doc: { live: true } });
@@ -447,7 +484,7 @@ describe('the checker additions', () => {
     test('a transfer is never refunded by id', async () => {
         magi.balances.set('hive:alice', 5000);
         const res = await spendOnChain('alice', 10, { type: 'transfer', room: 'bob', to: 'bob' }, { waitMs: 0 });
-        expect((await refundSpend(res.spend.id)).status).toBe('ok');
+        expect(await refundSpend(res.spend.id)).toMatchObject({ outcome: 'not_refundable', spend: { status: 'ok' } });
     });
 
     test('startPointsToken registers the writer timers', () => {
@@ -488,6 +525,11 @@ describe('the Mongo token store', () => {
         expect(await s.settleSpend('sp-1')).toBe(false);
         await s.insertSpend({ ...spend, id: 'sp-4', tx: 'c'.repeat(40), clientId: undefined, status: 'ok' });
         expect(await s.settleSpend('sp-4')).toBe(true);
+        await s.insertSpend({ ...spend, id: 'sp-5', tx: 'd'.repeat(40), clientId: undefined, status: 'ok' });
+        expect((await s.completeSpend('sp-5', { result: { ok: 1 }, completedAt: 9 })).completedAt).toBe(9);
+        expect(await s.completeSpend('sp-5', { result: {}, completedAt: 10 })).toBeNull(); // once
+        expect(await s.settleSpend('sp-5', { uncompleted: true })).toBe(false);
+        expect(await s.completeSpend('sp-4', { result: {}, completedAt: 1 })).toBeNull(); // settled first
 
         await s.saveBatch({ id: 'm-1', rows: [['hive:alice', '5', 'w']], users: ['alice'], ledgerIds: [], total: 5, status: 'new', tries: 0, createdAt: 1 });
         expect((await s.openBatch()).id).toBe('m-1');
