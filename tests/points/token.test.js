@@ -22,7 +22,8 @@ const {
     completeLiveSpend, refundUnfinishedLive, setLivePolls, tokenInfo, burnOp, spendStatus, checkSpend, startPointsToken,
 } = T;
 
-const INTERVAL = 60 * 60_000;
+// POINTS_MINT_INTERVAL_MIN's default: once a day.
+const INTERVAL = 1440 * 60_000;
 let magi;
 let points;
 let ledger;
@@ -189,6 +190,33 @@ describe('minting', () => {
         expect(magi.calls).toHaveLength(0);
     });
 
+    test('a mint request (a spend that needed unminted points) mints within 2 minutes, then is cleared', async () => {
+        magi.grants.add('hive:alice');
+        magi.grants.add('hive:bob');
+        const t0 = Date.now();
+        await earn('alice', 10);
+        await mintTick(t0);
+        await mintTick(t0 + 1000);
+        expect(magi.calls).toHaveLength(1);
+        await earn('alice', 40, 'tag');
+        await earn('bob', 7, 'chat');
+        // No request: the next regular mint is a day away.
+        await mintTick(t0 + 10 * 60_000);
+        expect(magi.calls).toHaveLength(1);
+        await token.requestMint('alice');
+        await mintTick(t0 + 11 * 60_000);
+        expect(magi.calls).toHaveLength(2);
+        // Everyone's pending earnings ride along in that batch, not only alice's.
+        expect(magi.calls[1].payload.to).toEqual([['hive:alice', '40', 'tg'], ['hive:bob', '7', 'c']]);
+        expect(await token.mintRequests()).toEqual([]);
+        // A request with nothing left to mint is cleared without a batch.
+        await mintTick(t0 + 12 * 60_000);
+        await token.requestMint('alice');
+        await mintTick(t0 + 14 * 60_000);
+        expect(magi.calls).toHaveLength(2);
+        expect(await token.mintRequests()).toEqual([]);
+    });
+
     test('a grant request with no earnings gets its own row', async () => {
         await token.requestGrant('carol');
         const b = await buildMintBatch({ room: 50_000 });
@@ -226,8 +254,19 @@ describe('spending: burn first, then grant', () => {
         expect(err).toBeInstanceOf(PointsSpendError);
         expect(err.code).toBe('insufficient');
         expect(err.extra).toEqual({ onChain: 0, unminted: 300 + POINTS_START });
+        expect(err.message).toMatch(/arrive in a minute or two/);
         expect(magi.calls).toHaveLength(0);
         expect(await token.grantRequests()).toEqual(['alice']);
+        // Its unminted earnings are asked for at once too.
+        expect(await token.mintRequests()).toEqual(['alice']);
+    });
+
+    test('enough on chain: no mint request', async () => {
+        magi.balances.set('hive:alice', 5000);
+        magi.grants.add('hive:alice');
+        await earn('alice', 300);
+        await spendOnChain('alice', 2500, purpose, { waitMs: 0 });
+        expect(await token.mintRequests()).toEqual([]);
     });
 
     test('Magi unreachable: 503', async () => {
@@ -541,6 +580,15 @@ describe('the Mongo token store', () => {
         await s.requestGrant('bob');
         await s.clearGrantRequests(['alice']);
         await s.clearGrantRequests([]);
+        expect(await s.grantRequests()).toEqual(['bob']);
+        expect(await s.mintRequests()).toEqual([]);
+        await s.requestMint('alice');
+        await s.requestMint('carol');
+        await s.requestMint('alice');
+        await s.clearMintRequests(['alice']);
+        await s.clearMintRequests([]);
+        expect(await s.mintRequests()).toEqual(['carol']);
+        // Its own row, apart from the grant requests.
         expect(await s.grantRequests()).toEqual(['bob']);
         expect(await s.livePolls()).toBeNull();
         await s.setLivePolls(['p1'], 1000);

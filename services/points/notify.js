@@ -7,15 +7,14 @@
  * Built from the points-ledger rows with a positive delta (earnings, awards,
  * quests, incoming transfers and tips, refunds); spends never appear.
  *
- *   quiet kinds   the small trickles (QUIET_KINDS): summed into ONE item per
- *                 UTC day, kind `activity`, id `activity:<YYYY-MM-DD>`, with
- *                 a `kinds` breakdown
+ *   hidden kinds  the small trickles and routine actions (HIDDEN_KINDS): no
+ *                 item at all, only the points history shows them
  *   transfer      one item per incoming transfer (id: the ledger row's),
  *                 `from` the sender
  *   the rest      one item per kind and UTC day (id `<kind>:<YYYY-MM-DD>`),
  *                 `count` rows; `ref` when it is a single row
  *
- * An item: { id, kind, points, count, kinds?, from?, ref?, at } (`at` ISO, the
+ * An item: { id, kind, points, count, from?, ref?, at } (`at` ISO, the
  * newest row in the item).
  */
 
@@ -42,21 +41,9 @@ const ACCOUNT_RE = /^[a-z][a-z0-9.-]{2,15}$/;
  *  newest first, `at` in ms (all of them; the caller cuts). */
 function buildNotifications(groups) {
     const out = [];
-    const days = new Map();
     for (const g of groups) {
         if (HIDDEN_KINDS.has(g.kind)) continue;
-        if (QUIET_KINDS.has(g.kind)) {
-            let a = days.get(g.day);
-            if (!a) {
-                a = { id: `activity:${g.day}`, kind: 'activity', points: 0, count: 0, kinds: {}, at: 0 };
-                days.set(g.day, a);
-                out.push(a);
-            }
-            a.points += g.points;
-            a.count += g.count;
-            a.kinds[g.kind] = (a.kinds[g.kind] || 0) + g.points;
-            a.at = Math.max(a.at, g.at);
-        } else if (g.kind === 'transfer') {
+        if (g.kind === 'transfer') {
             out.push({
                 id: g.id || `transfer:${g.day}:${g.at}`, kind: 'transfer', points: g.points, count: g.count,
                 ...(g.ref && ACCOUNT_RE.test(g.ref) ? { from: g.ref } : {}), at: g.at,
