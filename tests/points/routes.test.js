@@ -325,6 +325,26 @@ describe('hangouts: earn, spend, complete, refund', () => {
         expect(ctx.ledger.rows.filter((r) => r.id.startsWith('ap:poll:p6'))).toEqual([]);
     });
 
+    test('a spend\'s raw state for hangouts: never completes it, only for its own user', async () => {
+        ctx.points.balances.set('fan', 5000);
+        const { spendId } = (await post('/points/internal/spend', { user: 'fan', amount: 100, kind: 'boost', ref: 'room1', channel: 'host1' }, INTERNAL).expect(201)).body;
+        const url = `/points/internal/spends/${spendId}?user=fan`;
+        expect((await get(url, INTERNAL).expect(200)).body).toEqual({ id: spendId, status: 'ok', user: 'fan', amount: 100, type: 'boost', completed: false });
+        expect((await get(url, INTERNAL).expect(200)).body.completed).toBe(false); // reading twice changes nothing
+        expect(ctx.support).toEqual([]);
+        expect((await tokenStore().getSpend(spendId)).result).toBeUndefined();
+        await post('/points/internal/complete', { spendId, result: { id: 'ev' } }, INTERNAL).expect(200);
+        expect((await get(url, INTERNAL).expect(200)).body.completed).toBe(true);
+        expect((await get(`/points/internal/spends/${spendId}?user=alice`, INTERNAL).expect(404)).body).toEqual({ message: 'No such spend.', code: 'not_found' });
+        await get('/points/internal/spends/sp-nope?user=fan', INTERNAL).expect(404);
+        await get(`/points/internal/spends/${spendId}`, INTERNAL).expect(400);
+        await get(`/points/internal/spends/${'x'.repeat(70)}?user=fan`, INTERNAL).expect(400);
+        await get(url, { 'x-points-internal': 'wrong' }).expect(401);
+        const out = await spendNow('fan', 10, { type: 'boost', room: 'r' }, { doc: { live: true } });
+        await post('/points/internal/refund', { spendId: out.spend.id, reason: 'Gone.' }, INTERNAL).expect(200);
+        expect((await get(`/points/internal/spends/${out.spend.id}?user=fan`, INTERNAL).expect(200)).body).toMatchObject({ status: 'refunded', message: 'Gone.' });
+    });
+
     test('balance and member reads', async () => {
         expect((await get('/points/internal/balance?user=fan', INTERNAL).expect(200)).body).toEqual({ user: 'fan', balance: POINTS_START, expiresAt: null });
         setTokenEnabled(true);

@@ -21,6 +21,7 @@
  *   POST /points/internal/settle          a prediction ended
  *   POST /points/internal/apply           points moved by the live side (token off predictions)
  *   POST /points/internal/polls-live      the running predictions (orphan stakes)
+ *   GET  /points/internal/spends/:id      ?user= a spend's raw state (never completes it)
  *   GET  /points/internal/balance         ?user=
  *   GET  /points/internal/member          ?channel=&user=
  *
@@ -368,6 +369,21 @@ internal.post('/polls-live', writable, async (req, res) => {
     }
     await setLivePolls(polls);
     return res.json({ ok: true, polls: polls.length });
+});
+
+// A spend's raw state for hangouts' follower (it never completes anything):
+// sent, ok, failed, refunded, unknown; `completed` once hangouts completed a live spend.
+internal.get('/spends/:id', async (req, res) => {
+    const user = pointsAccount(req.query.user);
+    if (!user) return bad(res, 'user must be a Hive account');
+    if (req.params.id.length > 64) return bad(res, 'id is too long');
+    const s = await tokenStore().getSpend(req.params.id);
+    noStore(res);
+    if (!s || s.user !== user) return res.status(404).json({ message: 'No such spend.', code: 'not_found' });
+    return res.json({
+        id: s.id, status: s.status, user: s.user, amount: s.amount, type: s.purpose.type,
+        completed: s.result !== undefined, ...(s.error ? { message: s.error } : {}),
+    });
 });
 
 internal.get('/balance', async (req, res) => {
