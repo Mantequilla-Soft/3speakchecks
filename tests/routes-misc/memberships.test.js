@@ -453,3 +453,52 @@ describe('one-time unlock of a single post', () => {
     });
   });
 });
+
+describe('GET /memberships/purchases', () => {
+  const purchasesOf = (q) => request(app).get('/memberships/purchases').query(q);
+  beforeEach(async () => {
+    await db().collection('paid-posts').insertOne({ videoId: 'asset01', author: 'alice', permlink: 'my-hive-post', channel: 'alice', offerId: 30, asset: 'hbd', price: 1 });
+    await db().collection('post-purchases').insertMany([
+      { videoId: 'asset01', buyer: 'walkin', channel: 'alice', offerId: 30, trxId: 't1', at: ago(DAY) },
+      { videoId: 'gone01', buyer: 'walkin', channel: 'erin', offerId: 40, trxId: 't2', at: ago(2 * DAY) },
+      { videoId: 'asset01', buyer: 'other', channel: 'alice', offerId: 30, trxId: 't3', at: ago(DAY) },
+    ]);
+    await db().collection('playlist-purchases').insertOne({ playlistId: 'playlist-0001', buyer: 'walkin', channel: 'alice', offerId: 20, trxId: 't4', at: ago(3 * DAY) });
+  });
+
+  test('everything the user bought once, newest first, never cached', async () => {
+    const res = await purchasesOf({ user: 'walkin' }).expect(200);
+    expect(res.headers['cache-control']).toBe('no-store');
+    expect(res.body).toEqual({
+      success: true,
+      user: 'walkin',
+      posts: [
+        { videoId: 'asset01', author: 'alice', permlink: 'my-hive-post', channel: 'alice', at: ago(DAY).toISOString() },
+        // a post whose price row is gone still shows as bought
+        { videoId: 'gone01', author: 'erin', permlink: null, channel: 'erin', at: ago(2 * DAY).toISOString() },
+      ],
+      playlists: [{ playlistId: 'playlist-0001', channel: 'alice', at: ago(3 * DAY).toISOString() }],
+    });
+  });
+
+  test('for one channel only', async () => {
+    const res = await purchasesOf({ user: 'walkin', channel: 'erin' }).expect(200);
+    expect(res.body.posts.map((p) => p.videoId)).toEqual(['gone01']);
+    expect(res.body.playlists).toEqual([]);
+  });
+
+  test('nothing bought is empty lists; a bad user or channel is a 400', async () => {
+    expect((await purchasesOf({ user: 'zed' }).expect(200)).body).toEqual({ success: true, user: 'zed', posts: [], playlists: [] });
+    await purchasesOf({}).expect(400);
+    await purchasesOf({ user: 'walkin', channel: 'X!' }).expect(400);
+  });
+
+  test('a 404 while memberships are off', async () => {
+    process.env.MEMBERSHIPS_ENABLED = 'false';
+    try {
+      await purchasesOf({ user: 'walkin' }).expect(404);
+    } finally {
+      process.env.MEMBERSHIPS_ENABLED = 'true';
+    }
+  });
+});

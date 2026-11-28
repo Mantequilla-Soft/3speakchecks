@@ -9,6 +9,7 @@
  *   GET /memberships/by/:user                       channels `user` is a member of
  *   GET /memberships/events?since=<iso>             new members, for the live room alert
  *   GET /memberships/entitled?user=&channel=&video=&playlist=   for the gate
+ *   GET /memberships/purchases?user=[&channel=]     posts and playlists `user` bought (no-store)
  *   GET /memberships/posts/:author/:permlink        a members-only post's one-time unlock price
  *   GET /memberships/:channel                       the channel's settings (no member list)
  *   GET /memberships/:channel/members?limit=        the members wall (only with perks.wall)
@@ -198,6 +199,44 @@ router.get('/memberships/entitled', async (req, res) => {
         }
     }
     return res.json({ success: true, allowed: false, via: null });
+});
+
+// ─── GET /memberships/purchases ─────────────────────────────────────────────
+// What `user` bought once (posts, playlists), optionally for one channel. Hangouts
+// reads it to refuse a second payment; the frontend shows "Bought". Declared
+// before /memberships/:channel, which would otherwise take 'purchases'.
+router.get('/memberships/purchases', async (req, res) => {
+    const user = channelParam(req.query.user);
+    if (!user) return res.status(400).json({ success: false, error: 'user required' });
+    const q = { buyer: user };
+    if (req.query.channel) {
+        const channel = channelParam(req.query.channel);
+        if (!channel) return res.status(400).json({ success: false, error: 'invalid channel' });
+        q.channel = channel;
+    }
+    const db = getDb();
+    const [postRows, playlistRows] = await Promise.all([
+        db.collection(M.POST_PURCHASES).find(q, { projection: { _id: 0, videoId: 1, channel: 1, at: 1 } }).sort({ at: -1 }).limit(1000).toArray(),
+        db.collection(M.PURCHASES).find(q, { projection: { _id: 0, playlistId: 1, channel: 1, at: 1 } }).sort({ at: -1 }).limit(1000).toArray(),
+    ]);
+    const posts = postRows.length
+        ? await db.collection(M.PAID_POSTS).find({ videoId: { $in: postRows.map((r) => r.videoId) } },
+            { projection: { _id: 0, videoId: 1, author: 1, permlink: 1 } }).toArray()
+        : [];
+    const byVideo = new Map(posts.map((p) => [p.videoId, p]));
+    res.set('Cache-Control', 'no-store');
+    return res.json({
+        success: true,
+        user,
+        posts: postRows.map((r) => ({
+            videoId: r.videoId,
+            author: byVideo.get(r.videoId)?.author || r.channel,
+            permlink: byVideo.get(r.videoId)?.permlink || null,
+            channel: r.channel,
+            at: r.at,
+        })),
+        playlists: playlistRows.map((r) => ({ playlistId: r.playlistId, channel: r.channel, at: r.at })),
+    });
 });
 
 // ─── GET /memberships/posts/:author/:permlink ───────────────────────────────
