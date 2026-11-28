@@ -133,6 +133,12 @@ const OWNED = [
   { coll: 'points-follower-base', field: '_id', scope: 'points' },
   { coll: 'points-cosmetics', field: 'user', scope: 'points' },
   { coll: 'stream-extra', field: 'user', scope: 'points' },
+  // Shop extras that are no record of value themselves (the orders that paid for
+  // them are kept below): monthly support totals, streak freeze days, and the
+  // bounties (challenge text) the account started in a stream.
+  { coll: 'points-support', field: 'user', scope: 'points' },
+  { coll: 'points-streak-freezes', field: 'user', scope: 'points' },
+  { coll: 'points-bounties', field: 'createdBy', scope: 'points' },
   // Channel memberships (utils/memberships.js): channels the account is a member
   // of, paid playlists and posts it bought, and for its own channel the membership
   // settings, paid playlists and one-time post prices it set up. The payments themselves are on Magi. A creator's
@@ -166,8 +172,7 @@ const EXPORT_ONLY = [
   { coll: 'points-spends', field: 'user', scope: 'points' },
   { coll: 'points-awards', field: 'user', scope: 'points' },
   { coll: 'points-shop-orders', field: 'user', scope: 'points' },
-  { coll: 'points-support', field: 'user', scope: 'points' },
-  { coll: 'points-streak-freezes', field: 'user', scope: 'points' },
+  { coll: 'points-shop-orders', field: 'target', scope: 'points' },
   { coll: 'audio_length_grants', field: 'user', scope: 'points' },
   { coll: 'publish_slot_grants', field: 'owner', scope: 'points' },
   { coll: 'story_extensions', field: 'user', scope: 'points' },
