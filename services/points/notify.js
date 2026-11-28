@@ -24,6 +24,12 @@ const ledger = () => require('./ledger');
 
 /** Earned a little at a time; never an item of their own. */
 const QUIET_KINDS = new Set(['watch', 'chat', 'stream', 'login', 'vodtime', 'listen', 'first5']);
+/**
+ * Not in the bell at all (owner 2026-11-28: "lets not create notification rows
+ * for the frequent user activity like watching or tagging"): the quiet kinds
+ * and the user's own routine actions. They stay in the points history.
+ */
+const HIDDEN_KINDS = new Set([...QUIET_KINDS, 'tag', 'pollvote', 'finish']);
 const NOTIFY_WINDOW_DAYS = 30;
 const NOTIFY_LIMIT_DEFAULT = 30;
 const NOTIFY_LIMIT_MAX = 50;
@@ -38,6 +44,7 @@ function buildNotifications(groups) {
     const out = [];
     const days = new Map();
     for (const g of groups) {
+        if (HIDDEN_KINDS.has(g.kind)) continue;
         if (QUIET_KINDS.has(g.kind)) {
             let a = days.get(g.day);
             if (!a) {
@@ -72,5 +79,5 @@ async function pointsNotifications(user, limit = NOTIFY_LIMIT_DEFAULT, now = Dat
 }
 
 module.exports = {
-    QUIET_KINDS, NOTIFY_WINDOW_DAYS, NOTIFY_LIMIT_DEFAULT, NOTIFY_LIMIT_MAX, buildNotifications, pointsNotifications,
+    QUIET_KINDS, HIDDEN_KINDS, NOTIFY_WINDOW_DAYS, NOTIFY_LIMIT_DEFAULT, NOTIFY_LIMIT_MAX, buildNotifications, pointsNotifications,
 };
