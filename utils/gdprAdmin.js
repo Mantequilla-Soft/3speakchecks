@@ -161,6 +161,7 @@ const EXPORT_ONLY = [
   { coll: 'supports', field: 'tipper', scope: 'payments' },
   { coll: 'supports', field: 'author', scope: 'payments' },
   { coll: 'promotion_payments', field: 'from', scope: 'payments' },
+  { coll: 'promotion_payments', field: 'user', scope: 'payments' },
   { coll: 'ad_payments', field: 'from', scope: 'payments' },
   { coll: 'stream-boosts', field: 'sender', scope: 'payments' },
   { coll: 'stream-boosts', field: 'host', scope: 'payments' },

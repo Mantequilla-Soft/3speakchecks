@@ -5,17 +5,9 @@ const { validateApiKey } = require('../utils/middleware');
 const { asText } = require('../utils/input');
 const { hiveRpcBatch } = require('../utils/hive');
 const { PROMOTION_ACCOUNT, COST_PER_24H_PROMOTION_HBD, MAX_PROMOTION_DAYS } = require('../utils/config');
-const { DAY_MS, existingUntilMs, promotionEligibility } = require('../utils/promoted');
+const { existingUntilMs, promotionEligibility } = require('../utils/promoted');
+const { ensurePaymentIndex, creditPromotion, bookPointsPromotion, isoOrNull } = require('../utils/promoteCredit');
 const { pointsSecret, pointsSecretOk } = require('../utils/pointsSecret');
-
-// Unique index on trx_id makes payment dedup atomic (race/replay safe). Ensured
-// once per process, lazily, the first time a claim runs.
-let paymentIndexEnsured = false;
-async function ensurePaymentIndex(coll) {
-    if (paymentIndexEnsured) return;
-    try { await coll.createIndex({ trx_id: 1 }, { unique: true }); } catch (_) { /* already exists */ }
-    paymentIndexEnsured = true;
-}
 
 // HBD per HIVE from the on-chain median price feed. Used to value HIVE payments.
 async function getHbdPerHive() {
@@ -34,31 +26,6 @@ function parseAsset(str) {
     return { amount: parseFloat(amount) || 0, symbol: (symbol || '').toUpperCase() };
 }
 
-// Credit a promotion, shared by every way to pay: extend promotedUntil on the
-// embed and legacy rows from max(now, existing) by `addedDays`, capped at
-// MAX_PROMOTION_DAYS from now. The payment rows were reserved first; if the write
-// fails they are released again so the (real) payment isn't lost on a transient
-// DB error, and the error is rethrown. Returns the new promotedUntil Date.
-async function creditPromotion(db, { embedDoc, videoDoc, addedDays, trxIds }) {
-    const now = Date.now();
-    const base = Math.max(now, existingUntilMs(embedDoc, videoDoc));
-    const cap = now + MAX_PROMOTION_DAYS * DAY_MS;
-    const promotedUntilDate = new Date(Math.min(base + addedDays * DAY_MS, cap));
-    try {
-        if (embedDoc) {
-            await db.collection('embed-video').updateOne({ _id: embedDoc._id }, { $set: { promotedUntil: promotedUntilDate } });
-        }
-        if (videoDoc) {
-            await db.collection('videos').updateOne({ _id: videoDoc._id }, { $set: { promotedUntil: promotedUntilDate } });
-        }
-    } catch (creditErr) {
-        await db.collection('promotion_payments').deleteMany({ trx_id: { $in: trxIds } }).catch(() => {});
-        throw creditErr;
-    }
-    return promotedUntilDate;
-}
-
-const isoOrNull = (ms) => (ms ? new Date(ms).toISOString() : null);
 
 // Public: cost / recipient / current price so the frontend can show the price
 // and build the transfer. No auth — it's just public config + a chain read.
@@ -238,60 +205,16 @@ router.put('/promote/points', async (req, res) => {
         return res.status(401).json({ success: false, error: 'Unauthorized' });
     }
 
-    const db = getDb();
     try {
         const body = req.body || {};
-        const author = asText(body.author);
-        const permlink = asText(body.permlink);
-        const spendId = asText(body.spendId);
-        const user = asText(body.user);
         const days = typeof body.days === 'string' && body.days.trim() ? Number(body.days) : body.days;
-        // What was paid, for the ledger only: the price lives on the points server.
+        // What was paid, for the ledger only: the price lives with the points.
         const points = [body.points, body.amount].find((v) => typeof v === 'number' && Number.isFinite(v));
-        if (!author || !permlink || !spendId || spendId.length > 64 || !Number.isInteger(days) || days < 1) {
-            return res.status(400).json({
-                success: false, code: 'invalid', error: 'Invalid request',
-                message: 'author, permlink, days (whole number >= 1) and spendId (up to 64 characters) are required',
-            });
-        }
-
-        const paymentsCollection = db.collection('promotion_payments');
-        await ensurePaymentIndex(paymentsCollection);
-        const trxId = `points:${spendId}`;
-
-        // A retry of a spend that was already credited must still answer success,
-        // even though the cap may leave no room for it now.
-        const already = async () => {
-            const { untilMs } = await promotionEligibility(db, author, permlink);
-            return res.json({ success: true, alreadyCredited: true, promotedUntil: isoOrNull(untilMs) });
-        };
-        if (await paymentsCollection.findOne({ trx_id: trxId }, { projection: { _id: 1 } })) return already();
-
-        const { embedDoc, videoDoc, reason, maxDays } = await promotionEligibility(db, author, permlink);
-        if (reason === 'not_found') {
-            return res.status(404).json({ success: false, code: 'not_found', error: 'Video not found' });
-        }
-        if (reason) {
-            return res.status(409).json({ success: false, code: 'ineligible', reason, error: 'Video can not be promoted' });
-        }
-        if (days > maxDays) {
-            return res.status(409).json({ success: false, code: 'too_long', maxDays, error: 'Promotion too long' });
-        }
-
-        try {
-            await paymentsCollection.insertOne({
-                trx_id: trxId, author, permlink, method: 'points', user, days,
-                ...(points !== undefined ? { points } : {}),
-                processedAt: new Date(),
-            });
-        } catch (e) {
-            if (e?.code !== 11000) throw e;
-            return already(); // a concurrent request with the same spendId won the race
-        }
-
-        const promotedUntilDate = await creditPromotion(db, { embedDoc, videoDoc, addedDays: days, trxIds: [trxId] });
-        console.log(`Promotion credited for ${author}/${permlink}: +${days}d (points, spend ${spendId}) → ${promotedUntilDate.toISOString()}`);
-        res.json({ success: true, promotedUntil: promotedUntilDate.toISOString(), addedDays: days });
+        const out = await bookPointsPromotion(getDb(), {
+            author: asText(body.author), permlink: asText(body.permlink), spendId: asText(body.spendId),
+            user: asText(body.user), days, points,
+        });
+        res.status(out.status).json(out.body);
     } catch (error) {
         console.error('Error crediting points promotion:', error);
         res.status(500).json({ success: false, error: 'Internal server error' });
