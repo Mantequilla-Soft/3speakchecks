@@ -50,6 +50,9 @@ withDb(async (db) => {
     for (const [coll, n] of Object.entries(res.breakdown)) {
       console.log(`  ${coll.padEnd(22)} ${String(n).padStart(6)} row(s) ${DRY ? 'would be' : ''} deleted`);
     }
+    for (const [coll, n] of Object.entries(res.kept || {})) {
+      console.log(`  ${coll.padEnd(22)} ${String(n).padStart(6)} row(s) kept (payment, points, standing or safety record)`);
+    }
     console.log(`\n  ${res.total} row(s) ${DRY ? 'would be' : ''} purged. Suppression-listed: ${res.suppressed}`);
     console.log(`  ${res.note}`);
     return undefined;

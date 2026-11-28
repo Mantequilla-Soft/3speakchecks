@@ -41,21 +41,31 @@ const TYPES = new Set(['export', 'delete']);
  * reach, including ours. That distinction is the whole honesty of this feature.
  */
 const DATA_SCOPE = [
-  { key: 'videos', label: 'Video records', detail: 'Uploads, titles, descriptions, thumbnails and encoding metadata.', onChain: true },
+  { key: 'videos', label: 'Video and audio records', detail: 'Uploads, audio and podcast episodes, scheduled posts, titles, descriptions, thumbnails, sounds and encoding metadata.', onChain: true },
+  { key: 'profile', label: 'Profile copy', detail: 'Our copy of your Hive profile: name, picture, about text and links.', onChain: true },
   { key: 'playlists', label: 'Playlists', detail: 'Playlists you created and the videos in them.', onChain: false },
   { key: 'reshares', label: 'Reshares', detail: 'Videos you reshared.', onChain: true },
   { key: 'viewer-tags', label: 'Viewer tags', detail: 'Topic labels you applied to videos when voting.', onChain: true },
-  { key: 'watch_history', label: 'Watch history', detail: 'Which videos you watched, if you left watch history enabled.', onChain: false },
-  { key: 'user-filters', label: 'Feed preferences', detail: 'Creators and videos you hid, and your selected interests.', onChain: false },
+  { key: 'watch_history', label: 'Watch history', detail: 'Which videos you watched and where you stopped, if you left watch history enabled, and the short-lived playback sessions while you were signed in.', onChain: false },
+  { key: 'rewards', label: 'Viewer and listener rewards', detail: 'Whether you turned on viewer or listener rewards, and the watching and listening tied to your name because you did.', onChain: false },
+  { key: 'user-filters', label: 'Feed preferences', detail: 'Creators, videos and Snaps you hid, and your selected interests.', onChain: false },
+  { key: 'recommendations', label: 'Recommendation profile', detail: 'The topics and creators your feeds learned you like from what you watched.', onChain: false },
   { key: 'announcement_replies', label: 'Announcement replies', detail: 'What you wrote back to an announcement popup on 3Speak.', onChain: false },
   { key: 'push', label: 'Browser notifications', detail: 'The browsers you turned notifications on in, and which notifications you chose.', onChain: false },
-  { key: 'social', label: 'Notification levels, poll votes and collabs', detail: 'Which creators you set to Highlights or Off, how you voted in polls, and collab invites you sent or answered.', onChain: false },
+  { key: 'social', label: 'Notification levels, poll votes and collabs', detail: 'Which creators you set to Highlights or Off, how you voted in polls, collab invites you sent or answered, and the badges you follow.', onChain: false },
   { key: 'podcasts', label: 'Podcasts', detail: 'Outside podcasts you follow and how far you listened to their episodes.', onChain: false },
   { key: 'curation_votes', label: 'Votes cast on 3Speak', detail: 'Which posts you upvoted while signed in on 3Speak, for your Curation page.', onChain: false },
   { key: 'comment_inbox', label: 'Comment inbox', detail: 'Which comments on your content you marked done in your comment inbox.', onChain: false },
-  { key: 'premieres', label: 'Premieres', detail: 'Messages you wrote in a premiere chat, the premieres you asked to be reminded of and your front row seats.', onChain: false },
-  { key: 'points_shop', label: '3Speak Points purchases', detail: 'What you bought with 3Speak Points that 3Speak fulfils: extra publish slots, longer Stories, frozen Story days, home spotlights and faster encoding.', onChain: false },
-  { key: 'subscriptions', label: 'Subscription records', detail: 'Your 3Speak Pro subscription and payment records, if any.', onChain: true },
+  { key: 'premieres', label: 'Premieres', detail: 'Messages you wrote in a premiere chat and the premieres you asked to be reminded of.', onChain: false },
+  { key: 'streams', label: 'Live streams', detail: 'Your stream templates, studio overlays, stream keys, scheduled hangouts, stream stats and polls, and recent live chat messages.', onChain: false },
+  { key: 'creator_settings', label: 'Channel settings', detail: 'Your ad choices, donation addresses, API keys, channel page layout and spotlight page.', onChain: false },
+  { key: 'tools', label: 'Automations and imports', detail: 'Automations you set up and the channels or feeds you imported from.', onChain: false },
+  { key: 'linked_accounts', label: 'Linked social accounts', detail: 'Other social accounts you verified as yours on 3Speak.', onChain: false },
+  { key: 'legacy_account', label: 'Old 3Speak sign-in', detail: 'The email address and login records of the old 3Speak account sign-in, if you had one, and the channels you followed there.', onChain: false },
+  { key: 'feedback', label: 'Feedback and reports', detail: 'Ratings and feedback you sent us, with any screenshots. Reports you filed about videos or accounts are kept for safety, and are included in your export.', onChain: false },
+  { key: 'points', label: '3Speak Points', detail: 'Your points balance and history, what you bought with points, and the watching and listening counted for points if you turned rewards on. The balance, its history and purchases are kept as records of value, and are included in your export.', onChain: false },
+  { key: 'subscriptions', label: 'Pro and account standing', detail: 'Your 3Speak Pro status, upload limits and account standing. Kept after a deletion request so a limited account cannot simply start over, and included in your export. Pro payments themselves are on Hive.', onChain: true },
+  { key: 'payments', label: 'Payments and payouts', detail: 'Payouts we sent you, tips, boosts and promotions you paid for, and advertiser records. Kept as accounting records, and included in your export.', onChain: true },
 ];
 
 // GET /gdpr-request/scope — what we hold. Drives the explainer in the settings UI.
