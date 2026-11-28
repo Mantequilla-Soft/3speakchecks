@@ -38,6 +38,7 @@ const {
     actOnRequest, audioGrants, channelSupporters, cosmeticsCatalog, cosmeticsOf, equipCosmetics,
     listRequests, spotlightState, supporterBadges, topSupporters, SUPPORTER_MIN,
 } = require('../services/points/shopAccount');
+require('../services/points/commerce'); // the writer's timers
 
 const router = express.Router();
 
