@@ -159,6 +159,7 @@ app.use('/', require('./routes/boosts'));      // GET /boosts/:author/:permlink,
 app.use('/', require('./routes/shortsChallenges')); // weekly Shorts challenge + team review (admin); same ordering rule
 app.use('/', require('./routes/publishQuota')); // GET /publish-quota/:owner, the daily publish limit; same ordering rule
 app.use('/', require('./routes/pointsGrant')); // PUT /points/grant (+ /check), the points shop items; same ordering rule
+app.use('/', require('./routes/points'));      // 3Speak Points core: balances, history, transfers, spends, /points/internal/* (POINTS_ENABLED); same ordering rule
 app.use('/advertise', advertiseRoutes);   // same reason as above: must precede streamStatsRoutes
 app.use('/advertise', adCampaignRoutes);  // booking + payment, same mount, same ordering rule
 app.use('/advertise', adSelfPromoRoutes); // a creator promoting their OWN video, same mount
@@ -177,6 +178,9 @@ app.use('/', require('./routes/polls'));   // poll votes on community snaps (one
 app.use('/', require('./routes/collabs')); // collab post invites (accept / decline); same ordering rule
 app.use('/', require('./routes/notify'));  // per-creator notification levels + the bell's "went live" feed; same ordering rule
 app.use('/', require('./routes/memberships')); // channel memberships (MEMBERSHIPS_ENABLED); same ordering rule
+// GET /points/:channel (older clients): AFTER every other points router, its
+// parameter would shadow GET /points/<word>; still before the streamStats gate.
+app.use('/', require('./routes/pointsChannel'));
 app.use('/', streamStatsRoutes);
 
 // Last: any error a route did not answer itself becomes a JSON 500.
@@ -238,6 +242,14 @@ async function startServer() {
     // checker's own copy daily. EVERY instance, replicas too: each box reads its own
     // file, and without one the ad gate fails open. Fetch-only, writes no shared data.
     require('./services/ipRanges').start();
+
+    // 3Speak Points (POINTS_ENABLED): routes answer on every instance; the timers
+    // (mint queue, chain log, spend follower...) run only where POINTS_WRITER=true,
+    // a choice of its own so Helsinki and the US never both run them.
+    if (require('./services/points/config').pointsEnabled()) {
+        require('./services/points/core').startPointsCore();
+        if (!require('./services/points/timers').startPointsTimers()) console.log('[Points] not the points writer: routes only');
+    }
 
     // ── Shared jobs: ONE instance only. Everything below writes shared data, moves
     // money or broadcasts to Hive (payouts, scheduled posts, follows, syncs, scans),
