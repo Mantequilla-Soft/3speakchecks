@@ -502,3 +502,33 @@ describe('GET /memberships/purchases', () => {
     }
   });
 });
+
+describe('GET /memberships/channels (the collect keeper)', () => {
+  test('every enabled channel with its subscription offers, by name; disabled ones left out', async () => {
+    await db().collection('channel-membership-settings').insertMany([
+      { channel: 'zara', enabled: true, offers: [{ offerId: 50, asset: 'hive', intervals: [{ interval: 'monthly', price: 1 }] }] },
+      { channel: 'mute', enabled: false, offers: [{ offerId: 60, asset: 'hbd', intervals: [] }] },
+      { channel: 'bare', enabled: true },
+    ]);
+    await db().collection('paid-posts').insertOne({ videoId: 'asset01', author: 'alice', channel: 'alice', offerId: 30, asset: 'hbd', price: 1 });
+    const res = await request(app).get('/memberships/channels').expect(200);
+    expect(res.headers['cache-control']).toBe('public, max-age=60');
+    expect(res.body).toEqual({
+      success: true,
+      channels: [
+        { channel: 'alice', offers: [{ offerId: 10, asset: 'hbd' }, { offerId: 11, asset: TOKEN }] },
+        { channel: 'bare', offers: [] },
+        { channel: 'zara', offers: [{ offerId: 50, asset: 'hive' }] },
+      ],
+    });
+  });
+
+  test('a 404 while memberships are off', async () => {
+    process.env.MEMBERSHIPS_ENABLED = 'false';
+    try {
+      await request(app).get('/memberships/channels').expect(404);
+    } finally {
+      process.env.MEMBERSHIPS_ENABLED = 'true';
+    }
+  });
+});

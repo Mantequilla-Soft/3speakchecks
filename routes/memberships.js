@@ -9,6 +9,7 @@
  *   GET /memberships/by/:user                       channels `user` is a member of
  *   GET /memberships/events?since=<iso>             new members, for the live room alert
  *   GET /memberships/entitled?user=&channel=&video=&playlist=   for the gate
+ *   GET /memberships/channels                       enabled channels + their offers (collect keeper)
  *   GET /memberships/purchases?user=[&channel=]     posts and playlists `user` bought (no-store)
  *   GET /memberships/posts/:author/:permlink        a members-only post's one-time unlock price
  *   GET /memberships/:channel                       the channel's settings (no member list)
@@ -199,6 +200,24 @@ router.get('/memberships/entitled', async (req, res) => {
         }
     }
     return res.json({ success: true, allowed: false, via: null });
+});
+
+// ─── GET /memberships/channels ──────────────────────────────────────────────
+// Every channel with memberships switched on and the subscription offers it
+// lists, for the hangouts collect keeper. Public: each channel's settings are
+// public at /memberships/:channel already. One-time offers (paid posts and
+// playlists) are left out, they need no collect.
+router.get('/memberships/channels', async (_req, res) => {
+    const rows = await getDb().collection(M.SETTINGS)
+        .find({ enabled: true }, { projection: { _id: 0, channel: 1, offers: 1 } })
+        .sort({ channel: 1 }).limit(5000).toArray();
+    publicCache(res);
+    return res.json({
+        success: true,
+        channels: rows
+            .filter((r) => typeof r.channel === 'string')
+            .map((r) => ({ channel: r.channel, offers: (r.offers || []).map((o) => ({ offerId: o.offerId, asset: o.asset })) })),
+    });
 });
 
 // ─── GET /memberships/purchases ─────────────────────────────────────────────
