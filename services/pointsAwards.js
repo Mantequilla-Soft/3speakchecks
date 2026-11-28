@@ -57,6 +57,12 @@ const { dayStartMs } = require('./pointsAwards/common');
 /** Points on and this instance is the one writer (services/points/config.js), read per call. */
 const finderOn = () => require('./points/config').pointsWriter();
 const INTERVAL_MIN = Math.max(5, parseFloat(process.env.POINTS_AWARD_INTERVAL_MIN || '60'));
+// The quick finders (an action a user just took: a tag, a reply, a tip, a remix,
+// a challenge entry, a first post, a community join) run every minute, so the
+// points show right after it; the heavy ones (boards, followers, watching) stay
+// on INTERVAL_MIN. Nothing here touches Magi: minting has its own queue.
+const FAST_INTERVAL_MIN = Math.max(1, parseFloat(process.env.POINTS_AWARD_FAST_INTERVAL_MIN || '1'));
+const FAST_KINDS = new Set(['remix', 'first', 'challenge', 'remixed', 'tip', 'tag', 'reply', 'community']);
 const FIRST_RUN_MS = Math.max(0, parseFloat(process.env.POINTS_AWARD_FIRST_RUN_MIN || '9')) * 60 * 1000;
 const REMIX_WINDOW_HOURS = 72;
 const LOG = 'points-award-log';
@@ -183,6 +189,9 @@ const FINDERS = [
     ['followers', hive.followerAwards],
 ];
 
+const FAST_FINDERS = FINDERS.filter(([label]) => FAST_KINDS.has(label));
+const SLOW_FINDERS = FINDERS.filter(([label]) => !FAST_KINDS.has(label));
+
 /** Every finder's awards, one id once; a finder that throws is logged and left out. */
 async function findAwards(ctx, finders = FINDERS) {
     const seen = new Set();
@@ -271,16 +280,28 @@ function schedule() {
         console.log('[pointsAwards] disabled: set POINTS_ENABLED=true and POINTS_WRITER=true (on one instance only) to enable.');
         return;
     }
-    console.log(`[pointsAwards] scheduled every ${INTERVAL_MIN}min, paid in process, first run in ${FIRST_RUN_MS / 60000}min`);
-    const tick = () => {
-        const db = getDb();
-        ensureIndexes(db)
-            .then(() => runPointsAwards({ db }))
-            .catch((err) => console.error('[pointsAwards] run failed:', err && err.message));
+    console.log(`[pointsAwards] scheduled every ${INTERVAL_MIN}min (quick ones every ${FAST_INTERVAL_MIN}min), paid in process, first run in ${FIRST_RUN_MS / 60000}min`);
+    // One run per group at a time: a tick while the last run of that group is
+    // still going is skipped, never stacked.
+    const ticker = (finders) => {
+        let running = false;
+        return () => {
+            if (running) return;
+            running = true;
+            const db = getDb();
+            ensureIndexes(db)
+                .then(() => runPointsAwards({ db, finders }))
+                .catch((err) => console.error('[pointsAwards] run failed:', err && err.message))
+                .finally(() => { running = false; });
+        };
     };
+    const slow = ticker(SLOW_FINDERS);
+    const fast = ticker(FAST_FINDERS);
     setTimeout(() => {
-        tick();
-        setInterval(tick, INTERVAL_MIN * 60 * 1000).unref?.();
+        slow();
+        fast();
+        setInterval(slow, INTERVAL_MIN * 60 * 1000).unref?.();
+        setInterval(fast, FAST_INTERVAL_MIN * 60 * 1000).unref?.();
     }, FIRST_RUN_MS).unref?.();
 
     // Named watch and listen sessions into points-activity, never overlapping itself.
@@ -304,5 +325,5 @@ function schedule() {
 
 module.exports = {
     schedule, runPointsAwards, monthlyWinners, remixAwards, previousMonth, launchDate, withoutBlocked, findAwards,
-    RANK_METRICS, FINDERS, finderOn,
+    RANK_METRICS, FINDERS, FAST_FINDERS, SLOW_FINDERS, FAST_KINDS, finderOn,
 };
