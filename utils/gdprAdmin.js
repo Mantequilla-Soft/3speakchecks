@@ -133,6 +133,9 @@ const OWNED = [
   { coll: 'points-follower-base', field: '_id', scope: 'points' },
   { coll: 'points-cosmetics', field: 'user', scope: 'points' },
   { coll: 'stream-extra', field: 'user', scope: 'points' },
+  // An account waiting for its 3SP welcome grant (services/points/token.js): a
+  // name inside the shared `grant-requests` row; delete takes it out of the list.
+  { coll: 'points-token', field: 'users', scope: 'points', pull: true },
   // Channel memberships (utils/memberships.js): channels the account is a member
   // of, paid playlists and posts it bought, and for its own channel the membership
   // settings, paid playlists and one-time post prices it set up. The payments themselves are on Magi. A creator's
@@ -164,6 +167,8 @@ const EXPORT_ONLY = [
   { coll: 'points', field: 'user', scope: 'points' },
   { coll: 'points-ledger', field: 'user', scope: 'points' },
   { coll: 'points-spends', field: 'user', scope: 'points' },
+  // 3SP mint batches that minted to the account (services/points/token.js `users`).
+  { coll: 'points-mint', field: 'users', scope: 'points' },
   { coll: 'points-awards', field: 'user', scope: 'points' },
   { coll: 'points-shop-orders', field: 'user', scope: 'points' },
   { coll: 'points-support', field: 'user', scope: 'points' },
