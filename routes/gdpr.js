@@ -52,7 +52,7 @@ const DATA_SCOPE = [
   { key: 'recommendations', label: 'Recommendation profile', detail: 'The topics and creators your feeds learned you like from what you watched.', onChain: false },
   { key: 'announcement_replies', label: 'Announcement replies', detail: 'What you wrote back to an announcement popup on 3Speak.', onChain: false },
   { key: 'push', label: 'Browser notifications', detail: 'The browsers you turned notifications on in, and which notifications you chose.', onChain: false },
-  { key: 'social', label: 'Notification levels, poll votes and collabs', detail: 'Which creators you set to Highlights or Off, how you voted in polls, collab invites you sent or answered, and the badges you follow.', onChain: false },
+  { key: 'social', label: 'Notification levels, poll votes and collabs', detail: 'Which creators you set to Highlights or Off, up to when you have seen each section of the notification bell (only the dates, not what you opened), how you voted in polls, collab invites you sent or answered, and the badges you follow.', onChain: false },
   { key: 'podcasts', label: 'Podcasts', detail: 'Outside podcasts you follow and how far you listened to their episodes.', onChain: false },
   { key: 'curation_votes', label: 'Votes cast on 3Speak', detail: 'Which posts you upvoted while signed in on 3Speak, for your Curation page.', onChain: false },
   { key: 'comment_inbox', label: 'Comment inbox', detail: 'Which comments on your content you marked done in your comment inbox.', onChain: false },

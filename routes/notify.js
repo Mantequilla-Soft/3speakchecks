@@ -8,8 +8,12 @@
  *        -> { creator, level }                                 level: all | highlights | off
  *   POST /notify/feed    { user, signature, timestamp, limit? }
  *        -> { notifications: [Notification] }
+ *   POST /notify/seen/get { user, signature, timestamp }
+ *        -> { sections: { stories, podcasts, checker, points } }   ISO or null each
+ *   POST /notify/seen    { user, signature, timestamp, sections: { <name>: <iso> } }
+ *        -> { sections: { ... all four } }   each moves forward only, never past now
  *
- * All three take the session vouch (utils/progressVouch.js): who someone muted is
+ * All of them take the session vouch (utils/progressVouch.js): who someone muted is
  * theirs to know, and the feed is personal.
  *
  * The feed holds what Hive has no notification for, newest first. One shape for
@@ -24,7 +28,7 @@
  *     url:       in-app path to open
  *     thumbnail: https URL or null
  *     at:        ISO date the notification is dated (unseen = newer than the
- *                client's own "seen until", kept in the browser)
+ *                account's "seen until" for the section, POST /notify/seen)
  *     ...type-specific fields: live (boolean, still on air) for 'live';
  *        author, permlink for 'collab_invite'
  *   }
@@ -38,6 +42,7 @@ const { getFollowingList } = require('../utils/hive');
 const { LEVELS, getLevels, setLevel, levelOf, levelAllows } = require('../utils/notifyLevels');
 const { eventsForHosts, isLiveNow } = require('../services/liveNotify');
 const { LIVE_NOTIFY_FEED_HOURS } = require('../utils/config');
+const { parseSections, getSeen, markSeen } = require('../utils/notifySeen');
 
 const router = express.Router();
 const CREATOR_RE = /^~?[a-z0-9][a-z0-9.-]{1,31}$/;
@@ -119,6 +124,26 @@ router.post('/notify/feed', express.json({ limit: '2kb' }), async (req, res) => 
     .sort((a, b2) => (a.at < b2.at ? 1 : a.at > b2.at ? -1 : 0))
     .slice(0, limit);
   res.json({ success: true, notifications });
+});
+
+// The bell's "seen until" per section (utils/notifySeen.js). Only the four dates
+// are stored, never which item was opened.
+router.post('/notify/seen/get', express.json({ limit: '2kb' }), async (req, res) => {
+  const user = await proveProgressUser(req.body || {});
+  if (!user) return res.status(401).json({ success: false, error: 'Invalid signature' });
+  res.set('Cache-Control', 'no-store');
+  res.json({ success: true, sections: await getSeen(user) });
+});
+
+router.post('/notify/seen', express.json({ limit: '2kb' }), async (req, res) => {
+  const b = req.body || {};
+  const user = await proveProgressUser(b);
+  if (!user) return res.status(401).json({ success: false, error: 'Invalid signature' });
+  res.set('Cache-Control', 'no-store');
+  const { error, dates, ...detail } = parseSections(b.sections);
+  if (error) return res.status(400).json({ success: false, error, ...detail });
+  if (tooMany(`seen:${user}`)) return res.status(429).json({ success: false, error: 'too many updates' });
+  res.json({ success: true, sections: await markSeen(user, dates) });
 });
 
 module.exports = router;

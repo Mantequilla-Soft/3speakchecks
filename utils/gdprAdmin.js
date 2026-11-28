@@ -67,9 +67,11 @@ const OWNED = [
   // account's notification choices (utils/webPush.js).
   { coll: 'push-subscriptions', field: 'username', scope: 'push' },
   { coll: 'push-prefs', field: '_id', scope: 'push' },
-  // Social: per-creator notification levels (utils/notifyLevels.js), poll votes
+  // Social: per-creator notification levels (utils/notifyLevels.js), the bell's
+  // "seen until" per section (utils/notifySeen.js, four dates, no items), poll votes
   // (routes/polls.js), collab invites on both sides (routes/collabs.js), badges followed.
   { coll: 'notify_levels', field: 'user', scope: 'social' },
+  { coll: 'notify-seen', field: '_id', scope: 'social' },
   { coll: 'poll_votes', field: 'voter', scope: 'social' },
   { coll: 'collabs', field: 'collaborator', scope: 'social' },
   { coll: 'collabs', field: 'author', scope: 'social' },
