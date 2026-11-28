@@ -16,6 +16,8 @@
  *     services/pointsAwards/content.js   first, referral + invited, storystreak,
  *                                        challenge, remixed, tip
  *     services/pointsAwards/hive.js      tag, reply, community, followers
+ *     services/pointsAwards/challengeWin.js  challengewin (the weekly Shorts
+ *                                        challenge winner, most unique watch time)
  *   The watch and listen kinds read `points-activity`, which
  *   services/pointsAwards/activity.js fills from the open player and listen
  *   sessions every POINTS_ACTIVITY_SYNC_MIN minutes.
@@ -44,6 +46,7 @@ const { syncActivity, ensureActivityIndexes } = require('./pointsAwards/activity
 const watching = require('./pointsAwards/watching');
 const content = require('./pointsAwards/content');
 const hive = require('./pointsAwards/hive');
+const { challengeWinAwards } = require('./pointsAwards/challengeWin');
 const { dayStartMs } = require('./pointsAwards/common');
 
 const AWARD_URL = (process.env.POINTS_AWARD_URL || '').trim().replace(/\/+$/, '');
@@ -166,6 +169,7 @@ const FINDERS = [
     ['first', (ctx) => content.firstAwards(ctx)],
     ['storystreak', content.storyStreakAwards],
     ['challenge', content.challengeAwards],
+    ['challengewin', challengeWinAwards],
     ['remixed', content.remixedAwards],
     ['tip', content.tipAwards],
     ['tag', hive.tagAwards],

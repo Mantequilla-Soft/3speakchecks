@@ -74,7 +74,7 @@ describe('findAwards', () => {
     test('every kind has a finder', () => {
         expect(svc.FINDERS.map(([label]) => label)).toEqual([
             'rank', 'remix', 'daily', 'finish', 'reach', 'playlist', 'premiere', 'first', 'storystreak',
-            'challenge', 'remixed', 'tip', 'tag', 'reply', 'community', 'followers',
+            'challenge', 'challengewin', 'remixed', 'tip', 'tag', 'reply', 'community', 'followers',
         ]);
     });
 });

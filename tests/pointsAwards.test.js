@@ -23,6 +23,7 @@ const emptyCollection = () => {
         find: () => cursor,
         findOne: async () => null,
         distinct: async () => [],
+        countDocuments: async () => 0,
         aggregate: () => cursor,
         updateOne: async () => ({}),
         bulkWrite: async () => ({}),
