@@ -11,6 +11,8 @@
  *                                contract every 2 minutes
  *   paid-playlists               playlists a creator sells for a one-time offer
  *   playlist-purchases           who bought which paid playlist (lifetime access)
+ *   paid-posts                   members-only posts that can also be unlocked once
+ *   post-purchases               who unlocked which post (lifetime, no membership needed)
  *
  * Env:
  *   MEMBERSHIPS_ENABLED          'true' switches the routes and the sync on (off by default)
@@ -25,12 +27,15 @@ const SETTINGS = 'channel-membership-settings';
 const MEMBERSHIPS = 'channel-memberships';
 const PAID_PLAYLISTS = 'paid-playlists';
 const PURCHASES = 'playlist-purchases';
+const PAID_POSTS = 'paid-posts';
+const POST_PURCHASES = 'post-purchases';
 
 const ACCOUNT_RE = /^[a-z][a-z0-9.-]{2,15}$/;
 const TOKEN_ASSET_RE = /^token:[A-Za-z0-9]{8,80}$/;
 const INTERVAL_RE = /^[a-z]{3,16}$/;
 const COLOR_RE = /^#[0-9a-f]{6}$/;
 const PLAYLIST_ID_RE = /^[a-zA-Z0-9-]{8,64}$/;
+const PERMLINK_RE = /^[a-z0-9-]{1,255}$/;
 
 const PERK_KEYS = ['chatOnly', 'earlyAccess', 'polls', 'stories', 'emotes', 'newMemberAlert', 'wall'];
 const MAX_OFFERS = 10;
@@ -177,6 +182,22 @@ function normalizePaidPlaylist(raw) {
     return { ok: true, value: { playlistId, offerId, asset, price, enabled } };
 }
 
+/** Validate a paid post body ({ permlink, offerId, asset, price, enabled }). */
+function normalizePaidPost(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return fail('post must be an object');
+    const permlink = String(raw.permlink || '');
+    if (!PERMLINK_RE.test(permlink)) return fail('invalid permlink');
+    const enabled = raw.enabled === undefined ? true : raw.enabled;
+    if (typeof enabled !== 'boolean') return fail('enabled must be true or false');
+    const offerId = Number(raw.offerId);
+    if (!Number.isInteger(offerId) || offerId <= 0) return fail('offerId must be a positive integer');
+    const asset = normalizeAsset(raw.asset);
+    if (!asset) return fail("asset must be 'hive', 'hbd' or 'token:<contractId>'");
+    const price = Number(raw.price);
+    if (!Number.isFinite(price) || price <= 0 || price > 1e9) return fail('price must be a positive number');
+    return { ok: true, value: { permlink, offerId, asset, price, enabled } };
+}
+
 /** Settings as the public reads show them: defaults for a channel that never set any. */
 function publicSettings(channel, doc) {
     const d = doc || {};
@@ -230,6 +251,13 @@ const INDEXES = [
     [PURCHASES, { playlistId: 1, buyer: 1 }, { unique: true, partialFilterExpression: { playlistId: str, buyer: str }, name: 'ppu_playlist_buyer_unique' }],
     [PURCHASES, { buyer: 1 }, { name: 'ppu_buyer' }],
     [PURCHASES, { at: -1 }, { name: 'ppu_at' }],
+    [PAID_POSTS, { videoId: 1 }, { unique: true, partialFilterExpression: { videoId: str }, name: 'ppo_video_unique' }],
+    [PAID_POSTS, { offerId: 1 }, { unique: true, partialFilterExpression: { offerId: { $type: 'number' } }, name: 'ppo_offer_unique' }],
+    [PAID_POSTS, { author: 1, permlink: 1 }, { name: 'ppo_author_permlink' }],
+    [PAID_POSTS, { channel: 1 }, { name: 'ppo_channel' }],
+    [POST_PURCHASES, { videoId: 1, buyer: 1 }, { unique: true, partialFilterExpression: { videoId: str, buyer: str }, name: 'pop_video_buyer_unique' }],
+    [POST_PURCHASES, { buyer: 1 }, { name: 'pop_buyer' }],
+    [POST_PURCHASES, { at: -1 }, { name: 'pop_at' }],
 ];
 
 async function ensureMembershipIndexes(db) {
@@ -240,10 +268,10 @@ async function ensureMembershipIndexes(db) {
 }
 
 module.exports = {
-    SETTINGS, MEMBERSHIPS, PAID_PLAYLISTS, PURCHASES,
-    ACCOUNT_RE, PLAYLIST_ID_RE, PERK_KEYS, MAX_SHOP_DISCOUNT, DEFAULT_BADGE_NAME,
+    SETTINGS, MEMBERSHIPS, PAID_PLAYLISTS, PURCHASES, PAID_POSTS, POST_PURCHASES,
+    ACCOUNT_RE, PLAYLIST_ID_RE, PERMLINK_RE, PERK_KEYS, MAX_SHOP_DISCOUNT, DEFAULT_BADGE_NAME,
     membershipsEnabled, requirePro, graceMs, normUser, normalizeAsset,
     monthsBetween, canonicalJson, bodyHash, signedMessage,
-    normalizeSettings, normalizePaidPlaylist, publicSettings,
+    normalizeSettings, normalizePaidPlaylist, normalizePaidPost, publicSettings,
     activeChannelsOf, dropMembersOnly, ensureMembershipIndexes,
 };

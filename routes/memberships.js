@@ -9,15 +9,18 @@
  *   GET /memberships/by/:user                       channels `user` is a member of
  *   GET /memberships/events?since=<iso>             new members, for the live room alert
  *   GET /memberships/entitled?user=&channel=&video=&playlist=   for the gate
+ *   GET /memberships/posts/:author/:permlink        a members-only post's one-time unlock price
  *   GET /memberships/:channel                       the channel's settings (no member list)
  *   GET /memberships/:channel/members?limit=        the members wall (only with perks.wall)
  *
  * Signed writes (the creator, or @threespeak under the posting authority they granted):
  *   PUT /memberships/:channel/settings              { settings, signature, timestamp }
  *   PUT /memberships/:channel/playlists/:playlistId { playlist, signature, timestamp }
+ *   PUT /memberships/:channel/posts/:permlink       { post, signature, timestamp }
  * The signed message is
  *   3speak-memberships|settings|<channel>|<sha256 hex of canonical JSON of settings>|<ts>
  *   3speak-memberships|playlist|<channel>|<sha256 hex of canonical JSON of playlist>|<ts>
+ *   3speak-memberships|post|<channel>|<sha256 hex of canonical JSON of post>|<ts>
  * (canonical JSON: keys sorted at every level, utils/memberships.js canonicalJson).
  */
 const express = require('express');
@@ -168,6 +171,14 @@ router.get('/memberships/entitled', async (req, res) => {
         return res.json({ success: true, allowed: true, via: 'member' });
     }
 
+    // A one-time unlock of this very post (no membership needed).
+    const keys = req.query.video ? await videoKeys(db, channel, req.query.video) : null;
+    if (keys && await db.collection(M.POST_PURCHASES).findOne(
+        { buyer: user, channel, videoId: { $in: [...keys] } }, { projection: { _id: 1 } },
+    )) {
+        return res.json({ success: true, allowed: true, via: 'post' });
+    }
+
     const bought = await db.collection(M.PURCHASES).find({ buyer: user, channel }, { projection: { _id: 0, playlistId: 1 } }).toArray();
     if (bought.length) {
         const ids = new Set(bought.map((b) => b.playlistId));
@@ -178,18 +189,30 @@ router.get('/memberships/entitled', async (req, res) => {
             if (owned) return res.json({ success: true, allowed: true, via: 'playlist' });
         }
         // Or a bought playlist of this channel that holds the video right now.
-        if (req.query.video) {
-            const keys = await videoKeys(db, channel, req.query.video);
-            if (keys) {
-                const hit = await db.collection('playlists').findOne({
-                    _id: { $in: [...ids] }, owner: channel,
-                    items: { $elemMatch: { author: channel, permlink: { $in: [...keys] } } },
-                }, { projection: { _id: 1 } });
-                if (hit) return res.json({ success: true, allowed: true, via: 'playlist' });
-            }
+        if (keys) {
+            const hit = await db.collection('playlists').findOne({
+                _id: { $in: [...ids] }, owner: channel,
+                items: { $elemMatch: { author: channel, permlink: { $in: [...keys] } } },
+            }, { projection: { _id: 1 } });
+            if (hit) return res.json({ success: true, allowed: true, via: 'playlist' });
         }
     }
     return res.json({ success: true, allowed: false, via: null });
+});
+
+// ─── GET /memberships/posts/:author/:permlink ───────────────────────────────
+// `permlink`: the Hive permlink or the embed asset permlink (the gate videoId).
+router.get('/memberships/posts/:author/:permlink', async (req, res) => {
+    const author = channelParam(req.params.author);
+    const permlink = String(req.params.permlink || '');
+    if (!author || !M.PERMLINK_RE.test(permlink)) return res.status(400).json({ success: false, error: 'invalid author or permlink' });
+    const row = await getDb().collection(M.PAID_POSTS).findOne(
+        { author, enabled: { $ne: false }, $or: [{ permlink }, { videoId: permlink }] },
+        { projection: { _id: 0, videoId: 1, permlink: 1, offerId: 1, asset: 1, price: 1 } },
+    );
+    publicCache(res);
+    if (!row) return res.json({ success: true, oneTime: false });
+    return res.json({ success: true, oneTime: true, author, permlink: row.permlink, videoId: row.videoId, offerId: row.offerId, asset: row.asset, price: row.price });
 });
 
 // ─── GET /memberships/:channel ──────────────────────────────────────────────
@@ -261,6 +284,18 @@ async function verifySigned(req, res, kind, channel, payload) {
 
 const jsonSmall = express.json({ limit: '16kb' });
 
+// One one-time offer sells exactly one thing: a playlist or a post.
+async function offerTaken(db, offerId, { playlistId = null, videoId = null } = {}) {
+    const [pl, post] = await Promise.all([
+        db.collection(M.PAID_PLAYLISTS).findOne({ offerId, ...(playlistId ? { playlistId: { $ne: playlistId } } : {}) }, { projection: { _id: 1 } }),
+        db.collection(M.PAID_POSTS).findOne({ offerId, ...(videoId ? { videoId: { $ne: videoId } } : {}) }, { projection: { _id: 1 } }),
+    ]);
+    return !!(pl || post);
+}
+
+const proOk = async (db, channel) => !M.requirePro()
+    || !!(await db.collection('embed-users').findOne({ username: channel, premium: true }, { projection: { _id: 1 } }));
+
 // PUT /memberships/:channel/settings { settings, signature, timestamp }
 router.put('/memberships/:channel/settings', jsonSmall, async (req, res) => {
     if (!ENABLE_MONGO_WRITES) return res.status(503).json({ success: false, error: 'Writes disabled' });
@@ -275,10 +310,7 @@ router.put('/memberships/:channel/settings', jsonSmall, async (req, res) => {
     if (!signer) return undefined;
 
     const db = getDb();
-    if (parsed.value.enabled && M.requirePro()) {
-        const pro = await db.collection('embed-users').findOne({ username: channel, premium: true }, { projection: { _id: 1 } });
-        if (!pro) return res.status(403).json({ success: false, error: 'pro_required' });
-    }
+    if (parsed.value.enabled && !(await proOk(db, channel))) return res.status(403).json({ success: false, error: 'pro_required' });
     const now = new Date();
     await db.collection(M.SETTINGS).updateOne(
         { channel },
@@ -307,8 +339,7 @@ router.put('/memberships/:channel/playlists/:playlistId', jsonSmall, async (req,
     const { playlistId, offerId } = parsed.value;
     const playlist = await db.collection('playlists').findOne({ _id: playlistId }, { projection: { owner: 1 } });
     if (!playlist || playlist.owner !== channel) return res.status(404).json({ success: false, error: 'playlist not found' });
-    const clash = await db.collection(M.PAID_PLAYLISTS).findOne({ offerId, playlistId: { $ne: playlistId } }, { projection: { _id: 1 } });
-    if (clash) return res.status(409).json({ success: false, error: 'offer already sells another playlist' });
+    if (await offerTaken(db, offerId, { playlistId })) return res.status(409).json({ success: false, error: 'offer already sells another playlist or post' });
 
     const now = new Date();
     await db.collection(M.PAID_PLAYLISTS).updateOne(
@@ -317,6 +348,47 @@ router.put('/memberships/:channel/playlists/:playlistId', jsonSmall, async (req,
         { upsert: true },
     );
     return res.json({ success: true, playlist: { ...parsed.value, channel } });
+});
+
+// PUT /memberships/:channel/posts/:permlink { post, signature, timestamp }
+// `permlink` (path and body alike): the post's Hive permlink or its embed asset
+// permlink. Only the post's own author can sell it.
+router.put('/memberships/:channel/posts/:permlink', jsonSmall, async (req, res) => {
+    if (!ENABLE_MONGO_WRITES) return res.status(503).json({ success: false, error: 'Writes disabled' });
+    const channel = channelParam(req.params.channel);
+    if (!channel) return res.status(400).json({ success: false, error: 'invalid channel' });
+    const raw = req.body && req.body.post;
+    const parsed = M.normalizePaidPost(raw);
+    if (!parsed.ok) return res.status(400).json({ success: false, error: parsed.error });
+    if (parsed.value.permlink !== req.params.permlink) {
+        return res.status(400).json({ success: false, error: 'permlink does not match the path' });
+    }
+
+    const signer = await verifySigned(req, res, 'post', channel, raw);
+    if (!signer) return undefined;
+
+    const db = getDb();
+    const { permlink, offerId } = parsed.value;
+    const video = await db.collection('embed-video').findOne(
+        { owner: channel, $or: [{ permlink }, { hive_permlink: permlink }] },
+        { projection: { permlink: 1, hive_permlink: 1 } },
+    );
+    if (!video) return res.status(404).json({ success: false, error: 'post not found' });
+    if (parsed.value.enabled && !(await proOk(db, channel))) return res.status(403).json({ success: false, error: 'pro_required' });
+    const videoId = video.permlink;
+    if (await offerTaken(db, offerId, { videoId })) return res.status(409).json({ success: false, error: 'offer already sells another playlist or post' });
+
+    const now = new Date();
+    const doc = {
+        videoId, author: channel, permlink: video.hive_permlink || permlink, channel,
+        offerId, asset: parsed.value.asset, price: parsed.value.price, enabled: parsed.value.enabled,
+    };
+    await db.collection(M.PAID_POSTS).updateOne(
+        { videoId },
+        { $set: { ...doc, updatedAt: now, updatedBy: signer }, $setOnInsert: { createdAt: now } },
+        { upsert: true },
+    );
+    return res.json({ success: true, post: doc });
 });
 
 module.exports = router;

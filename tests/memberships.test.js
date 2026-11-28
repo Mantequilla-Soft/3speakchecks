@@ -96,3 +96,19 @@ describe('normalizePaidPlaylist', () => {
     expect(M.normalizePaidPlaylist(raw).ok).toBe(false);
   });
 });
+
+describe('normalizePaidPost', () => {
+  test('valid, enabled by default', () => {
+    expect(M.normalizePaidPost({ permlink: 'my-post', offerId: 30, asset: 'HBD', price: 1.5 }))
+      .toEqual({ ok: true, value: { permlink: 'my-post', offerId: 30, asset: 'hbd', price: 1.5, enabled: true } });
+  });
+  test.each([
+    [{ permlink: 'Bad Permlink', offerId: 1, asset: 'hbd', price: 1 }],
+    [{ permlink: 'p', offerId: -1, asset: 'hbd', price: 1 }],
+    [{ permlink: 'p', offerId: 1, asset: 'hbd', price: 'x' }],
+    [{ permlink: 'p', offerId: 1, asset: 'hbd', price: 1, enabled: 1 }],
+    [null],
+  ])('refuses %j', (raw) => {
+    expect(M.normalizePaidPost(raw).ok).toBe(false);
+  });
+});

@@ -232,7 +232,56 @@ describe('indexes (built by connectToMongo while MEMBERSHIPS_ENABLED is on)', ()
     expect(await names('channel-membership-settings')).toEqual(expect.arrayContaining(['cms_channel_unique']));
     expect(await names('paid-playlists')).toEqual(expect.arrayContaining(['pp_playlist_unique', 'pp_channel', 'pp_offer']));
     expect(await names('playlist-purchases')).toEqual(expect.arrayContaining(['ppu_playlist_buyer_unique', 'ppu_buyer', 'ppu_at']));
+    expect(await names('paid-posts')).toEqual(expect.arrayContaining(['ppo_video_unique', 'ppo_offer_unique', 'ppo_author_permlink', 'ppo_channel']));
+    expect(await names('post-purchases')).toEqual(expect.arrayContaining(['pop_video_buyer_unique', 'pop_buyer', 'pop_at']));
     await members().insertOne({ channel: 'alice', member: 'bob' });
     await expect(members().insertOne({ channel: 'alice', member: 'bob' })).rejects.toThrow(/duplicate key/);
+  });
+});
+
+describe('one-time post purchases', () => {
+  beforeEach(async () => {
+    offers.push(offer(30, 'alice', TOKEN, 'one_time'), offer(31, 'mallory', 'hbd', 'one_time'));
+    await db().collection('paid-posts').insertMany([
+      { videoId: 'asset01', author: 'alice', permlink: 'my-post', channel: 'alice', offerId: 30, asset: TOKEN, price: 250 },
+      { videoId: 'asset09', author: 'carol', permlink: 'her-post', channel: 'carol', offerId: 31, asset: 'hbd', price: 1 },
+    ]);
+  });
+  const paid = (who, offerId, n = 1) => ({
+    buyer: `hive:${who}`, offer_id: offerId, provider: offers.find((o) => o.id === offerId).provider,
+    asset: offers.find((o) => o.id === offerId).asset, amount: '250.000', indexer_ts: hasuraTs(ago(HOUR)), indexer_tx_hash: `ptrx${n}`,
+  });
+  const postPurchases = () => db().collection('post-purchases');
+
+  test('a buyer of the author\'s own one-time offer unlocks the post, no membership needed', async () => {
+    onetime = [paid('walkin', 30)];
+    const run = await syncChannelMemberships();
+    expect(run.purchases).toBe(1);
+    expect(await postPurchases().findOne({}, { projection: { _id: 0 } })).toEqual({
+      videoId: 'asset01', buyer: 'walkin', channel: 'alice', offerId: 30, asset: TOKEN, amount: 250, trxId: 'ptrx1', at: ago(HOUR),
+    });
+    expect(await members().countDocuments()).toBe(0);
+  });
+
+  test('an offer provided by someone else unlocks nothing', async () => {
+    onetime = [paid('walkin', 31)];
+    await syncChannelMemberships();
+    expect(await postPurchases().countDocuments()).toBe(0);
+  });
+
+  test('paying twice keeps one row (the first)', async () => {
+    onetime = [paid('walkin', 30, 1), { ...paid('walkin', 30, 2), indexer_ts: hasuraTs(ago(30 * 60 * 1000)) }];
+    await syncChannelMemberships();
+    await syncChannelMemberships();
+    expect(await postPurchases().find().toArray()).toEqual([expect.objectContaining({ trxId: 'ptrx1' })]);
+  });
+
+  test('post and playlist purchases are kept apart', async () => {
+    await db().collection('paid-playlists').insertOne({ playlistId: 'playlist-0001', channel: 'alice', offerId: 20, asset: 'hbd', price: 3 });
+    onetime = [paid('walkin', 30), { ...paid('pat', 20, 2), provider: 'hive:alice' }];
+    const run = await syncChannelMemberships();
+    expect(run.purchases).toBe(2);
+    expect((await postPurchases().find().toArray()).map((r) => r.buyer)).toEqual(['walkin']);
+    expect((await purchases().find().toArray()).map((r) => r.buyer)).toEqual(['pat']);
   });
 });

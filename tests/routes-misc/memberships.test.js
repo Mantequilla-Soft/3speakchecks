@@ -345,3 +345,111 @@ describe('PUT /memberships/:channel/playlists/:playlistId (signed by the creator
     await put(signed(alice, PL, Date.now() - 10 * 60 * 1000)).expect(401);
   });
 });
+
+describe('one-time unlock of a single post', () => {
+  const POST = { permlink: 'my-hive-post', offerId: 30, asset: TOKEN, price: 250 };
+  const signed = (signer, post = POST, ts = Date.now(), channel = 'alice') => ({
+    post, timestamp: ts, signature: signer.sign(M.signedMessage('post', channel, M.bodyHash(post), ts)),
+  });
+  const put = (body, permlink = POST.permlink, channel = 'alice') => request(app).put(`/memberships/${channel}/posts/${permlink}`).send(body);
+  const paidPost = () => db().collection('paid-posts').findOne({ videoId: 'asset01' });
+  beforeEach(async () => {
+    await db().collection('embed-users').insertOne({ username: 'alice', premium: true });
+    await db().collection('embed-video').insertMany([
+      { owner: 'alice', permlink: 'asset01', hive_permlink: 'my-hive-post' },
+      { owner: 'alice', permlink: 'asset02', hive_permlink: 'second-post' },
+      { owner: 'bob', permlink: 'bobasset', hive_permlink: 'bobs-post' },
+    ]);
+  });
+
+  describe('PUT /memberships/:channel/posts/:permlink (signed by the author)', () => {
+    test('the author sets a one-time price, stored under the gate videoId', async () => {
+      const res = await put(signed(alice)).expect(200);
+      expect(res.body.post).toEqual({
+        videoId: 'asset01', author: 'alice', permlink: 'my-hive-post', channel: 'alice', offerId: 30, asset: TOKEN, price: 250, enabled: true,
+      });
+      expect(await paidPost()).toMatchObject({ updatedBy: 'alice', updatedAt: NOW });
+    });
+
+    test('the embed asset permlink works as well, and @threespeak may sign', async () => {
+      const post = { ...POST, permlink: 'asset01' };
+      await put(signed(threespeak, post), 'asset01').expect(200);
+      expect(await paidPost()).toMatchObject({ permlink: 'my-hive-post', updatedBy: 'threespeak' });
+    });
+
+    test('a post of another author is a 404: only the post\'s own author sells it', async () => {
+      const post = { ...POST, permlink: 'bobs-post' };
+      await put(signed(alice, post), 'bobs-post').expect(404);
+      expect(await db().collection('paid-posts').countDocuments()).toBe(0);
+    });
+
+    test('one offer sells one post (and never a playlist as well)', async () => {
+      await put(signed(alice)).expect(200);
+      await put(signed(alice)).expect(200);   // the same post again is an update
+      const second = { ...POST, permlink: 'second-post' };
+      expect((await put(signed(alice, second), 'second-post').expect(409)).body.error).toBe('offer already sells another playlist or post');
+      await db().collection('playlists').insertOne({ _id: 'playlist-0005', owner: 'alice', items: [] });
+      const pl = { playlistId: 'playlist-0005', offerId: 30, asset: 'hbd', price: 3 };
+      const ts = Date.now();
+      await request(app).put('/memberships/alice/playlists/playlist-0005').send({
+        playlist: pl, timestamp: ts, signature: alice.sign(M.signedMessage('playlist', 'alice', M.bodyHash(pl), ts)),
+      }).expect(409);
+    });
+
+    test('pricing a post needs 3Speak Pro; taking it off sale does not', async () => {
+      await db().collection('embed-users').updateOne({ username: 'alice' }, { $set: { premium: false } });
+      expect((await put(signed(alice)).expect(403)).body.error).toBe('pro_required');
+      await put(signed(alice, { ...POST, enabled: false })).expect(200);
+    });
+
+    test.each([
+      ['a stranger', () => signed(mallory)],
+      ['a playlist signature', () => ({ ...signed(alice), signature: alice.sign(M.signedMessage('playlist', 'alice', M.bodyHash(POST), Date.now())) })],
+      ['a signature over another price', () => ({ ...signed(alice), post: { ...POST, price: 1 } })],
+      ['an old signature', () => signed(alice, POST, Date.now() - 10 * 60 * 1000)],
+    ])('%s is a 401', async (_l, body) => {
+      await put(body()).expect(401);
+      expect(await db().collection('paid-posts').countDocuments()).toBe(0);
+    });
+
+    test('the path and the signed body must name the same post; bad fields are a 400', async () => {
+      await put(signed(alice), 'second-post').expect(400);
+      await put(signed(alice, { ...POST, price: 0 })).expect(400);
+      await put(signed(alice, { ...POST, asset: 'eth' })).expect(400);
+    });
+  });
+
+  describe('GET /memberships/posts/:author/:permlink', () => {
+    test('the price, by Hive permlink or by asset permlink', async () => {
+      await put(signed(alice)).expect(200);
+      const want = { success: true, oneTime: true, author: 'alice', permlink: 'my-hive-post', videoId: 'asset01', offerId: 30, asset: TOKEN, price: 250 };
+      expect((await request(app).get('/memberships/posts/alice/my-hive-post').expect(200)).body).toEqual(want);
+      expect((await request(app).get('/memberships/posts/alice/asset01').expect(200)).body).toEqual(want);
+    });
+
+    test('not for sale, off sale, or another author: oneTime false', async () => {
+      expect((await request(app).get('/memberships/posts/alice/second-post').expect(200)).body).toEqual({ success: true, oneTime: false });
+      await put(signed(alice)).expect(200);
+      expect((await request(app).get('/memberships/posts/bob/my-hive-post').expect(200)).body.oneTime).toBe(false);
+      await put(signed(alice, { ...POST, enabled: false })).expect(200);
+      expect((await request(app).get('/memberships/posts/alice/my-hive-post').expect(200)).body.oneTime).toBe(false);
+    });
+  });
+
+  describe('GET /memberships/entitled via post', () => {
+    beforeEach(() => db().collection('post-purchases').insertOne({ videoId: 'asset01', buyer: 'walkin', channel: 'alice', offerId: 30, trxId: 't9', at: ago(DAY) }));
+    const entitled = (q) => request(app).get('/memberships/entitled').query(q);
+
+    test.each([['asset01'], ['my-hive-post'], ['alice/my-hive-post']])('a buyer who is no member watches THAT post (video=%s)', async (video) => {
+      expect((await entitled({ user: 'walkin', channel: 'alice', video }).expect(200)).body).toEqual({ success: true, allowed: true, via: 'post' });
+    });
+
+    test('but no other post of the channel', async () => {
+      expect((await entitled({ user: 'walkin', channel: 'alice', video: 'asset02' }).expect(200)).body).toEqual({ success: true, allowed: false, via: null });
+    });
+
+    test('a member still gets in as a member', async () => {
+      expect((await entitled({ user: 'bob', channel: 'alice', video: 'asset01' }).expect(200)).body.via).toBe('member');
+    });
+  });
+});

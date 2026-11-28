@@ -132,14 +132,16 @@ const OWNED = [
   { coll: 'points-cosmetics', field: 'user', scope: 'points' },
   { coll: 'stream-extra', field: 'user', scope: 'points' },
   // Channel memberships (utils/memberships.js): channels the account is a member
-  // of, paid playlists it bought, and for its own channel the membership settings
-  // and paid playlists it set up. The payments themselves are on Magi. A creator's
+  // of, paid playlists and posts it bought, and for its own channel the membership
+  // settings, paid playlists and one-time post prices it set up. The payments themselves are on Magi. A creator's
   // member list is not in their export or erasure: each row is the MEMBER's (a
   // collection is either OWNED or EXPORT_ONLY, never both, see the gdpr test).
   { coll: 'channel-memberships', field: 'member', scope: 'memberships' },
   { coll: 'playlist-purchases', field: 'buyer', scope: 'memberships' },
   { coll: 'channel-membership-settings', field: 'channel', scope: 'memberships' },
   { coll: 'paid-playlists', field: 'channel', scope: 'memberships' },
+  { coll: 'post-purchases', field: 'buyer', scope: 'memberships' },
+  { coll: 'paid-posts', field: 'channel', scope: 'memberships' },
 ];
 
 // Exported, but KEPT on a deletion request (GDPR Art. 17(3)(b)/(e): records we must

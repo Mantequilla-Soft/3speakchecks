@@ -16,8 +16,9 @@
  *      started/reactivated event (`oki_subs_subscriber_history`) when a member
  *      (re)joins, kept while they stay; months = whole months since then.
  *   5. One row per (channel, member). Rows the run did not see active go inactive.
- *   6. Paid playlist purchases from `oki_subs_onetime_purchases` (the contract's
- *      offer-paid events) for the paid playlists' offers, by provider again.
+ *   6. Paid playlist and paid post purchases from `oki_subs_onetime_purchases`
+ *      (the contract's offer-paid events) for their one-time offers, by provider
+ *      again. A post buyer needs no membership.
  *
  * Accounts on the GDPR suppression list (gdpr-suppressed) are skipped, or the next
  * run would bring back what an erasure removed.
@@ -100,6 +101,51 @@ async function suppressedSet(db, names) {
 }
 
 /**
+ * Offer-paid events for the one-time offers behind paid playlists or paid posts.
+ * `byOffer`: offerId -> [{ channel, [key] }]. A purchase counts only when the
+ * offer's provider is the item's channel. Reads from an hour before the newest
+ * stored purchase; re-reading is harmless (unique per item + buyer).
+ */
+async function syncPurchases(db, { coll, byOffer, key }, providerOf) {
+    const ids = [...byOffer.keys()].filter((id) => providerOf.get(id));
+    if (!ids.length) return 0;
+    const purchases = db.collection(coll);
+    const last = await purchases.find({}, { projection: { at: 1 } }).sort({ at: -1 }).limit(1).toArray();
+    const after = last.length && last[0].at ? new Date(last[0].at.getTime() - PURCHASE_OVERLAP_MS) : new Date(0);
+    const rows = (await hasura(PURCHASES_Q, { ids, after: after.toISOString().slice(0, 19) })).rows || [];
+    const suppressed = await suppressedSet(db, rows.map((r) => stripPrefix(r.buyer)).filter(Boolean));
+    const ops = [];
+    for (const r of rows) {
+        const buyer = stripPrefix(r.buyer);
+        const offerId = Number(r.offer_id);
+        const provider = providerOf.get(offerId);
+        const at = hasuraDate(r.indexer_ts);
+        if (!buyer || !at || suppressed.has(buyer)) continue;
+        if (r.provider && stripPrefix(r.provider) !== provider) continue;
+        for (const item of byOffer.get(offerId) || []) {
+            if (item.channel !== provider) continue;
+            ops.push({
+                updateOne: {
+                    filter: { [key]: item[key], buyer },
+                    update: {
+                        $setOnInsert: {
+                            [key]: item[key], buyer, channel: item.channel, offerId,
+                            asset: M.normalizeAsset(r.asset) || String(r.asset || ''),
+                            amount: Number(r.amount) || 0,
+                            trxId: String(r.indexer_tx_hash || ''), at,
+                        },
+                    },
+                    upsert: true,
+                },
+            });
+        }
+    }
+    if (!ops.length || !ENABLE_MONGO_WRITES) return 0;
+    const w = await purchases.bulkWrite(ops, { ordered: false });
+    return w.upsertedCount || 0;
+}
+
+/**
  * Run one sync pass.
  * @returns {{ channels, active, joined, ended, purchases, errors }}
  */
@@ -109,9 +155,10 @@ async function syncChannelMemberships() {
     const db = getDb();
     const now = new Date();
 
-    const [settings, paid] = await Promise.all([
+    const [settings, paid, paidPosts] = await Promise.all([
         db.collection(M.SETTINGS).find({ enabled: true }, { projection: { channel: 1, offers: 1 } }).toArray(),
         db.collection(M.PAID_PLAYLISTS).find({}, { projection: { playlistId: 1, channel: 1, offerId: 1 } }).toArray(),
+        db.collection(M.PAID_POSTS).find({}, { projection: { videoId: 1, channel: 1, offerId: 1 } }).toArray(),
     ]);
     result.channels = settings.length;
 
@@ -129,7 +176,13 @@ async function syncChannelMemberships() {
         playlistOffers.get(p.offerId).push(p);
     }
 
-    const allIds = [...new Set([...listedBy.keys(), ...playlistOffers.keys()])];
+    const postOffers = new Map(); // offerId -> [{ videoId, channel }]
+    for (const p of paidPosts) {
+        if (!postOffers.has(p.offerId)) postOffers.set(p.offerId, []);
+        postOffers.get(p.offerId).push(p);
+    }
+
+    const allIds = [...new Set([...listedBy.keys(), ...playlistOffers.keys(), ...postOffers.keys()])];
     let offers = [];
     let subs = [];
     let starts = [];
@@ -231,46 +284,15 @@ async function syncChannelMemberships() {
         result.errors++;
     }
 
-    // Paid playlist purchases (lifetime access: rows are never switched off here).
-    const validPlaylistOffers = [...playlistOffers.keys()].filter((id) => providerOf.get(id));
-    if (validPlaylistOffers.length) {
+    // One-time purchases (lifetime access: rows are never switched off here).
+    for (const kind of [
+        { coll: M.PURCHASES, byOffer: playlistOffers, key: 'playlistId' },
+        { coll: M.POST_PURCHASES, byOffer: postOffers, key: 'videoId' },
+    ]) {
         try {
-            const purchases = db.collection(M.PURCHASES);
-            const last = await purchases.find({}, { projection: { at: 1 } }).sort({ at: -1 }).limit(1).toArray();
-            const after = last.length ? new Date(last[0].at.getTime() - PURCHASE_OVERLAP_MS) : new Date(0);
-            const rows = (await hasura(PURCHASES_Q, { ids: validPlaylistOffers, after: after.toISOString().slice(0, 19) })).rows || [];
-            const buyers = await suppressedSet(db, rows.map((r) => stripPrefix(r.buyer)).filter(Boolean));
-            const ops = [];
-            for (const r of rows) {
-                const buyer = stripPrefix(r.buyer);
-                const offerId = Number(r.offer_id);
-                const provider = stripPrefix(r.provider) || providerOf.get(offerId);
-                const at = hasuraDate(r.indexer_ts);
-                if (!buyer || !at || buyers.has(buyer)) continue;
-                for (const p of playlistOffers.get(offerId) || []) {
-                    if (p.channel !== provider || providerOf.get(offerId) !== p.channel) continue;
-                    ops.push({
-                        updateOne: {
-                            filter: { playlistId: p.playlistId, buyer },
-                            update: {
-                                $setOnInsert: {
-                                    playlistId: p.playlistId, buyer, channel: p.channel, offerId,
-                                    asset: M.normalizeAsset(r.asset) || String(r.asset || ''),
-                                    amount: Number(r.amount) || 0,
-                                    trxId: String(r.indexer_tx_hash || ''), at,
-                                },
-                            },
-                            upsert: true,
-                        },
-                    });
-                }
-            }
-            if (ops.length && ENABLE_MONGO_WRITES) {
-                const w = await purchases.bulkWrite(ops, { ordered: false });
-                result.purchases = w.upsertedCount || 0;
-            }
+            result.purchases += await syncPurchases(db, kind, providerOf);
         } catch (err) {
-            console.error('[memberships] purchases sync failed:', err.message);
+            console.error(`[memberships] ${kind.coll} sync failed:`, err.message);
             result.errors++;
         }
     }
