@@ -7,15 +7,14 @@
  * Built from the points-ledger rows with a positive delta (earnings, awards,
  * quests, incoming transfers and tips, refunds); spends never appear.
  *
- *   quiet kinds   the small trickles (QUIET_KINDS): summed into ONE item per
- *                 UTC day, kind `activity`, id `activity:<YYYY-MM-DD>`, with
- *                 a `kinds` breakdown
+ *   hidden kinds  the small trickles and routine actions (HIDDEN_KINDS): no
+ *                 item at all, only the points history shows them
  *   transfer      one item per incoming transfer (id: the ledger row's),
  *                 `from` the sender
  *   the rest      one item per kind and UTC day (id `<kind>:<YYYY-MM-DD>`),
  *                 `count` rows; `ref` when it is a single row
  *
- * An item: { id, kind, points, count, kinds?, from?, ref?, at } (`at` ISO, the
+ * An item: { id, kind, points, count, from?, ref?, at } (`at` ISO, the
  * newest row in the item).
  */
 
@@ -24,6 +23,12 @@ const ledger = () => require('./ledger');
 
 /** Earned a little at a time; never an item of their own. */
 const QUIET_KINDS = new Set(['watch', 'chat', 'stream', 'login', 'vodtime', 'listen', 'first5']);
+/**
+ * Not in the bell at all (owner 2026-11-28: "lets not create notification rows
+ * for the frequent user activity like watching or tagging"): the quiet kinds
+ * and the user's own routine actions. They stay in the points history.
+ */
+const HIDDEN_KINDS = new Set([...QUIET_KINDS, 'tag', 'pollvote', 'finish']);
 const NOTIFY_WINDOW_DAYS = 30;
 const NOTIFY_LIMIT_DEFAULT = 30;
 const NOTIFY_LIMIT_MAX = 50;
@@ -36,20 +41,9 @@ const ACCOUNT_RE = /^[a-z][a-z0-9.-]{2,15}$/;
  *  newest first, `at` in ms (all of them; the caller cuts). */
 function buildNotifications(groups) {
     const out = [];
-    const days = new Map();
     for (const g of groups) {
-        if (QUIET_KINDS.has(g.kind)) {
-            let a = days.get(g.day);
-            if (!a) {
-                a = { id: `activity:${g.day}`, kind: 'activity', points: 0, count: 0, kinds: {}, at: 0 };
-                days.set(g.day, a);
-                out.push(a);
-            }
-            a.points += g.points;
-            a.count += g.count;
-            a.kinds[g.kind] = (a.kinds[g.kind] || 0) + g.points;
-            a.at = Math.max(a.at, g.at);
-        } else if (g.kind === 'transfer') {
+        if (HIDDEN_KINDS.has(g.kind)) continue;
+        if (g.kind === 'transfer') {
             out.push({
                 id: g.id || `transfer:${g.day}:${g.at}`, kind: 'transfer', points: g.points, count: g.count,
                 ...(g.ref && ACCOUNT_RE.test(g.ref) ? { from: g.ref } : {}), at: g.at,
@@ -72,5 +66,5 @@ async function pointsNotifications(user, limit = NOTIFY_LIMIT_DEFAULT, now = Dat
 }
 
 module.exports = {
-    QUIET_KINDS, NOTIFY_WINDOW_DAYS, NOTIFY_LIMIT_DEFAULT, NOTIFY_LIMIT_MAX, buildNotifications, pointsNotifications,
+    QUIET_KINDS, HIDDEN_KINDS, NOTIFY_WINDOW_DAYS, NOTIFY_LIMIT_DEFAULT, NOTIFY_LIMIT_MAX, buildNotifications, pointsNotifications,
 };

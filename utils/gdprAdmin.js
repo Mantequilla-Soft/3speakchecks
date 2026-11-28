@@ -137,8 +137,9 @@ const OWNED = [
   { coll: 'points-award-log', field: 'user', scope: 'points' },
   { coll: 'points-cosmetics', field: 'user', scope: 'points' },
   { coll: 'stream-extra', field: 'user', scope: 'points' },
-  // An account waiting for its 3SP welcome grant (services/points/token.js): a
-  // name inside the shared `grant-requests` row; delete takes it out of the list.
+  // An account waiting for its 3SP welcome grant or for an on-demand mint
+  // (services/points/token.js): a name inside the shared `grant-requests` or
+  // `mint-requests` row; delete takes it out of the list.
   { coll: 'points-token', field: 'users', scope: 'points', pull: true },
   // Hangouts writes these two (same database): earn rows waiting for the checker (TTL 7 days).
   { coll: 'points-earn-outbox', field: 'user', scope: 'points' },

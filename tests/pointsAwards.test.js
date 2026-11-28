@@ -248,9 +248,56 @@ describe('schedule', () => {
         const err = jest.spyOn(console, 'error').mockImplementation(() => {});
         jest.isolateModules(() => { require('../services/pointsAwards').schedule(); });
         await jest.advanceTimersByTimeAsync(9 * 60 * 1000);
-        await jest.advanceTimersByTimeAsync(60 * 60 * 1000);
+        expect(tries).toBe(1);
+        // Tried again on the next tick: the quick group ticks every minute.
+        await jest.advanceTimersByTimeAsync(60 * 1000);
         expect(tries).toBe(2);
         expect(err.mock.calls[0][0]).toMatch(/index setup failed/);
+    });
+
+    test('the quick finders and the heavy ones split FINDERS, each finder in exactly one group', () => {
+        const svc = require('../services/pointsAwards');
+        const fast = svc.FAST_FINDERS.map(([l]) => l);
+        const slow = svc.SLOW_FINDERS.map(([l]) => l);
+        expect(fast).toEqual(['remix', 'first', 'challenge', 'remixed', 'tip', 'tag', 'reply', 'community']);
+        expect(slow).toEqual(['rank', 'daily', 'finish', 'reach', 'playlist', 'premiere', 'storystreak', 'challengewin', 'followers']);
+        expect([...fast, ...slow].sort()).toEqual(svc.FINDERS.map(([l]) => l).sort());
+    });
+
+    test('the quick group runs every minute and the heavy group hourly, each never on top of itself', async () => {
+        jest.useFakeTimers({ now: Date.parse('2026-12-03T12:00:00Z') });
+        const { getDb } = require('../utils/db');
+        getDb.mockReturnValue(fakeDb());
+        jest.spyOn(console, 'log').mockImplementation(() => {});
+        jest.spyOn(console, 'error').mockImplementation(() => {});
+        const runs = { fast: 0, slow: 0 };
+        let release;
+        let slowBusy = true;
+        jest.isolateModules(() => {
+            const svc = require('../services/pointsAwards');
+            const fastLabels = svc.FAST_FINDERS.map(([l]) => l);
+            // Count the groups through the finders each run is handed.
+            svc.FAST_FINDERS.splice(0, svc.FAST_FINDERS.length, ['tag', async () => { runs.fast += 1; return []; }]);
+            svc.SLOW_FINDERS.splice(0, svc.SLOW_FINDERS.length, ['rank', async () => {
+                runs.slow += 1;
+                if (slowBusy) await new Promise((r) => { release = r; });
+                return [];
+            }]);
+            expect(fastLabels).toContain('tag');
+            svc.schedule();
+        });
+        await jest.advanceTimersByTimeAsync(9 * 60 * 1000);
+        expect(runs).toEqual({ fast: 1, slow: 1 });
+        await jest.advanceTimersByTimeAsync(5 * 60 * 1000);
+        expect(runs.fast).toBe(6);
+        // The heavy run is still going an hour later: its next tick is skipped.
+        await jest.advanceTimersByTimeAsync(60 * 60 * 1000);
+        expect(runs.slow).toBe(1);
+        slowBusy = false;
+        release();
+        await jest.advanceTimersByTimeAsync(60 * 60 * 1000);
+        expect(runs.slow).toBe(2);
+        expect(runs.fast).toBe(126);
     });
 
     test('a payer answer without results counts nothing', async () => {

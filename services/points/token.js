@@ -54,7 +54,9 @@ const ORPHAN_STAKE_MAX_AGE_MS = 4 * 60 * 60 * 1000;
  *  confirmed this long ago and never completed is refunded: hangouts lost it. */
 const LIVE_COMPLETE_MS = 10 * 60 * 1000;
 
-const mintIntervalMin = () => envInt('POINTS_MINT_INTERVAL_MIN', 60, 1);
+// Once a day by default (RC is paid per batch and per row); a spend that needs
+// unminted points asks for a mint right away (requestMint).
+const mintIntervalMin = () => envInt('POINTS_MINT_INTERVAL_MIN', 1440, 1);
 
 /*
  * A mint batch: { id, rows: [[`hive:<user>`, amount (string), kind code]], ledgerIds, total,
@@ -82,6 +84,7 @@ function memoryTokenStore() {
     const batches = new Map();
     const spends = new Map();
     const grants = new Set();
+    const mints = new Set();
     let live = null;
     const s = {
         batches, spends, airdrop: false,
@@ -92,6 +95,9 @@ function memoryTokenStore() {
         async grantRequests() { return [...grants]; },
         async requestGrant(user) { grants.add(user); },
         async clearGrantRequests(users) { for (const u of users) grants.delete(u); },
+        async mintRequests() { return [...mints]; },
+        async requestMint(user) { mints.add(user); },
+        async clearMintRequests(users) { for (const u of users) mints.delete(u); },
         async insertSpend(d) {
             if ([...spends.values()].some((x) => x.tx === d.tx || (d.clientId && x.clientId === d.clientId))) return false;
             spends.set(d.id, { ...d });
@@ -199,6 +205,22 @@ const mongoTokenStore = {
         const c = await collections();
         if (!c) return fallback.clearGrantRequests(users);
         if (users.length) await c.state.updateOne({ _id: 'grant-requests' }, { $pull: { users: { $in: users } } });
+    },
+    // Accounts that tried to spend points not minted yet: mint them now.
+    async mintRequests() {
+        const c = await collections();
+        if (!c) return fallback.mintRequests();
+        return (await c.state.findOne({ _id: 'mint-requests' }))?.users ?? [];
+    },
+    async requestMint(user) {
+        const c = await collections();
+        if (!c) return fallback.requestMint(user);
+        await c.state.updateOne({ _id: 'mint-requests' }, { $addToSet: { users: user } }, { upsert: true });
+    },
+    async clearMintRequests(users) {
+        const c = await collections();
+        if (!c) return fallback.clearMintRequests(users);
+        if (users.length) await c.state.updateOne({ _id: 'mint-requests' }, { $pull: { users: { $in: users } } });
     },
     async insertSpend(s) {
         const c = await collections();
@@ -501,9 +523,10 @@ async function mintTick(now = Date.now()) {
     if (!(await tokenLive(now))) return;
     const open = await store.openBatch();
     if (open && !(await advanceBatch(open, now))) return;
-    const waitingGrant = (await store.grantRequests()).length > 0;
+    const mintAsked = await store.mintRequests();
+    const waiting = (await store.grantRequests()).length > 0 || mintAsked.length > 0;
     const due = now - lastBuild >= mintIntervalMin() * 60_000;
-    if (!due && !(waitingGrant && now - lastBuild >= 2 * 60_000)) return;
+    if (!due && !(waiting && now - lastBuild >= 2 * 60_000)) return;
     if (!minterKey()) return;
     lastBuild = now;
     const [capsRead] = await magi().read([{ action: 'getMintCaps', payload: {} }]);
@@ -512,6 +535,14 @@ async function mintTick(now = Date.now()) {
     const room = Math.min(Number(caps.perBatch), Number(caps.perDay) - Number(caps.mintedToday));
     if (!Number.isFinite(room) || room <= 0) return; // today's cap is used up: next window
     const b = await buildMintBatch({ room }, now);
+    // A mint request is done once its account is in a batch, or has nothing
+    // left to mint (an account left out by the caps waits for the next one).
+    if (mintAsked.length) {
+        const pendingUsers = new Set((await ledgerStore().unminted(5000)).map((r) => r.user));
+        const inBatch = new Set(b?.users ?? []);
+        const done = mintAsked.filter((u) => inBatch.has(u) || !pendingUsers.has(u));
+        if (done.length) await store.clearMintRequests(done);
+    }
     if (!b) return;
     // Claim the rows first, then broadcast: after a crash the batch is resent
     // with the same id, never rebuilt from the same rows under another.
@@ -572,9 +603,13 @@ async function insufficient(user, amount, onChain) {
             if (!(await grantedOf([user])).has(user)) { await store.requestGrant(user); grantPending = true; }
         } catch { /* unknown: say nothing about it */ }
     }
+    // Points earned but not minted yet: ask for a mint now (within ~2 minutes).
+    if (onChain < amount && unminted > 0) {
+        try { await store.requestMint(user); } catch { /* the daily mint brings them */ }
+    }
     const arriving = unminted + (grantPending ? POINTS_START : 0);
     return new PointsSpendError(400, 'insufficient', arriving > 0
-        ? `You have ${onChain.toLocaleString('en-US')} points ready to spend. ${arriving.toLocaleString('en-US')} more are on the way and arrive within the hour.`
+        ? `You have ${onChain.toLocaleString('en-US')} points ready to spend. ${arriving.toLocaleString('en-US')} more are on the way and arrive in a minute or two.`
         : 'You do not have that many points.', { onChain, unminted: arriving });
 }
 
