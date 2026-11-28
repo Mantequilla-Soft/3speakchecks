@@ -27,6 +27,20 @@ const { getDb } = require('../../utils/db');
 // The core points store (agent A's port of lib/points.ts). Loaded when first
 // needed: it loads this module's neighbours too.
 const core = () => require('./points');
+const ledger = () => require('./ledger');
+
+/**
+ * A first stream (`first:<host>:stream`, from the live room) pays only when the
+ * host has no stream earnings from before POINTS_FIRSTS_SINCE (default
+ * 2026-11-26, as on hangouts; the ledger keeps about a year of them). Hangouts
+ * checked this against its ledger before sending; the ledger is here now.
+ */
+const FIRSTS_SINCE_DEFAULT = '2026-11-26';
+const firstsSince = () => Date.parse((process.env.POINTS_FIRSTS_SINCE || '').trim() || FIRSTS_SINCE_DEFAULT);
+async function streamedBefore(user) {
+    const earliest = await ledger().ledgerStore().earliest(user, 'stream');
+    return earliest !== null && earliest !== undefined && earliest < firstsSince();
+}
 
 const LOGIN_POINTS = 1;
 const RANK_POINTS = 100;
@@ -117,7 +131,8 @@ const KINDS = {
         from: 'checker', id: re(`playlist:(${U}):([A-Za-z0-9_-]{1,64})`), points: 20, perDay: 3,
         check: (c) => (mine(c, c.m[1]) ? { ref: c.m[2] } : 'invalid'),
     },
-    // A first video, short, story, podcast (checker) or stream (hangouts).
+    // A first video, short, story, podcast (checker) or stream (hangouts; only
+    // with no stream earnings before POINTS_FIRSTS_SINCE, see streamedBefore).
     first: {
         from: 'both', id: re(`first:(${U}):(video|short|story|podcast|stream)`), points: 500,
         check: (c) => (mine(c, c.m[1]) ? { ref: c.m[2] } : 'invalid'),
@@ -430,6 +445,12 @@ async function awardPoints(items, now = Date.now(), { external = false } = {}) {
         if (await isBanned(user).catch(() => false)) { out.push({ id, awarded: false, reason: 'banned' }); continue; }
         // Paid already: say so before any limit, which counts that award too.
         if (await store.has(id)) { out.push({ id, awarded: false, reason: 'already' }); continue; }
+        if (kind === 'first' && m[2] === 'stream') {
+            let before;
+            try { before = await streamedBefore(user); } catch (_) { out.push({ id, awarded: false, reason: 'error' }); continue; }
+            // Streamed before the firsts started counting: not a first.
+            if (before) { out.push({ id, awarded: false, reason: 'invalid' }); continue; }
+        }
         if (spec.oncePerRef && ref !== undefined && await store.count({ user, kind, ref }) > 0) { out.push({ id, awarded: false, reason: 'already' }); continue; }
         if (spec.perDay !== undefined && await store.count({ user, kind, since: utcMidnight(now) }) >= spec.perDay) { out.push({ id, awarded: false, reason: 'limit' }); continue; }
         if (spec.ever !== undefined && await store.count({ user, kind }) >= spec.ever) { out.push({ id, awarded: false, reason: 'limit' }); continue; }
@@ -602,5 +623,5 @@ module.exports = {
     utcDay, utcMidnight, isoWeekStart, isoWeek,
     awardPoints,
     setAccountCreatedLookup, awardDailyLogin, loginDays, setStreakFreezes, loginStreak,
-    PREMHELD_WINDOW_MS, PREMHELD_LEAD_MS, awardScheduledStart,
+    PREMHELD_WINDOW_MS, PREMHELD_LEAD_MS, awardScheduledStart, FIRSTS_SINCE_DEFAULT,
 };

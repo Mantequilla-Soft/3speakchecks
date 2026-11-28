@@ -6,6 +6,7 @@
  * the award store is the memory one here and the Mongo one at the end.
  */
 jest.mock('../../services/points/points', () => require('./fakeCore').points, { virtual: true });
+jest.mock('../../services/points/ledger', () => require('./fakeCore').ledger, { virtual: true });
 jest.mock('../../utils/hive', () => ({ hiveRpcCall: jest.fn() }));
 
 const fake = require('./fakeCore');
@@ -451,6 +452,34 @@ describe('the live room\'s kinds', () => {
             { id: 'peak10:bob', user: 'alice', kind: 'peak10' },
             { id: 'pwa:bob', user: 'alice', kind: 'pwa' },
         ])).toEqual(Array(7).fill('invalid'));
+    });
+
+    test('first stream: only for hosts with no stream earnings before POINTS_FIRSTS_SINCE (default 2026-11-26)', async () => {
+        const first = (user) => ({ id: `first:${user}:stream`, user, kind: 'first' });
+        // An old streamer: a stream row from before the date. A new one: rows only after it.
+        fake.state.rows.push(fake.newRow('oldie', 100, 'stream', Date.UTC(2026, 9, 1)));
+        fake.state.rows.push(fake.newRow('newbie', 100, 'stream', Date.UTC(2026, 10, 26, 0, 0, 1)));
+        // Other kinds before the date do not count, and the other firsts are not checked.
+        fake.state.rows.push(fake.newRow('viewer', 10, 'watch', Date.UTC(2026, 9, 1)));
+        expect(await pay([first('oldie'), first('newbie'), first('viewer'), first('fresh'),
+            { id: 'first:oldie:video', user: 'oldie', kind: 'first' }])).toEqual(['invalid', 'ok:500', 'ok:500', 'ok:500', 'ok:500']);
+        // A resend of a paid one is still `already`; the refused one stays refused.
+        expect(await pay([first('newbie'), first('oldie')])).toEqual(['already', 'invalid']);
+        // POINTS_FIRSTS_SINCE moves the date.
+        process.env.POINTS_FIRSTS_SINCE = '2026-09-01';
+        try {
+            expect(await pay([first('oldie')])).toEqual(['ok:500']);
+        } finally {
+            delete process.env.POINTS_FIRSTS_SINCE;
+        }
+        expect(awards.FIRSTS_SINCE_DEFAULT).toBe('2026-11-26');
+    });
+
+    test('first stream: a ledger that cannot answer is `error` (sent again later), the id stays free', async () => {
+        fake.state.failLedger = true;
+        expect(await pay([{ id: 'first:alice:stream', user: 'alice', kind: 'first' }])).toEqual(['error']);
+        fake.state.failLedger = false;
+        expect(await pay([{ id: 'first:alice:stream', user: 'alice', kind: 'first' }])).toEqual(['ok:500']);
     });
 
     test('premheld: started within 15 minutes of an event scheduled an hour ahead', async () => {

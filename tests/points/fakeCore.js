@@ -15,12 +15,13 @@ const { pointsMultiplier } = require('../../services/points/events');
 const POINTS_START = 1000;
 const ACCOUNT_RE = /^[a-z][a-z0-9.-]{2,15}$/;
 
-const state = { balances: new Map(), rows: [], failApply: false, seq: 0 };
+const state = { balances: new Map(), rows: [], failApply: false, failLedger: false, seq: 0 };
 
 function reset() {
     state.balances = new Map();
     state.rows = [];
     state.failApply = false;
+    state.failLedger = false;
 }
 
 const utcDay = (at) => new Date(at).toISOString().slice(0, 10);
@@ -62,6 +63,11 @@ const ledger = {
     ledgerStore() {
         return {
             async insert(rows) { state.rows.push(...rows); },
+            async earliest(user, kind) {
+                if (state.failLedger) throw new Error('ledger down');
+                const ats = state.rows.filter((r) => r.user === user && r.kind === kind).map((r) => r.at);
+                return ats.length ? Math.min(...ats) : null;
+            },
             async earned(user, since, limit) {
                 const groups = new Map();
                 const mine = state.rows.filter((r) => r.user === user && r.at >= since && r.delta > 0 && r.kind !== 'expire')
