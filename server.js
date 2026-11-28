@@ -159,6 +159,7 @@ app.use('/', require('./routes/boosts'));      // GET /boosts/:author/:permlink,
 app.use('/', require('./routes/shortsChallenges')); // weekly Shorts challenge + team review (admin); same ordering rule
 app.use('/', require('./routes/publishQuota')); // GET /publish-quota/:owner, the daily publish limit; same ordering rule
 app.use('/', require('./routes/pointsGrant')); // PUT /points/grant (+ /check), the points shop items; same ordering rule
+app.use('/', require('./routes/pointsAwards')); // 3Speak Points awards, daily, pwa, streak, quests, events, bell (POINTS_ENABLED); same ordering rule
 app.use('/advertise', advertiseRoutes);   // same reason as above: must precede streamStatsRoutes
 app.use('/advertise', adCampaignRoutes);  // booking + payment, same mount, same ordering rule
 app.use('/advertise', adSelfPromoRoutes); // a creator promoting their OWN video, same mount
