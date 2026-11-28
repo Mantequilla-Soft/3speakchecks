@@ -140,6 +140,12 @@ const OWNED = [
   // An account waiting for its 3SP welcome grant (services/points/token.js): a
   // name inside the shared `grant-requests` row; delete takes it out of the list.
   { coll: 'points-token', field: 'users', scope: 'points', pull: true },
+  // Shop extras that are no record of value themselves (the orders that paid for
+  // them are kept below): monthly support totals, streak freeze days, and the
+  // bounties (challenge text) the account started in a stream.
+  { coll: 'points-support', field: 'user', scope: 'points' },
+  { coll: 'points-streak-freezes', field: 'user', scope: 'points' },
+  { coll: 'points-bounties', field: 'createdBy', scope: 'points' },
   // Channel memberships (utils/memberships.js): channels the account is a member
   // of, paid playlists and posts it bought, and for its own channel the membership
   // settings, paid playlists and one-time post prices it set up. The payments themselves are on Magi. A creator's
@@ -162,6 +168,7 @@ const EXPORT_ONLY = [
   { coll: 'supports', field: 'tipper', scope: 'payments' },
   { coll: 'supports', field: 'author', scope: 'payments' },
   { coll: 'promotion_payments', field: 'from', scope: 'payments' },
+  { coll: 'promotion_payments', field: 'user', scope: 'payments' },
   { coll: 'ad_payments', field: 'from', scope: 'payments' },
   { coll: 'stream-boosts', field: 'sender', scope: 'payments' },
   { coll: 'stream-boosts', field: 'host', scope: 'payments' },
@@ -175,8 +182,9 @@ const EXPORT_ONLY = [
   { coll: 'points-mint', field: 'users', scope: 'points' },
   { coll: 'points-awards', field: 'user', scope: 'points' },
   { coll: 'points-shop-orders', field: 'user', scope: 'points' },
-  { coll: 'points-support', field: 'user', scope: 'points' },
-  { coll: 'points-streak-freezes', field: 'user', scope: 'points' },
+  { coll: 'points-shop-orders', field: 'target', scope: 'points' },
+  { coll: 'points-membership-pays', field: 'user', scope: 'points' },
+  { coll: 'points-membership-collects', field: 'channel', scope: 'points' },
   { coll: 'audio_length_grants', field: 'user', scope: 'points' },
   { coll: 'publish_slot_grants', field: 'owner', scope: 'points' },
   { coll: 'story_extensions', field: 'user', scope: 'points' },

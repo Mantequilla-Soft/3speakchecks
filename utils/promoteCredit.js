@@ -1,0 +1,102 @@
+/**
+ * Crediting a promotion (Discover #1), shared by every way to pay for one:
+ * the HBD/HIVE transfer claim (PUT /promote/claim in routes/promote.js) and
+ * points (services/points/promote.js in process, and PUT /promote/points for the
+ * points server of old).
+ */
+const { MAX_PROMOTION_DAYS } = require('./config');
+const { DAY_MS, existingUntilMs, promotionEligibility } = require('./promoted');
+
+// Unique index on trx_id makes payment dedup atomic (race/replay safe). Ensured
+// once per process, lazily, the first time a claim runs.
+let paymentIndexEnsured = false;
+async function ensurePaymentIndex(coll) {
+    if (paymentIndexEnsured) return;
+    try { await coll.createIndex({ trx_id: 1 }, { unique: true }); } catch (_) { /* already exists */ }
+    paymentIndexEnsured = true;
+}
+
+// Credit a promotion: extend promotedUntil on the embed and legacy rows from
+// max(now, existing) by `addedDays`, capped at MAX_PROMOTION_DAYS from now. The
+// payment rows were reserved first; if the write fails they are released again so
+// the (real) payment isn't lost on a transient DB error, and the error is rethrown.
+// Returns the new promotedUntil Date.
+async function creditPromotion(db, { embedDoc, videoDoc, addedDays, trxIds }) {
+    const now = Date.now();
+    const base = Math.max(now, existingUntilMs(embedDoc, videoDoc));
+    const cap = now + MAX_PROMOTION_DAYS * DAY_MS;
+    const promotedUntilDate = new Date(Math.min(base + addedDays * DAY_MS, cap));
+    try {
+        if (embedDoc) {
+            await db.collection('embed-video').updateOne({ _id: embedDoc._id }, { $set: { promotedUntil: promotedUntilDate } });
+        }
+        if (videoDoc) {
+            await db.collection('videos').updateOne({ _id: videoDoc._id }, { $set: { promotedUntil: promotedUntilDate } });
+        }
+    } catch (creditErr) {
+        await db.collection('promotion_payments').deleteMany({ trx_id: { $in: trxIds } }).catch(() => {});
+        throw creditErr;
+    }
+    return promotedUntilDate;
+}
+
+const isoOrNull = (ms) => (ms ? new Date(ms).toISOString() : null);
+
+/**
+ * Book `days` of promotion for author/permlink paid with points under `spendId`
+ * ({ author, permlink, days, spendId, user, points? }). Idempotent on spendId:
+ * the payment row `points:<spendId>` is reserved under the unique trx_id index
+ * like a transfer, and a repeat answers alreadyCredited instead of crediting twice.
+ *
+ * Returns { status, body } in the shape PUT /promote/points answers:
+ *   200 { success, promotedUntil, addedDays } or { success, alreadyCredited, promotedUntil }
+ *   400 code 'invalid', 404 code 'not_found', 409 code 'ineligible' (+ reason) or 'too_long' (+ maxDays)
+ * A database error throws.
+ */
+async function bookPointsPromotion(db, input) {
+    const { author, permlink, spendId, user } = input;
+    const days = input.days;
+    const points = input.points;
+    if (!author || !permlink || !spendId || spendId.length > 64 || !Number.isInteger(days) || days < 1) {
+        return {
+            status: 400,
+            body: {
+                success: false, code: 'invalid', error: 'Invalid request',
+                message: 'author, permlink, days (whole number >= 1) and spendId (up to 64 characters) are required',
+            },
+        };
+    }
+    const paymentsCollection = db.collection('promotion_payments');
+    await ensurePaymentIndex(paymentsCollection);
+    const trxId = `points:${spendId}`;
+
+    // A retry of a spend that was already credited must still answer success,
+    // even though the cap may leave no room for it now.
+    const already = async () => {
+        const { untilMs } = await promotionEligibility(db, author, permlink);
+        return { status: 200, body: { success: true, alreadyCredited: true, promotedUntil: isoOrNull(untilMs) } };
+    };
+    if (await paymentsCollection.findOne({ trx_id: trxId }, { projection: { _id: 1 } })) return already();
+
+    const { embedDoc, videoDoc, reason, maxDays } = await promotionEligibility(db, author, permlink);
+    if (reason === 'not_found') return { status: 404, body: { success: false, code: 'not_found', error: 'Video not found' } };
+    if (reason) return { status: 409, body: { success: false, code: 'ineligible', reason, error: 'Video can not be promoted' } };
+    if (days > maxDays) return { status: 409, body: { success: false, code: 'too_long', maxDays, error: 'Promotion too long' } };
+
+    try {
+        await paymentsCollection.insertOne({
+            trx_id: trxId, author, permlink, method: 'points', user, days,
+            ...(points !== undefined ? { points } : {}),
+            processedAt: new Date(),
+        });
+    } catch (e) {
+        if (e?.code !== 11000) throw e;
+        return already(); // a concurrent request with the same spendId won the race
+    }
+
+    const promotedUntilDate = await creditPromotion(db, { embedDoc, videoDoc, addedDays: days, trxIds: [trxId] });
+    console.log(`Promotion credited for ${author}/${permlink}: +${days}d (points, spend ${spendId}) → ${promotedUntilDate.toISOString()}`);
+    return { status: 200, body: { success: true, promotedUntil: promotedUntilDate.toISOString(), addedDays: days } };
+}
+
+module.exports = { ensurePaymentIndex, creditPromotion, bookPointsPromotion, isoOrNull };
