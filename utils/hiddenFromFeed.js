@@ -37,7 +37,17 @@ function hiddenFromFeedMatch() {
   return {
     ...(HIDE_FROM_FEED_ENABLED ? { hiddenFromFeed: { $ne: true } } : {}),
     ...liveStoryMatch(),
+    ...membersOnlyMatch(),
   };
+}
+
+/**
+ * Members-only Stories (routes/stories.js, `story_members_only`) never enter the
+ * mixed feeds: those are built once for everyone (pools, caches). They are listed
+ * per viewer by the stories routes and the creator's /shorts/:username instead.
+ */
+function membersOnlyMatch() {
+  return { story_members_only: { $ne: true } };
 }
 
 /**
@@ -60,7 +70,8 @@ function isExpiredStory(doc) {
 
 /** In-memory equivalent, for filtering an already-fetched doc (e.g. in hydrate()). */
 function isHiddenFromFeed(doc) {
-  return (HIDE_FROM_FEED_ENABLED && !!doc && doc.hiddenFromFeed === true) || isExpiredStory(doc);
+  return (HIDE_FROM_FEED_ENABLED && !!doc && doc.hiddenFromFeed === true) || isExpiredStory(doc)
+    || (!!doc && doc.story_members_only === true);
 }
 
 module.exports = { HIDE_FROM_FEED_ENABLED, hiddenFromFeedMatch, isHiddenFromFeed, isExpiredStory };

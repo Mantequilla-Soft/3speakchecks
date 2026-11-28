@@ -7,9 +7,10 @@ const { hydrate } = require('../utils/discoverPool');
 const testDb = require('./helpers/db');
 
 describe('hiddenFromFeedMatch', () => {
-  test('excludes hiddenFromFeed:true and expired stories, nothing else', () => {
+  test('excludes hiddenFromFeed:true, expired stories and members-only stories, nothing else', () => {
     const m = hiddenFromFeedMatch();
     expect(m.hiddenFromFeed).toEqual({ $ne: true });
+    expect(m.story_members_only).toEqual({ $ne: true });
     expect(Object.keys(m.story_expires_at)).toEqual(['$not']);
     expect(m.story_expires_at.$not.$lte).toBeInstanceOf(Date);
   });
@@ -26,6 +27,7 @@ describe('hiddenFromFeedMatch', () => {
         { permlink: 'hidden', hiddenFromFeed: true },
         { permlink: 'live-story', story: true, story_expires_at: new Date(Date.now() + HOUR) },
         { permlink: 'expired-story', story: true, story_expires_at: new Date(Date.now() - HOUR) },
+        { permlink: 'members-story', story: true, story_expires_at: new Date(Date.now() + HOUR), story_members_only: true },
       ]);
       const shown = (await col.find(hiddenFromFeedMatch()).toArray()).map((d) => d.permlink).sort();
       expect(shown).toEqual(['explicit-false', 'live-story', 'plain']);
@@ -34,10 +36,11 @@ describe('hiddenFromFeedMatch', () => {
 });
 
 describe('isHiddenFromFeed', () => {
-  test('true only for the explicit flag', () => {
+  test('true for the explicit flag and for members-only stories', () => {
     expect(isHiddenFromFeed({ hiddenFromFeed: true })).toBe(true);
     expect(isHiddenFromFeed({ hiddenFromFeed: false })).toBe(false);
     expect(isHiddenFromFeed({})).toBe(false);
+    expect(isHiddenFromFeed({ story: true, story_members_only: true })).toBe(true);
     expect(isHiddenFromFeed(null)).toBe(false);
     expect(isHiddenFromFeed(undefined)).toBe(false);
   });

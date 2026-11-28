@@ -135,7 +135,12 @@ async function connectToMongo() {
             }
             console.log('Ranking/feed indexes ensured');
         })().catch(() => {});
-        indexBuilds = Promise.allSettled([textIndexes, socialIndexes, rankingIndexes]);
+        // Channel memberships (utils/memberships.js), only once the feature is on.
+        const memberships = require('./memberships');
+        const membershipIndexes = memberships.membershipsEnabled()
+            ? memberships.ensureMembershipIndexes(db).catch((e) => console.warn('[memberships] indexes:', e.message))
+            : Promise.resolve();
+        indexBuilds = Promise.allSettled([textIndexes, socialIndexes, rankingIndexes, membershipIndexes]);
     } catch (error) {
         console.error('Failed to connect to MongoDB:', error);
         process.exit(1);

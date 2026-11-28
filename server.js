@@ -176,6 +176,7 @@ app.use('/pulse', require('./routes/pulse')); // Video Pulse hot set (#93); same
 app.use('/', require('./routes/polls'));   // poll votes on community snaps (one per account); same ordering rule
 app.use('/', require('./routes/collabs')); // collab post invites (accept / decline); same ordering rule
 app.use('/', require('./routes/notify'));  // per-creator notification levels + the bell's "went live" feed; same ordering rule
+app.use('/', require('./routes/memberships')); // channel memberships (MEMBERSHIPS_ENABLED); same ordering rule
 app.use('/', streamStatsRoutes);
 
 // Last: any error a route did not answer itself becomes a JSON 500.
@@ -453,6 +454,16 @@ async function startServer() {
         }, 60 * 1000);
     }, 30 * 1000);
     console.log('Premium subs sync scheduled every 60s (first run in 30s)');
+
+    // Channel memberships from the same Okinoko indexer (services/channelMembershipsSync.js).
+    // Off unless MEMBERSHIPS_ENABLED=true; the routes answer 404 then too.
+    if (require('./utils/memberships').membershipsEnabled()) {
+        const { syncChannelMemberships } = require('./services/channelMembershipsSync');
+        const membershipsMs = (parseInt(process.env.MEMBERSHIPS_SYNC_INTERVAL_SEC, 10) || 120) * 1000;
+        const runMemberships = () => syncChannelMemberships().catch((err) => console.error('Memberships sync error:', err));
+        setTimeout(() => { runMemberships(); setInterval(runMemberships, membershipsMs); }, 40 * 1000);
+        console.log(`Channel memberships sync scheduled every ${membershipsMs / 1000}s (first run in 40s)`);
+    }
 
     // Periodic collect_subscriptions for the Pro contract. Self-gated on
     // env (THREESPEAK_PRO_USERNAME + THREESPEAK_PRO_POSTING_KEY); no-op
