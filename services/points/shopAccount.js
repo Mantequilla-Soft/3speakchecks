@@ -15,7 +15,7 @@
  */
 const { mongoCol, memoryCol } = require('./shopDb');
 const { checkerCheck, checkerGrant } = require('./shopChecker');
-const { getPremiumStatus, grantProPass, isUserPremium, passCannotExtend } = require('./users');
+const users = require('./users');
 const {
     checkerShopEnabled, monthOf, registerShopItem, resolveOrder, shopNumber, shopRef, shopStores, ShopError,
 } = require('./shop');
@@ -137,12 +137,12 @@ registerShopItem({
     async prepare(user, input) {
         const to = await recipient(user, input);
         let status;
-        try { status = await getPremiumStatus(to); } catch (_) { throw new ShopError(503, 'unavailable', 'Pro cannot be checked right now.'); }
-        if (passCannotExtend(status)) throw new ShopError(409, 'already_pro', to === user ? 'You have Pro already.' : `@${to} has Pro already.`);
+        try { status = await users.getPremiumStatus(to); } catch (_) { throw new ShopError(503, 'unavailable', 'Pro cannot be checked right now.'); }
+        if (users.passCannotExtend(status)) throw new ShopError(409, 'already_pro', to === user ? 'You have Pro already.' : `@${to} has Pro already.`);
         return { price: shopNumber('PRODAY', 20000), ref: shopRef('proday', to), target: to, data: {} };
     },
     async fulfil(order) {
-        const res = await grantProPass(order.target || order.user, PRO_PASS_HOURS);
+        const res = await users.grantProPass(order.target || order.user, PRO_PASS_HOURS);
         if (!res.ok) {
             throw res.reason === 'already_premium'
                 ? new ShopError(409, 'already_pro', 'That account has Pro already.')
@@ -167,7 +167,7 @@ registerShopItem({
     id: 'audiolong',
     quote: () => ({ enabled: true, price: shopNumber('AUDIOLONG', 5000), minutes: AUDIO_EXTRA_SECONDS / 60, days: AUDIO_GRANT_DAYS }),
     async prepare(user) {
-        if (await isUserPremium(user)) throw new ShopError(409, 'pro', 'Pro uploads have no such limit.');
+        if (await users.isUserPremium(user)) throw new ShopError(409, 'pro', 'Pro uploads have no such limit.');
         if ((await audioGrants(user)).length >= AUDIO_GRANTS_OPEN_MAX) throw new ShopError(429, 'limit', 'Use the longer uploads you have first.');
         return { price: shopNumber('AUDIOLONG', 5000), ref: shopRef('audiolong', user), data: {} };
     },

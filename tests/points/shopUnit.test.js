@@ -140,17 +140,13 @@ describe('edges of buying', () => {
   });
 
   test('a Pro check that fails, and a pass that cannot be switched on', async () => {
-    const users = require('../../utils/db').getDb().collection('embed-users');
-    const proto = Object.getPrototypeOf(users);
-    jest.spyOn(proto, 'findOne').mockRejectedValueOnce(new Error('down'));
+    const users = require('../../services/points/users');
+    jest.spyOn(users, 'getPremiumStatus').mockRejectedValueOnce(new Error('down'));
     await expect(shop.buy('fan', 'proday', {})).rejects.toMatchObject({ status: 503, code: 'unavailable' });
-    jest.spyOn(console, 'error').mockImplementation(() => {});
-    // The order is written, then the embed-users row cannot be.
-    const insertOne = proto.insertOne;
-    jest.spyOn(proto, 'insertOne')
-      .mockImplementationOnce(function passThrough(...args) { return insertOne.apply(this, args); })
-      .mockRejectedValueOnce(new Error('down'));
+    jest.spyOn(users, 'grantProPass').mockResolvedValueOnce({ ok: false, reason: 'unavailable' });
     await expect(shop.buy('fan', 'proday', {})).rejects.toMatchObject({ status: 503, message: 'Pro could not be switched on. Your points are back.' });
+    jest.spyOn(users, 'grantProPass').mockResolvedValueOnce({ ok: false, reason: 'already_premium' });
+    await expect(shop.buy('fan', 'proday', {})).rejects.toMatchObject({ status: 409, code: 'already_pro' });
     expect(core.bal('fan')).toBe(100000);
   });
 });
