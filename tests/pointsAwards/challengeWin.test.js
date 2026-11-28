@@ -158,6 +158,57 @@ describe('challengeWinAwards', () => {
     });
 });
 
+describe('the team does not win (POINTS_CHALLENGE_EXCLUDED_USERS)', () => {
+    const seedTeamLead = () => seed({
+        entries: [entry('tibfox'), entry('josue')],
+        embeds: [embed('tibfox'), embed('josue')],
+        sessions: [...Array.from({ length: 10 }, () => session('tibfox', 100)), session('josue', 100)],
+    });
+
+    test('an excluded leader is skipped before the pick: the next approved entry wins', async () => {
+        await seedTeamLead();
+        expect(await w.challengeWinAwards(ctx())).toEqual([win('josue')]);
+        expect(await w.challengeWinAwards(ctx({ team: new Set(['tibfox', 'josue']) }))).toEqual([]);
+    });
+
+    test('env unset = the default team list; a list replaces it; set but empty = nobody', () => {
+        expect([...w.challengeExcluded(undefined)]).toEqual(['mantequilla-soft', 'meno', 'tibfox', 'threespeak', 'threespeak-pro']);
+        expect([...w.challengeExcluded(' Alice, @bob ,,')]).toEqual(['alice', 'bob']);
+        expect(w.challengeExcluded('').size).toBe(0);
+        expect(w.challengeExcluded('  ').size).toBe(0);
+    });
+
+    test('read from the env at load: unset uses the default, empty excludes nobody', async () => {
+        const saved = process.env.POINTS_CHALLENGE_EXCLUDED_USERS;
+        const load = (v) => {
+            if (v === undefined) delete process.env.POINTS_CHALLENGE_EXCLUDED_USERS;
+            else process.env.POINTS_CHALLENGE_EXCLUDED_USERS = v;
+            let mod;
+            jest.isolateModules(() => { mod = require('../../services/pointsAwards/challengeWin'); });
+            return mod;
+        };
+        try {
+            expect([...load(undefined).CHALLENGE_EXCLUDED]).toEqual(w.DEFAULT_EXCLUDED);
+            const none = load('');
+            expect(none.CHALLENGE_EXCLUDED.size).toBe(0);
+            await seedTeamLead();
+            expect(await none.challengeWinAwards(ctx())).toEqual([win('tibfox')]);
+        } finally {
+            if (saved === undefined) delete process.env.POINTS_CHALLENGE_EXCLUDED_USERS;
+            else process.env.POINTS_CHALLENGE_EXCLUDED_USERS = saved;
+        }
+    });
+
+    test('the existing exclusions still apply next to the team list', async () => {
+        await seed({
+            entries: [entry('spammer'), entry('amy')],
+            embeds: [embed('spammer'), embed('amy')],
+            sessions: [session('spammer', 100), session('spammer', 100), session('amy', 100)],
+        });
+        expect(await w.challengeWinAwards(ctx({ excluded: new Set(['spammer']) }))).toEqual([win('amy')]);
+    });
+});
+
 describe('sessionSecs', () => {
     test('distinct seconds seen, never more than the Short or what was played', () => {
         expect(w.sessionSecs({ videoDuration: 60, watchedPct: 100, contentSeconds: 3000 })).toBe(60);

@@ -9,8 +9,10 @@
  *
  * Candidates: the week's APPROVED entries (shorts_challenge_entries, checked:
  * true) whose Short is still published on Hive, without hidden, leaderboard
- * excluded or banned creators. Nobody approved, or no approved entry watched at
- * all, = no award.
+ * excluded or banned creators, and without the team (POINTS_CHALLENGE_EXCLUDED_USERS,
+ * a comma list for this award only; unset = DEFAULT_EXCLUDED, set but empty =
+ * nobody). They are skipped before the pick, so the next entry wins. Nobody
+ * approved, or no approved entry watched at all, = no award.
  *
  * Unique watch time, from `view-durations` (the player's durable watch log, one
  * row per watch session): every session that STARTED inside the challenge week
@@ -42,6 +44,16 @@ const WATCH_LOG = process.env.WATCH_LOG_COLLECTION || 'view-durations';
 const WIN_LAG_HOURS = Math.max(0, parseFloat(process.env.POINTS_CHALLENGE_WIN_LAG_HOURS) || 24);
 const PENDING_WAIT_DAYS = 7;
 const WEEKS_BACK = 6;
+// The team does not win its own challenge (owner 2026-11-28). Not
+// LEADERBOARD_EXCLUDED_USERS: that would hide them from the leaderboards too.
+const DEFAULT_EXCLUDED = ['mantequilla-soft', 'meno', 'tibfox', 'threespeak', 'threespeak-pro'];
+
+/** The accounts this award skips: the env list when set (empty = none), else the default. */
+function challengeExcluded(raw = process.env.POINTS_CHALLENGE_EXCLUDED_USERS) {
+    if (raw === undefined) return new Set(DEFAULT_EXCLUDED);
+    return new Set(String(raw).split(',').map((s) => s.trim().toLowerCase().replace(/^@/, '')).filter(Boolean));
+}
+const CHALLENGE_EXCLUDED = challengeExcluded();
 
 const time = (v) => (v ? new Date(v).getTime() : Infinity);
 
@@ -117,8 +129,8 @@ async function weekDecidable(db, week, now, launch) {
 }
 
 /** The winner of every decided week of the last few. */
-async function challengeWinAwards({ db, now, launch, hidden = new Set(), excluded }) {
-    const skip = excluded || hidden;
+async function challengeWinAwards({ db, now, launch, hidden = new Set(), excluded, team = CHALLENGE_EXCLUDED }) {
+    const skip = new Set([...(excluded || hidden), ...team]);
     const weeks = [];
     for (let i = 1; i <= WEEKS_BACK + 1; i += 1) weeks.push(weekIdOf(new Date(now - i * 7 * DAY_MS)));
     const out = [];
@@ -131,4 +143,7 @@ async function challengeWinAwards({ db, now, launch, hidden = new Set(), exclude
     return out;
 }
 
-module.exports = { challengeWinAwards, challengeStandings, weekDecidable, sessionSecs, WIN_LAG_HOURS, PENDING_WAIT_DAYS };
+module.exports = {
+    challengeWinAwards, challengeStandings, weekDecidable, sessionSecs, challengeExcluded,
+    WIN_LAG_HOURS, PENDING_WAIT_DAYS, DEFAULT_EXCLUDED, CHALLENGE_EXCLUDED,
+};
