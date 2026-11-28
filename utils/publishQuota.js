@@ -15,6 +15,10 @@
  *      goes out right after the upload).
  * Drafts (no time yet), cancelled and failed posts never count.
  *
+ * Extra slots: a publish slot bought with 3Speak Points (publish_slot_grants,
+ * services/pointsShop/publishSlot.js) raises the limit of its kind by one for the
+ * 24 hours after the purchase. A publish at time t gets every slot active at t.
+ *
  * Exempt: accounts in PUBLISH_LIMIT_EXEMPT ('listed'), current 3Speak Pro
  * subscribers in embed-users ('pro'), and warm-up handles, which have no Hive
  * account yet and cannot schedule ('warmup', asked of the hosted incubation
@@ -30,6 +34,7 @@ const {
 } = require('./publishLimit');
 
 const SCHEDULED = 'scheduled-posts';
+const SLOT_GRANTS = 'publish_slot_grants';
 const COUNTED_STATUSES = ['scheduled', 'processing', 'posted'];
 // Scheduled posts reach at most 90 days ahead (routes/scheduledPosts.js), so the
 // next free time is never searched further than that plus two windows.
@@ -152,6 +157,12 @@ async function publishesOf(db, owner, kind, from, to, exclude = '') {
     return out;
 }
 
+/** How many bought publish slots of `kind` the owner has active at `at` (ms). */
+async function activeSlots(db, owner, kind, at) {
+    const t = new Date(at);
+    return db.collection(SLOT_GRANTS).countDocuments({ owner, kind, startsAt: { $lte: t }, endsAt: { $gt: t } });
+}
+
 /**
  * The quota answer for a publish of `kind` by `owner` at `at` (ms): the body of
  * GET /publish-quota/:owner without `success`. Throws on a lookup error; the
@@ -159,8 +170,10 @@ async function publishesOf(db, owner, kind, from, to, exclude = '') {
  */
 async function quotaFor(owner, kind, at, { exclude = '', warmup = true } = {}) {
     const cfg = limitsConfig();
-    const limit = cfg.limits[kind];
-    const base = { enabled: cfg.enabled, exempt: false, reason: null, kind, limit, window_hours: WINDOW_HOURS, at: new Date(at).toISOString() };
+    const base = {
+        enabled: cfg.enabled, exempt: false, reason: null, kind, limit: cfg.limits[kind], extra: 0,
+        window_hours: WINDOW_HOURS, at: new Date(at).toISOString(),
+    };
     const open = { allowed: true, conflicts: [], next_free_at: null };
     if (!cfg.enabled) return { ...base, ...open };
 
@@ -168,6 +181,8 @@ async function quotaFor(owner, kind, at, { exclude = '', warmup = true } = {}) {
     const reason = await exemptionOf(db, owner, cfg, { warmup });
     if (reason) return { ...base, exempt: true, reason, ...open };
 
+    const extra = await activeSlots(db, owner, kind, at);
+    const limit = base.limit + extra;
     const now = Date.now();
     const start = Math.max(at, now);
     const to = Math.max(start, now + MAX_LEAD_MS) + 2 * WINDOW_MS;
@@ -176,6 +191,8 @@ async function quotaFor(owner, kind, at, { exclude = '', warmup = true } = {}) {
     const next = nextFreeAt(times, start, limit);
     return {
         ...base,
+        limit,
+        extra,
         allowed: allowedAt(times, at, limit),
         conflicts: conflictsAt(publishes, at),
         next_free_at: next === null ? null : new Date(next).toISOString(),
@@ -209,4 +226,7 @@ async function publishLimitRefusal(owner, post, at) {
     }
 }
 
-module.exports = { quotaFor, publishLimitRefusal, publishesOf, kindOfPost, exemptionOf, upgradeUrl, COUNTED_STATUSES };
+module.exports = {
+    quotaFor, publishLimitRefusal, publishesOf, kindOfPost, exemptionOf, activeSlots, upgradeUrl,
+    COUNTED_STATUSES, SLOT_GRANTS,
+};

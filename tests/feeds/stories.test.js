@@ -160,6 +160,19 @@ describe('GET /stories/streak/:user', () => {
     expect((await get('/stories/streak/streaker').expect(200)).body).toEqual({ success: true, ...expected });
   });
 
+  test('a day frozen with points counts as a story day: it bridges a gap, and keeps yesterday alive', async () => {
+    const dayKey = (days) => new Date(Date.now() - days * F.DAY).toISOString().slice(0, 10);
+    await embeds().insertMany([postedDaysAgo('freezer', 0), postedDaysAgo('freezer', 2), postedDaysAgo('lazy', 2)]);
+    await db().collection('story_streak_freezes').insertMany([
+      { user: 'freezer', day: dayKey(1), spendId: 'a' },
+      { user: 'lazy', day: dayKey(1), spendId: 'b' },
+      { user: 'other', day: dayKey(90), spendId: 'c' },   // older than the lookback: ignored
+    ]);
+    expect((await get('/stories/streak/freezer').expect(200)).body).toEqual({ success: true, streak: 3, postedToday: true });
+    expect((await get('/stories/streak/lazy').expect(200)).body).toEqual({ success: true, streak: 2, postedToday: false });
+    expect((await get('/stories/streak/other').expect(200)).body.streak).toBe(0);
+  });
+
   test('a story kept as a short still counts toward the streak', async () => {
     await embeds().insertMany([
       postedDaysAgo('keeper', 0, { story: false, story_expires_at: undefined, story_kept_at: new Date() }),
@@ -338,6 +351,18 @@ describe('POST /stories/register (mirrors the post\'s own story flag)', () => {
     await register({ author: 'meno', permlink: 'my-story' }).expect(200);
     await register({ author: 'meno', permlink: 'my-story' }).expect(200);
     expect(await embeds().findOne({ permlink: 'clip' })).toMatchObject({ hive_body: 'my caption', hive_tags: ['mine'], story: true });
+  });
+
+  test('a Story kept up 48h with points keeps its window when registered again', async () => {
+    const postedAt = new Date(Date.now() - F.HOUR);
+    await embeds().insertOne(F.shortVideo({
+      owner: 'meno', permlink: 'clip', story: true, story_posted_at: postedAt,
+      story_expires_at: new Date(postedAt.getTime() + 2 * F.DAY), story_ttl_hours: 48,
+    }));
+    answer(post({ created: postedAt.toISOString().slice(0, 19) }));
+    const res = await register({ author: 'meno', permlink: 'my-story' }).expect(200);
+    expect(res.body.story.expires_at).toBe(new Date(postedAt.getTime() + 2 * F.DAY).toISOString());
+    expect((await embeds().findOne({ permlink: 'clip' })).story_expires_at).toEqual(new Date(postedAt.getTime() + 2 * F.DAY));
   });
 
   test('STORY_TTL_MS is the 24h default', () => {

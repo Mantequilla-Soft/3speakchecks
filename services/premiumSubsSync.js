@@ -19,6 +19,12 @@
  * only touches rows carrying that tag. Manual upgrades (no source tag,
  * or any other source) are left alone forever.
  *
+ * A Pro day pass bought with 3Speak Points is written by the points server
+ * (hangouts) itself: `premium_source: 'points'` with a `premium_expires_at`. The
+ * sync switches those off once they expire, like the Pro trial, and a real
+ * subscription takes such a row over (a one-time pass only when it ends later
+ * than the day pass).
+ *
  * Precision: the sync runs every 60s, so a 1-day pass grants premium
  * for ~24h ± 1min. For sub-minute precision an API consumer can read
  * `premium_expires_at` (set for one-time-pass users) and gate locally.
@@ -45,14 +51,20 @@ const ONETIME_VALIDITY_MS = ONETIME_VALIDITY_HOURS * 60 * 60 * 1000;
 const SUBSCRIBER_PREFIX = 'hive:';
 const PREMIUM_USERS_COLLECTION = process.env.PREMIUM_USERS_COLLECTION || 'embed-users';
 const SOURCE_TAG = 'subs';
-// Sources this sync may take over on promote: its own rows, and a Pro trial whose
-// user went on to pay (left as 'testing', the trial sweep would switch them off).
-const TAKEOVER_SOURCES = [SOURCE_TAG, 'testing'];
+// Sources this sync may take over on promote: its own rows, and a Pro trial or a
+// points day pass whose user went on to pay (left as 'testing' or 'points', the
+// expiry sweeps would switch them off).
+const POINTS_SOURCE = 'points';
+const TAKEOVER_SOURCES = [SOURCE_TAG, 'testing', POINTS_SOURCE];
 
 // Premium granted by hand (no source tag) or by another source. Promoting such a
 // row would tag it 'subs', and the demote pass would then switch it off once the
 // subscription lapses, so it is left exactly as it is.
 const isForeignGrant = (row) => !!row && row.premium === true && !TAKEOVER_SOURCES.includes(row.premium_source);
+
+// A points day pass on this row that ends after `expiresAt`.
+const outlasts = (row, expiresAt) => !!row && row.premium === true && row.premium_source === POINTS_SOURCE
+    && new Date(row.premium_expires_at || 0).getTime() > expiresAt.getTime();
 
 function stripPrefix(address) {
     const id = address || '';
@@ -179,8 +191,14 @@ async function syncPremiumFromSubs() {
     for (const [username, info] of active) {
         try {
             if (ENABLE_MONGO_WRITES) {
-                const existing = await col.findOne({ username }, { projection: { premium: 1, premium_source: 1 } });
+                const existing = await col.findOne(
+                    { username },
+                    { projection: { premium: 1, premium_source: 1, premium_expires_at: 1 } },
+                );
                 if (isForeignGrant(existing)) continue;
+                // A points day pass that outlasts this one-time pass stays as it is:
+                // taken over, the demote pass would end it with the one-time pass.
+                if (info.expiresAt && outlasts(existing, info.expiresAt)) continue;
                 const $set = {
                     premium: true,
                     premium_source: SOURCE_TAG,
@@ -264,11 +282,33 @@ async function syncPremiumFromSubs() {
         errors++;
     }
 
+    // Expire Pro day passes bought with 3Speak Points, the same way.
+    let expiredPoints = 0;
+    try {
+        if (ENABLE_MONGO_WRITES) {
+            const r = await col.updateMany(
+                {
+                    premium: true,
+                    premium_source: POINTS_SOURCE,
+                    premium_expires_at: { $lte: now },
+                },
+                {
+                    $set: { premium: false, premium_synced_at: now },
+                    $unset: { premium_source: '', premium_expires_at: '' },
+                },
+            );
+            expiredPoints = r.modifiedCount || 0;
+        }
+    } catch (err) {
+        console.error('[premiumSubsSync] Points pass expiry sweep failed:', err.message);
+        errors++;
+    }
+
     console.log(
-        `[premiumSubsSync] Done: ${active.size} active, ${promoted} promoted, ${demoted} demoted, ${expiredTrials} trial-expired, ${errors} errors`,
+        `[premiumSubsSync] Done: ${active.size} active, ${promoted} promoted, ${demoted} demoted, ${expiredTrials} trial-expired, ${expiredPoints} points-expired, ${errors} errors`,
     );
 
-    return { active: active.size, promoted, demoted, expiredTrials, errors };
+    return { active: active.size, promoted, demoted, expiredTrials, expiredPoints, errors };
 }
 
 module.exports = { syncPremiumFromSubs };

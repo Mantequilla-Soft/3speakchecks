@@ -1,4 +1,3 @@
-const crypto = require('crypto');
 const express = require('express');
 const router = express.Router();
 const { getDb } = require('../utils/db');
@@ -7,6 +6,7 @@ const { asText } = require('../utils/input');
 const { hiveRpcBatch } = require('../utils/hive');
 const { PROMOTION_ACCOUNT, COST_PER_24H_PROMOTION_HBD, MAX_PROMOTION_DAYS } = require('../utils/config');
 const { DAY_MS, existingUntilMs, promotionEligibility } = require('../utils/promoted');
+const { pointsSecret, pointsSecretOk } = require('../utils/pointsSecret');
 
 // Unique index on trx_id makes payment dedup atomic (race/replay safe). Ensured
 // once per process, lazily, the first time a claim runs.
@@ -224,14 +224,6 @@ router.get('/promote/eligible/:author/:permlink', async (req, res) => {
     }
 });
 
-// Shared secret with the points server, read per request (env can be set late, and
-// tests set it). Compared as digests so the check is timing safe at any length.
-function pointsSecretOk(provided, secret) {
-    const a = crypto.createHash('sha256').update(String(provided || '')).digest();
-    const b = crypto.createHash('sha256').update(secret).digest();
-    return crypto.timingSafeEqual(a, b);
-}
-
 // Server to server: the points server (hangouts) has taken `days` x the points
 // price from `user` and asks us to credit the promotion. No app key: the
 // x-points-award-secret header is the only credential. 404 while
@@ -240,7 +232,7 @@ function pointsSecretOk(provided, secret) {
 // `points:<spendId>` is reserved under the unique trx_id index like a transfer,
 // and a repeat answers alreadyCredited instead of crediting twice.
 router.put('/promote/points', async (req, res) => {
-    const secret = (process.env.POINTS_AWARD_SECRET || '').trim();
+    const secret = pointsSecret();
     if (!secret) return res.status(404).json({ success: false, error: 'Not found' });
     if (!pointsSecretOk(req.get('x-points-award-secret'), secret)) {
         return res.status(401).json({ success: false, error: 'Unauthorized' });

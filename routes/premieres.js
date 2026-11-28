@@ -12,7 +12,9 @@ const premieres = require('../services/premieres');
  * session vouch (utils/progressVouch.js) in a POST body, never a URL.
  *
  *   GET  /premieres/upcoming?owner=&limit=      upcoming or live premieres, soonest first
- *   GET  /premieres/:owner/:permlink            one premiere (+ how many asked to be told)
+ *   GET  /premieres/:owner/:permlink            one premiere (+ how many asked to be told,
+ *                                               and `frontRow`: who took a front row
+ *                                               seat with points, oldest first, max 200)
  *   POST /premieres/reminders                   { user, signature, timestamp }
  *                                               the viewer's reminders not over yet, and
  *                                               `due`: the ones that have started
@@ -98,8 +100,11 @@ router.get('/:owner/:permlink', async (req, res) => {
     const p = await premieres.findPremiere(v.owner, v.permlink);
     res.set('Cache-Control', 'public, max-age=10');
     if (!p) return res.status(404).json({ success: false, error: 'not a premiere', now: new Date().toISOString() });
-    const { count } = await premieres.reminderInfo(v.owner, v.permlink);
-    return res.json({ success: true, now: new Date().toISOString(), premiere: { ...p, reminders: count } });
+    const [{ count }, frontRow] = await Promise.all([
+      premieres.reminderInfo(v.owner, v.permlink),
+      premieres.frontRowOf(v.owner, v.permlink),
+    ]);
+    return res.json({ success: true, now: new Date().toISOString(), premiere: { ...p, reminders: count, frontRow } });
   } catch (err) {
     console.error('[premieres] lookup failed:', err && err.message);
     return res.status(500).json({ success: false, error: 'could not load' });

@@ -7,7 +7,9 @@
  *     exclude  a scheduled post being rescheduled (never conflicts with itself)
  *
  *   200 { success: true, enabled, exempt, reason: 'pro'|'listed'|'warmup'|null,
- *         kind, limit, window_hours: 24, at, allowed,
+ *         kind, limit, extra, window_hours: 24, at, allowed,
+ *         (limit includes `extra`, the publish slots bought with 3Speak Points
+ *          that are active at `at`)
  *         conflicts: [{ permlink, title, at, scheduled }],   publishes of the kind
  *                                                          within 24h of `at`, oldest first
  *         next_free_at }                                   earliest allowed time
@@ -64,7 +66,7 @@ router.get('/publish-quota/:owner', limiter, async (req, res) => {
     console.warn(`[publishQuota] GET for @${owner} failed, answering allowed:`, err.message || err);
     const cfg = limitsConfig();
     return res.json({
-      success: true, enabled: cfg.enabled, exempt: false, reason: null, kind, limit: cfg.limits[kind],
+      success: true, enabled: cfg.enabled, exempt: false, reason: null, kind, limit: cfg.limits[kind], extra: 0,
       window_hours: WINDOW_HOURS, at: new Date(at).toISOString(), allowed: true, conflicts: [], next_free_at: null,
     });
   }

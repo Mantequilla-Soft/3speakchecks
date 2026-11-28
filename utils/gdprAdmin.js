@@ -40,6 +40,15 @@ const OWNED = [
   // Premieres: chat messages sent in one, and "Notify me" reminders (services/premieres.js).
   { coll: 'premiere_chat', field: 'user' },
   { coll: 'premiere_reminders', field: 'user' },
+  // Points shop purchases fulfilled here (services/pointsShop/*.js): publish slots,
+  // Stories kept up 48h, frozen Story days, home spotlights, premiere front row
+  // seats and encoding queue jumps.
+  { coll: 'publish_slot_grants', field: 'owner' },
+  { coll: 'story_extensions', field: 'user' },
+  { coll: 'story_streak_freezes', field: 'user' },
+  { coll: 'home_spotlight', field: 'user' },
+  { coll: 'premiere_front_row', field: 'user' },
+  { coll: 'encode_priority_grants', field: 'user' },
   { coll: 'audio-listen-log', field: 'username' },
   { coll: 'hiveprofiles', field: 'username' },
   { coll: 'users', field: 'username' },

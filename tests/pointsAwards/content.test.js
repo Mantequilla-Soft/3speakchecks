@@ -111,6 +111,19 @@ describe('storyStreakAwards', () => {
         ]);
     });
 
+    test('a day frozen with points completes a run like a story day', async () => {
+        const rows = [];
+        for (const d of [20, 21, 22, 24, 25, 26]) rows.push(story('icy', d));        // the 23rd is frozen
+        await db().collection('embed-video').insertMany(rows);
+        await db().collection('story_streak_freezes').insertMany([
+            { user: 'icy', day: '2026-11-23', spendId: 'f1' },
+            { user: 'nobody', day: '2026-11-23', spendId: 'f2' },                      // no story in the window
+        ]);
+        expect(await c.storyStreakAwards(ctx({ now: Date.parse('2026-11-26T13:00:00Z') }))).toEqual([
+            { id: 'storystreak:icy:2026-11-26', user: 'icy', kind: 'storystreak' },
+        ]);
+    });
+
     test('days before the launch do not count towards a run; deleted stories do not either', async () => {
         const rows = [];
         for (let d = 17; d <= 25; d += 1) rows.push(story('early', d));               // 6 days from the 20th

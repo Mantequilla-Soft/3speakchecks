@@ -20,6 +20,10 @@
  * "expired story" placeholder (snapievideoplayer, server.js), and these routes
  * stop listing it.
  *
+ * A Story kept up longer with 3Speak Points (services/pointsShop/story48.js)
+ * carries `story_ttl_hours: 48` and the later story_expires_at; register keeps a
+ * stored story_ttl_hours instead of going back to STORY_TTL_HOURS.
+ *
  * While it is live, the author can keep a story as an ordinary short
  * (POST /stories/keep, signed like the comment pins): `story` turns false,
  * `story_expires_at` goes, `story_kept_at` is stamped. `story_posted_at` stays, so
@@ -42,6 +46,7 @@ const { getUserFilters, applyUserFilters } = require('../utils/userFilters');
 const { ENABLE_MONGO_WRITES, SIGNATURE_TIMESTAMP_TOLERANCE_MS, AD_SIGNING_DELEGATES } = require('../utils/config');
 const { verifyHiveAuthority } = require('../utils/hiveAuth');
 const { postReferencesAsset } = require('../services/videoHiveSync');
+const { frozenDays } = require('../services/pointsShop/storyFreeze');
 
 const router = express.Router();
 
@@ -146,8 +151,9 @@ const storyCard = (d, seen) => ({
 // ─── Streaks ────────────────────────────────────────────────────────────────
 // A creator's streak is the run of consecutive UTC days with at least one story,
 // ending today or yesterday: a story yesterday and none yet today keeps it alive
-// until midnight UTC. Kept stories count (story_posted_at stays). Built for every
-// creator from the last STREAK_LOOKBACK_DAYS at once, so a streak caps there.
+// until midnight UTC. Kept stories count (story_posted_at stays), and so does a
+// day frozen with 3Speak Points (story_streak_freezes). Built for every creator
+// from the last STREAK_LOOKBACK_DAYS at once, so a streak caps there.
 const DAY_MS = 24 * 60 * 60 * 1000;
 const STREAK_TTL_MS = 5 * 60 * 1000;
 const STREAK_LOOKBACK_DAYS = 60;
@@ -166,6 +172,10 @@ async function streaks(db) {
     for (const d of docs) {
         if (!days.has(d.owner)) days.set(d.owner, new Set());
         days.get(d.owner).add(utcDay(d.story_posted_at));
+    }
+    for (const [owner, frozen] of await frozenDays(db, since.getTime())) {
+        if (!days.has(owner)) days.set(owner, new Set());
+        for (const ms of frozen) days.get(owner).add(utcDay(ms));
     }
     const today = utcDay(Date.now());
     const byOwner = new Map();
@@ -477,8 +487,10 @@ router.post('/stories/register', express.json({ limit: '4kb' }), async (req, res
             return res.status(409).json({ success: false, error: 'kept as a short' });
         }
 
+        // A Story kept up longer with points keeps its window on a re-register.
         const postedAt = hiveDate(post.created);
-        const expiresAt = new Date(postedAt.getTime() + STORY_TTL_MS);
+        const ttlMs = Math.max(STORY_TTL_MS, (Number(doc.story_ttl_hours) || 0) * 60 * 60 * 1000);
+        const expiresAt = new Date(postedAt.getTime() + ttlMs);
         const set = {
             story: true,
             story_posted_at: postedAt,
@@ -506,4 +518,5 @@ router.post('/stories/register', express.json({ limit: '4kb' }), async (req, res
 
 module.exports = router;
 module.exports.STORY_TTL_MS = STORY_TTL_MS;
+module.exports.storiesChanged = storiesChanged;
 module.exports._test = { keepMessage };

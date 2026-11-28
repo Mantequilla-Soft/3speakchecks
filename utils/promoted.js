@@ -34,6 +34,35 @@ function promotedMatch(req, now = new Date()) {
 }
 
 /**
+ * The feed card of an embed-video row, as GET /feeds/promoted lists it (and the
+ * home spotlight, GET /feeds/spotlight, shows it).
+ */
+function videoCardOf(ev) {
+    return {
+        owner: ev.owner,
+        author: ev.hive_author,
+        permlink: ev.hive_permlink,
+        title: ev.hive_title || ev.originalFilename || '',
+        body: ev.hive_body || '',
+        status: 'published',
+        created: ev.createdAt,
+        created_at: ev.createdAt,
+        duration: ev.duration || 0,
+        tags: ev.hive_tags || [],
+        tags_v2: (ev.hive_tags || []).map((t) => t.toLowerCase()),
+        images: {
+            thumbnail: ev.thumbnail_url || `https://img.3speak.tv/${ev.permlink}/thumbnail.png`,
+            poster: ev.thumbnail_url || `https://img.3speak.tv/${ev.permlink}/poster.jpg`,
+        },
+        spkvideo: {
+            duration: ev.duration || 0,
+            video_v2: ev.permlink,
+            play_url: ev.manifest_cid ? `https://ipfs.3speak.tv/ipfs/${ev.manifest_cid}` : null,
+        },
+    };
+}
+
+/**
  * Dismissals (always) + already-watched (hidewatched=1), on both keys: an embed's
  * uploader can differ from its Hive author. Items carry owner / author / permlink
  * (the Hive permlink), like a feed card. No ?currentuser= → unchanged.
@@ -97,6 +126,6 @@ async function promotionEligibility(db, author, permlink) {
 }
 
 module.exports = {
-    DAY_MS, promotedMatch, filterPromotedForUser, ineligibleReason,
+    DAY_MS, promotedMatch, filterPromotedForUser, ineligibleReason, videoCardOf,
     existingUntilMs, maxDaysLeft, promotionEligibility,
 };

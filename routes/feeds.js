@@ -64,7 +64,7 @@ const { getInterestPool } = require('../utils/interestPool');
 const { getTranscriptionTags } = require('../utils/transcriptionTags');
 const { expandTag } = require('../utils/interestTags');
 const { pickWinner, fetchViewerWeights } = require('../utils/effectiveTags');
-const { promotedMatch, filterPromotedForUser } = require('../utils/promoted');
+const { promotedMatch, filterPromotedForUser, videoCardOf } = require('../utils/promoted');
 
 /**
  * GET /feeds/interests — the "Interests" row / tab.
@@ -803,26 +803,7 @@ router.get('/promoted', async (req, res) => {
             .sort({ promotedUntil: 1 }).limit(limit).toArray();
 
         const videos = embedVideosRaw.map(ev => ({
-            owner: ev.owner,
-            author: ev.hive_author,
-            permlink: ev.hive_permlink,
-            title: ev.hive_title || ev.originalFilename || '',
-            body: ev.hive_body || '',
-            status: 'published',
-            created: ev.createdAt,
-            created_at: ev.createdAt,
-            duration: ev.duration || 0,
-            tags: ev.hive_tags || [],
-            tags_v2: (ev.hive_tags || []).map(t => t.toLowerCase()),
-            images: {
-                thumbnail: ev.thumbnail_url || `https://img.3speak.tv/${ev.permlink}/thumbnail.png`,
-                poster: ev.thumbnail_url || `https://img.3speak.tv/${ev.permlink}/poster.jpg`
-            },
-            spkvideo: {
-                duration: ev.duration || 0,
-                video_v2: ev.permlink,
-                play_url: ev.manifest_cid ? `https://ipfs.3speak.tv/ipfs/${ev.manifest_cid}` : null
-            },
+            ...videoCardOf(ev),
             promoted: true,
             promotedUntil: ev.promotedUntil,
         }));

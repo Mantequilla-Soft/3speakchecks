@@ -145,6 +145,8 @@ an instance behaves:
 | `STREAM_STATS_SECRET` | Shared secret of the live-stream service for `/stream-stats/*` | unset (503) |
 | `PULSE_API_KEY` | Key Video Pulse sends to `/pulse/hot-set` | unset (401) |
 | `PUSH_ADMIN_KEY` | Key for `POST /push/test` | unset (403) |
+| `POINTS_AWARD_SECRET` | Shared secret of the points server for `PUT /promote/points` and `PUT /points/grant` | unset (404) |
+| `AD_POINTS_PER_HBD`, `AD_POINTS_MAX_HBD_MONTH` | Points price of an HBD of self-promotion, and the HBD a user may pay with points per month | `10000`, `2` |
 | `IP_HASH_SECRET`, `PODCAST_ART_SECRET`, `LISTEN_BEAT_KEY` | Server-side HMAC secrets (hashed IPs, art tokens, listen beats) | optional |
 | `AD_PAYOUT_ACTIVE_KEY`, `PPL_PAYOUT_ACTIVE_KEY`, `THREESPEAK_PRO_POSTING_KEY`, `VERIFIED_BADGE_POSTING_KEY` | Hive keys for payouts and broadcasts; only on the instance that runs them | unset |
 
@@ -175,6 +177,7 @@ in `routes/`.
 | `stream secret` | `Authorization: Bearer <STREAM_STATS_SECRET>` (or `X-Api-Key`) |
 | `pulse key` | `Authorization: Bearer <PULSE_API_KEY>` |
 | `push admin` | `X-Admin-Key: <PUSH_ADMIN_KEY>` |
+| `points secret` | `X-Points-Award-Secret: <POINTS_AWARD_SECRET>`, the shared secret of the points server; the route is a 404 while it is unset |
 | `loopback` | Only from the same machine, with no proxy headers; anything else gets 404 |
 
 ### Health
@@ -216,6 +219,7 @@ in `routes/`.
 | GET | `/feeds/trending` | | Videos flagged trending by the scheduled job |
 | GET | `/feeds/trendingSorted` | | Trending ranked by score, with reshare influence |
 | GET | `/feeds/promoted` | | Videos with an active paid promotion |
+| GET | `/feeds/spotlight` | | This ISO week's home spotlight, bought with 3Speak Points, or `null` |
 | GET | `/feeds/discover` | | Discovery ranked by interests and retention, not popularity |
 | GET | `/feeds/interests` | | The Interests row, from its own topic pool |
 | GET | `/feeds/related/:author/:permlink` | | Sidebar recommendations for a watch page |
@@ -397,9 +401,9 @@ Podcast 2.0 feeds and their assets. Not JSON.
 | POST | `/scheduled-posts/update` | `app key` + `signed` | Edit a queued post or draft |
 | POST | `/scheduled-posts/publish` | `app key` + `signed` | Turn a draft into a scheduled post |
 | POST | `/scheduled-posts/cancel` | `app key` + `signed` | Cancel a queued post |
-| GET | `/publish-quota/:owner` | | The daily publish limit for `kind=video` or `short` |
+| GET | `/publish-quota/:owner` | | The daily publish limit for `kind=video` or `short`, with publish slots bought with points as `extra` |
 | GET | `/premieres/upcoming` | | Upcoming and live premieres |
-| GET | `/premieres/:owner/:permlink` | | One premiere |
+| GET | `/premieres/:owner/:permlink` | | One premiere, with its front row seats (`frontRow`) |
 | POST | `/premieres/reminders` | `vouch` | The viewer's premiere reminders |
 | POST | `/premieres/:owner/:permlink/remind` | `vouch` | "Notify me" on or off |
 | GET | `/premieres/:owner/:permlink/chat` | | Premiere chat messages (polled) |
@@ -454,6 +458,7 @@ The first nine routes below also answer under `/analytics/` (for example
 | POST | `/curation/vote` | `vouch` | Report a vote just broadcast from 3Speak |
 | GET | `/promote/quote` | | Price and recipient for paid promotion |
 | GET | `/promote/status/:author/:permlink` | | A video's promotion status |
+| GET | `/promote/eligible/:author/:permlink` | | Whether a video can be promoted, and for how many more days |
 | PUT | `/promote/claim` | `app key` | Claim a promotion; the payment is verified on Hive |
 | GET | `/leaderboard` | | One ranked board (`window`, `metric`) |
 | GET | `/leaderboard/summary` | | Top N of every metric for a window |
@@ -508,7 +513,8 @@ a request body counts as payment.
 | POST | `/advertise/creatives/audio` | `reference` | Submit an audio spot |
 | POST | `/advertise/creatives/listen` | `reference` | Hear a spoken ticker before saving it |
 | GET | `/advertise/selfpromo/options` | | Whether a creator's own video can run as an ad, and the price |
-| POST | `/advertise/selfpromo/book` | | Book that flight (inert until paid through `/claim`) |
+| POST | `/advertise/selfpromo/book` | | Book that flight (inert until paid through `/claim`, or with points) |
+| GET | `/advertise/selfpromo/points-quote` | | Points per HBD and the monthly cap for paying a booking with 3Speak Points |
 | GET | `/advertise/creator/prefs/:account` | | Whether a creator carries ads |
 | POST | `/advertise/creator/prefs` | `signed` | A creator's ad opt-out and settings |
 | POST | `/advertise/creator/video-ads/sync` | `chain` | Copy a video's "ads on this video" choice from its Hive post |
@@ -598,6 +604,22 @@ incubation service; these routes pass reads through to it.
 | POST | `/stream-stats/clips-ready` | `stream secret` | A stream's clips are cut; notify host and clippers |
 | GET | `/stream-stats/:streamId` | `stream secret` | A stream's aggregate |
 | GET | `/pulse/hot-set` | `pulse key` | Old videos people are watching again, for Video Pulse |
+| PUT | `/promote/points` | `points secret` | Credit a promotion paid with 3Speak Points (idempotent on `spendId`) |
+| PUT | `/points/grant` | `points secret` | Fulfil a points shop item (idempotent on `spendId`; 409 means refund) |
+| GET | `/points/grant/check` | | Whether a points shop item could be granted, before the points are taken |
+
+The points shop items `PUT /points/grant` fulfils, by `item` (the fields come with
+it in the body, or the query of the check):
+
+| Item | Fields | What it does | Refusals (409) |
+|---|---|---|---|
+| `publishslot` | `kind` | One more `video` or `short` in the daily publish limit for 24 hours | `not_needed` |
+| `story48` | `author`, `permlink` | The user's live Story stays up 48 hours from its post time | `not_a_live_story`, `already_extended` |
+| `storyfreeze` | `day` | A UTC day of the last 14 without a Story counts for the streak; 2 a month | `not_needed`, `too_old`, `monthly_limit` |
+| `spotlight` | `author`, `permlink`, `week`, `bid` | The home spotlight for an ISO week (`2026-W49`), any promotable video | `ineligible`, `week_taken` |
+| `adcredit` | `campaignId`, `hbd` | Pays the user's self-promotion booking, exactly its unpaid HBD; `AD_POINTS_MAX_HBD_MONTH` a month | `not_payable`, `monthly_limit` |
+| `premierefront` | `owner`, `permlink` | A front row seat at a premiere that has not ended | `not_a_premiere`, `ended`, `already` |
+| `encode` | `author`, `permlink` | The user's waiting encoding job goes first in line | `not_waiting`, `already` |
 
 ## Development and tests
 

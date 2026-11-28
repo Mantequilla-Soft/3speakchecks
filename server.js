@@ -120,6 +120,7 @@ app.use('/audio/listen', require('./routes/audioListen')); // listening time for
 app.use('/audio', audioRoutes);
 app.use('/sounds', require('./routes/sounds')); // sound pages: a sound and the Shorts using it (before the streamStats gate)
 app.use('/feeds', require('./routes/continueWatching')); // POST /feeds/continue-watching (+ /hide), the home strip
+app.use('/feeds', require('./routes/spotlight')); // GET /feeds/spotlight, the home spotlight bought with points
 app.use('/feeds', feedsRoutes);
 app.use('/feeds', watchedFeedRoutes);              // /feeds/watched/:username (history as cards)
 app.use('/rss', rssRoutes);
@@ -157,6 +158,7 @@ app.use('/', require('./routes/curation'));    // GET /curation/:user, the curat
 app.use('/', require('./routes/boosts'));      // GET /boosts/:author/:permlink, a post's boost wall; same ordering rule
 app.use('/', require('./routes/shortsChallenges')); // weekly Shorts challenge + team review (admin); same ordering rule
 app.use('/', require('./routes/publishQuota')); // GET /publish-quota/:owner, the daily publish limit; same ordering rule
+app.use('/', require('./routes/pointsGrant')); // PUT /points/grant (+ /check), the points shop items; same ordering rule
 app.use('/advertise', advertiseRoutes);   // same reason as above: must precede streamStatsRoutes
 app.use('/advertise', adCampaignRoutes);  // booking + payment, same mount, same ordering rule
 app.use('/advertise', adSelfPromoRoutes); // a creator promoting their OWN video, same mount

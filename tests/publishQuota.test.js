@@ -81,7 +81,7 @@ describe('GET /publish-quota/:owner', () => {
     const res = await quota({ kind: 'video' }).expect(200);
     expect(res.headers['cache-control']).toBe('no-store');
     expect(res.body).toEqual({
-      success: true, enabled: true, exempt: false, reason: null, kind: 'video', limit: 1, window_hours: 24,
+      success: true, enabled: true, exempt: false, reason: null, kind: 'video', limit: 1, extra: 0, window_hours: 24,
       at: NOW.toISOString(), allowed: true, conflicts: [], next_free_at: NOW.toISOString(),
     });
   });
@@ -194,7 +194,7 @@ describe('GET /publish-quota/:owner', () => {
     await upload('vid8');
     process.env.PUBLISH_DAILY_LIMITS_ENABLED = 'false';
     expect((await quota({ kind: 'video' })).body).toEqual({
-      success: true, enabled: false, exempt: false, reason: null, kind: 'video', limit: 1, window_hours: 24,
+      success: true, enabled: false, exempt: false, reason: null, kind: 'video', limit: 1, extra: 0, window_hours: 24,
       at: NOW.toISOString(), allowed: true, conflicts: [], next_free_at: null,
     });
   });
@@ -209,7 +209,7 @@ describe('GET /publish-quota/:owner', () => {
     await upload('vid10');
     jest.spyOn(appDb.getDb(), 'collection').mockImplementation(() => { throw new Error('mongo down'); });
     expect((await quota({ kind: 'video', at: iso(H) }).expect(200)).body).toEqual({
-      success: true, enabled: true, exempt: false, reason: null, kind: 'video', limit: 1, window_hours: 24,
+      success: true, enabled: true, exempt: false, reason: null, kind: 'video', limit: 1, extra: 0, window_hours: 24,
       at: iso(H), allowed: true, conflicts: [], next_free_at: null,
     });
   });

@@ -53,7 +53,8 @@ const DATA_SCOPE = [
   { key: 'podcasts', label: 'Podcasts', detail: 'Outside podcasts you follow and how far you listened to their episodes.', onChain: false },
   { key: 'curation_votes', label: 'Votes cast on 3Speak', detail: 'Which posts you upvoted while signed in on 3Speak, for your Curation page.', onChain: false },
   { key: 'comment_inbox', label: 'Comment inbox', detail: 'Which comments on your content you marked done in your comment inbox.', onChain: false },
-  { key: 'premieres', label: 'Premieres', detail: 'Messages you wrote in a premiere chat and the premieres you asked to be reminded of.', onChain: false },
+  { key: 'premieres', label: 'Premieres', detail: 'Messages you wrote in a premiere chat, the premieres you asked to be reminded of and your front row seats.', onChain: false },
+  { key: 'points_shop', label: '3Speak Points purchases', detail: 'What you bought with 3Speak Points that 3Speak fulfils: extra publish slots, longer Stories, frozen Story days, home spotlights and faster encoding.', onChain: false },
   { key: 'subscriptions', label: 'Subscription records', detail: 'Your 3Speak Pro subscription and payment records, if any.', onChain: true },
 ];
 

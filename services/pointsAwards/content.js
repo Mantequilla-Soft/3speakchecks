@@ -10,7 +10,8 @@
  *   invited      referrals only, like ad referrals) once the newcomer's first video
  *                is out: `referral` to the referrer, `invited` to the newcomer
  *   storystreak  every 7th day of a run of consecutive UTC days with a story
- *                (`story_posted_at`), counting days from the launch on
+ *                (`story_posted_at`) or a day frozen with points
+ *                (story_streak_freezes), counting days from the launch on
  *   challenge    a Shorts challenge entry the team approved (`checked: true`)
  *   remixed      a remix or reaction of your post by someone else, to you
  *   tip          a tip sent from 3Speak (`supports`: Hive and Lightning), to the
@@ -20,6 +21,7 @@
 const { referralsFor, PAID_SOURCES } = require('../adReferrals');
 const { weekIdOf } = require('../../utils/shortsChallenge');
 const { windowStart, dayKey, dayStartMs, postKey, DAY_MS } = require('./common');
+const { frozenDays } = require('../pointsShop/storyFreeze');
 
 // Lightning tips are recorded in sats and never converted (services/lightningSupports.js),
 // so the points need a rate. Sats in one HBD (about one US dollar).
@@ -106,6 +108,11 @@ async function storyStreakAwards({ db, now, launch }) {
     for (const r of rows) {
         if (!days.has(r.owner)) days.set(r.owner, new Set());
         days.get(r.owner).add(dayStartMs(r.story_posted_at));
+    }
+    // A frozen day is a Story day (only for people with a real story in the window).
+    for (const [user, frozen] of await frozenDays(db, from.getTime(), users)) {
+        if (!days.has(user)) days.set(user, new Set());
+        for (const d of frozen) days.get(user).add(d);
     }
     const out = [];
     for (const [user, set] of [...days].sort(([a], [b]) => (a < b ? -1 : 1))) {
