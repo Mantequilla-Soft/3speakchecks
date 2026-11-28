@@ -3,7 +3,7 @@
  * hangouts server's test/lib/pointsNotify.test.ts. The ledger is a stand-in
  * (tests/points/fakeCore.js); its earned() grouping is the core's to test.
  */
-jest.mock('../../services/points/ledger', () => require('./fakeCore').ledger, { virtual: true });
+jest.mock('../../services/points/ledger', () => require('./fakeCore').ledger);
 
 const fake = require('./fakeCore');
 const { NOTIFY_LIMIT_MAX, QUIET_KINDS, buildNotifications, pointsNotifications } = require('../../services/points/notify');

@@ -4,11 +4,11 @@
  */
 process.env.POINTS_ENABLED = 'true';
 
-jest.mock('../../services/points/points', () => require('./_fakeCore').points, { virtual: true });
-jest.mock('../../services/points/ledger', () => require('./_fakeCore').ledger, { virtual: true });
-jest.mock('../../services/points/token', () => require('./_fakeCore').token, { virtual: true });
-jest.mock('../../services/points/magi', () => require('./_fakeCore').magi, { virtual: true });
-jest.mock('../../services/points/awards', () => require('./_fakeCore').awards, { virtual: true });
+jest.mock('../../services/points/points', () => require('./_fakeCore').points);
+jest.mock('../../services/points/ledger', () => require('./_fakeCore').ledger);
+jest.mock('../../services/points/token', () => require('./_fakeCore').token);
+jest.mock('../../services/points/magi', () => require('./_fakeCore').magi);
+jest.mock('../../services/points/awards', () => require('./_fakeCore').awards);
 
 const testDb = require('../helpers/db');
 const { startStub } = require('../routes-misc/_fixtures');

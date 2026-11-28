@@ -3,12 +3,12 @@
  * setStreakFreezes when it loads). A sign-in may come before anything loaded the
  * shop, so services/points/awards.js loads it itself, once.
  */
-jest.mock('../../services/points/points', () => require('./fakeCore').points, { virtual: true });
+jest.mock('../../services/points/points', () => require('./fakeCore').points);
 // The shop's module: loading it registers its freezes, like the real one.
 jest.mock('../../services/points/shopAccount', () => {
     require('../../services/points/awards').setStreakFreezes(async () => ['2026-11-25']);
     return {};
-}, { virtual: true });
+});
 
 const awards = require('../../services/points/awards');
 

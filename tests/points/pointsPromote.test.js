@@ -7,10 +7,10 @@
  */
 process.env.POINTS_ENABLED = 'true';
 
-jest.mock('../../services/points/points', () => require('./_fakeCore').points, { virtual: true });
-jest.mock('../../services/points/token', () => require('./_fakeCore').token, { virtual: true });
-jest.mock('../../services/points/http', () => require('./_fakeCore').http, { virtual: true });
-jest.mock('../../utils/pointsAuth', () => require('./_fakeCore').auth, { virtual: true });
+jest.mock('../../services/points/points', () => require('./_fakeCore').points);
+jest.mock('../../services/points/token', () => require('./_fakeCore').token);
+jest.mock('../../services/points/http', () => require('./_fakeCore').http);
+jest.mock('../../utils/pointsAuth', () => require('./_fakeCore').auth);
 
 const request = require('supertest');
 const testDb = require('../helpers/db');

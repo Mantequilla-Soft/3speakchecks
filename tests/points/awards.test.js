@@ -5,8 +5,8 @@
  * and double points. The core store is a stand-in (tests/points/fakeCore.js);
  * the award store is the memory one here and the Mongo one at the end.
  */
-jest.mock('../../services/points/points', () => require('./fakeCore').points, { virtual: true });
-jest.mock('../../services/points/ledger', () => require('./fakeCore').ledger, { virtual: true });
+jest.mock('../../services/points/points', () => require('./fakeCore').points);
+jest.mock('../../services/points/ledger', () => require('./fakeCore').ledger);
 jest.mock('../../utils/hive', () => ({ hiveRpcCall: jest.fn() }));
 
 const fake = require('./fakeCore');

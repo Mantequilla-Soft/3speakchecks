@@ -5,16 +5,16 @@
  * shop's streak freezes are stand-ins (tests/points/fakeCore.js); the award
  * store is Mongo.
  */
-jest.mock('../../services/points/points', () => require('./fakeCore').points, { virtual: true });
-jest.mock('../../services/points/ledger', () => require('./fakeCore').ledger, { virtual: true });
-jest.mock('../../services/points/transfer', () => ({ TRANSFER_MAX: 10000000 }), { virtual: true });
+jest.mock('../../services/points/points', () => require('./fakeCore').points);
+jest.mock('../../services/points/ledger', () => require('./fakeCore').ledger);
+jest.mock('../../services/points/transfer', () => ({ TRANSFER_MAX: 10000000 }));
 jest.mock('../../services/points/shopAccount', () => ({
     FREEZES_PER_MONTH: 2,
     missedDays: jest.fn(async () => ['2026-11-20']),
     freezesThisMonth: jest.fn(async () => 1),
-}), { virtual: true });
-jest.mock('../../services/points/config', () => require('./fakeCore').config, { virtual: true });
-jest.mock('../../utils/pointsAuth', () => require('./fakeCore').auth, { virtual: true });
+}));
+jest.mock('../../services/points/config', () => require('./fakeCore').config);
+jest.mock('../../utils/pointsAuth', () => require('./fakeCore').auth);
 
 const request = require('supertest');
 const fake = require('./fakeCore');

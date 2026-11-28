@@ -11,12 +11,12 @@ process.env.MEMBERSHIPS_ENABLED = 'true';
 process.env.POINTS_TOKEN_CONTRACT = 'vsc1test';
 process.env.SUBS_CONTRACT_ID = 'vsc1subs';
 
-jest.mock('../../services/points/points', () => require('./_fakeCore').points, { virtual: true });
-jest.mock('../../services/points/ledger', () => require('./_fakeCore').ledger, { virtual: true });
-jest.mock('../../services/points/token', () => require('./_fakeCore').token, { virtual: true });
-jest.mock('../../services/points/magi', () => require('./_fakeCore').magi, { virtual: true });
-jest.mock('../../services/points/http', () => require('./_fakeCore').http, { virtual: true });
-jest.mock('../../utils/pointsAuth', () => require('./_fakeCore').auth, { virtual: true });
+jest.mock('../../services/points/points', () => require('./_fakeCore').points);
+jest.mock('../../services/points/ledger', () => require('./_fakeCore').ledger);
+jest.mock('../../services/points/token', () => require('./_fakeCore').token);
+jest.mock('../../services/points/magi', () => require('./_fakeCore').magi);
+jest.mock('../../services/points/http', () => require('./_fakeCore').http);
+jest.mock('../../utils/pointsAuth', () => require('./_fakeCore').auth);
 
 const request = require('supertest');
 const testDb = require('../helpers/db');

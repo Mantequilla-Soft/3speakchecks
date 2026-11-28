@@ -6,8 +6,8 @@
  */
 process.env.POINTS_ENABLED = 'true';
 process.env.POINTS_WRITER = 'true';
-jest.mock('../../services/points/config', () => require('../points/fakeCore').config, { virtual: true });
-jest.mock('../../services/points/points', () => require('../points/fakeCore').points, { virtual: true });
+jest.mock('../../services/points/config', () => require('../points/fakeCore').config);
+jest.mock('../../services/points/points', () => require('../points/fakeCore').points);
 jest.mock('../../utils/hiddenCreators', () => ({ hiddenListSync: jest.fn(() => ['hiddenguy']) }));
 jest.mock('../../utils/hafsql', () => ({
     query: jest.fn(async (sql) => (/order by block_num desc limit 1/.test(sql) ? [{ head: 1 }] : [])),

@@ -5,7 +5,7 @@
  */
 process.env.POINTS_ENABLED = 'true';
 process.env.POINTS_WRITER = 'true';
-jest.mock('../services/points/config', () => require('./points/fakeCore').config, { virtual: true });
+jest.mock('../services/points/config', () => require('./points/fakeCore').config);
 // Launched before the months these tests pay, so the launch cut-off does not hide them.
 process.env.POINTS_AWARDS_SINCE = '2026-10-01';
 jest.mock('../utils/db', () => ({ getDb: jest.fn() }));

@@ -5,8 +5,8 @@
  * applyPointsNow doubling earnings with the REAL services/points/events.js, and
  * the ledger's earned() grouping.
  *
- *   jest.mock('../../services/points/points', () => require('./fakeCore').points, { virtual: true });
- *   jest.mock('../../services/points/ledger', () => require('./fakeCore').ledger, { virtual: true });
+ *   jest.mock('../../services/points/points', () => require('./fakeCore').points);
+ *   jest.mock('../../services/points/ledger', () => require('./fakeCore').ledger);
  *
  * and for the routes the switches (config) and the session check (auth).
  */

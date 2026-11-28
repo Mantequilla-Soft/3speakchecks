@@ -29,6 +29,10 @@ const {
     boostReward, liveAllowance, pairDue, pairForget, pointsAccount, pointsMultiplier, pointsStore, returnLiveAllowance,
 } = require('./points');
 const { POINTS_KINDS, ledgerStore, newRow } = require('./ledger');
+// Static requires (agent B's modules): a dynamic require(`./${name}`) let a
+// test file's mock and the real module disagree inside one Jest worker.
+const awards = require('./awards');
+const quests = require('./quests');
 
 const LIVE_KINDS = new Set(['watch', 'stream', 'chat', 'raid', 'battle', 'boost']);
 const ID_RE = /^[A-Za-z0-9_:.@|/~+=-]{1,200}$/;
@@ -59,16 +63,6 @@ function basePoints(kind, row) {
     }
 }
 
-/** Agent B's module `name` (awards, quests), or null while it is not there. */
-function optional(name) {
-    try {
-        return require(`./${name}`);
-    } catch (err) {
-        if (err && err.code === 'MODULE_NOT_FOUND' && err.message.includes(`'./${name}'`)) return null;
-        throw err;
-    }
-}
-
 /** Most live-watching minutes one row may add to the weekly quest. */
 const QUEST_MINUTES_MAX = 120;
 
@@ -78,8 +72,6 @@ const QUEST_MINUTES_MAX = 120;
  * too. In memory there, never in Mongo (viewing time needs consent).
  */
 async function noteQuestMinutes(live, results) {
-    const quests = optional('quests');
-    if (!quests || typeof quests.noteLiveWatch !== 'function') return;
     for (const e of live) {
         if (e.kind !== 'watch') continue;
         const outcome = results[e.i].outcome;
@@ -184,20 +176,15 @@ async function payLive(live, results) {
     }
 }
 
-async function payAwards(awards, results, now) {
-    const mod = optional('awards');
-    if (!mod || typeof mod.awardPoints !== 'function') {
-        for (const a of awards) results[a.i].outcome = 'error';
-        return;
-    }
+async function payAwards(list, results, now) {
     let outcomes;
     try {
-        outcomes = await mod.awardPoints(awards.map((a) => a.item), now);
+        outcomes = await awards.awardPoints(list.map((a) => a.item), now);
     } catch {
-        for (const a of awards) results[a.i].outcome = 'error';
+        for (const a of list) results[a.i].outcome = 'error';
         return;
     }
-    awards.forEach((a, k) => {
+    list.forEach((a, k) => {
         const o = outcomes[k];
         if (!o) { results[a.i].outcome = 'error'; return; }
         if (o.awarded) { results[a.i].outcome = 'paid'; results[a.i].amount = o.points ?? 0; return; }

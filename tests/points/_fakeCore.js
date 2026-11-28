@@ -6,7 +6,7 @@
  * and the spends live in `state`. The commerce modules' own collections are
  * real (the test database).
  *
- *   jest.mock('../../services/points/points', () => require('./_fakeCore').points, { virtual: true });
+ *   jest.mock('../../services/points/points', () => require('./_fakeCore').points);
  *
  * Auth: `x-test-user: <account>` is a signed-in user; `x-points-internal:
  * <POINTS_INTERNAL_SECRET>` is hangouts.

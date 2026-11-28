@@ -4,8 +4,10 @@
  * idempotent ids (a resent batch pays nothing twice). Agent B's awards and
  * quests modules are mocked: this is the hand-over, not their rules.
  */
-jest.mock('../../services/points/awards', () => ({ awardPoints: jest.fn() }), { virtual: true });
-jest.mock('../../services/points/quests', () => ({ noteLiveWatch: jest.fn(async () => {}) }), { virtual: true });
+// Plain mocks of the real files (a virtual mock of a file that exists could
+// lose to the real module when another test file ran first in the worker).
+jest.mock('../../services/points/awards', () => ({ awardPoints: jest.fn() }));
+jest.mock('../../services/points/quests', () => ({ noteLiveWatch: jest.fn(async () => {}) }));
 
 const { freshPoints, resetAll } = require('./fakes');
 const awards = require('../../services/points/awards');

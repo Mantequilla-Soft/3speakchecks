@@ -3,7 +3,7 @@
  * test/lib/pointsQuests.test.ts. The core store is a stand-in
  * (tests/points/fakeCore.js), the award store the memory one.
  */
-jest.mock('../../services/points/points', () => require('./fakeCore').points, { virtual: true });
+jest.mock('../../services/points/points', () => require('./fakeCore').points);
 
 const fake = require('./fakeCore');
 const { awardPoints, memoryAwardStore, setAwardBanCheck, setAwardStore } = require('../../services/points/awards');
