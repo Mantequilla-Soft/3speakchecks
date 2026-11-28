@@ -1,15 +1,17 @@
 /**
  * 3Speak Points awards (services/pointsAwards.js): last month's #1 per main
- * leaderboard board and remixes/reactions, sent to the points server. Mongo
- * and the points server are stand-ins.
+ * leaderboard board and remixes/reactions, paid in process. Mongo and the
+ * payer (services/points/awards.js awardPoints) are stand-ins.
  */
-process.env.POINTS_AWARD_URL = 'https://points.test';
-process.env.POINTS_AWARD_SECRET = 'secret-for-tests';
+process.env.POINTS_ENABLED = 'true';
+process.env.POINTS_WRITER = 'true';
 // Launched before the months these tests pay, so the launch cut-off does not hide them.
 process.env.POINTS_AWARDS_SINCE = '2026-10-01';
 jest.mock('../utils/db', () => ({ getDb: jest.fn() }));
 jest.mock('../utils/hiddenCreators', () => ({ hiddenListSync: jest.fn(() => ['hiddenguy']) }));
 jest.mock('../utils/hafsql', () => ({ query: jest.fn(async () => [{ head: 1 }]) }));
+// The in-process payer the scheduled runs use (the runs below pass their own).
+jest.mock('../services/points/awards', () => ({ awardPoints: jest.fn(async () => { throw new Error('store down'); }) }));
 
 const { monthlyWinners, remixAwards, previousMonth, runPointsAwards, RANK_METRICS, FINDERS } = require('../services/pointsAwards');
 
@@ -143,7 +145,7 @@ describe('remixAwards', () => {
 });
 
 describe('runPointsAwards', () => {
-    test('sends what has no final answer yet with the secret, and logs the final answers', async () => {
+    test('pays what has no final answer yet, as the finders\' kinds, and logs the final answers', async () => {
         const now = Date.parse('2026-12-03T12:00:00Z');
         const db = fakeDb({
             daily: [row('alice', 10, { video_uploads: 1 })],
@@ -153,46 +155,52 @@ describe('runPointsAwards', () => {
             ],
             log: [{ id: 'remix:carol/r0', result: 'awarded' }],
         });
-        const fetchImpl = jest.fn(async (url, init) => {
-            const { awards } = JSON.parse(init.body);
-            return {
-                ok: true,
-                json: async () => ({ results: awards.map((a) => (a.kind === 'rank' ? { id: a.id, awarded: true, points: 100 } : { id: a.id, awarded: false, reason: 'error' })) }),
-            };
-        });
-        const out = await runPointsAwards({ now, db, fetchImpl, finders: RANK_AND_REMIX });
-        expect(fetchImpl).toHaveBeenCalledTimes(1);
-        const [url, init] = fetchImpl.mock.calls[0];
-        expect(url).toBe('https://points.test/points/awards');
-        expect(init.headers['x-points-award-secret']).toBe('secret-for-tests');
-        expect(JSON.parse(init.body).awards.map((a) => a.id)).toEqual(['rank:2026-11:video_uploads', 'remix:carol/r1']);
+        const award = jest.fn(async (awards) => awards.map((a) => (a.kind === 'rank' ? { id: a.id, awarded: true, points: 100 } : { id: a.id, awarded: false, reason: 'error' })));
+        const out = await runPointsAwards({ now, db, award, finders: RANK_AND_REMIX });
+        expect(award).toHaveBeenCalledTimes(1);
+        const [sent, at] = award.mock.calls[0];
+        expect(sent.map((a) => a.id)).toEqual(['rank:2026-11:video_uploads', 'remix:carol/r1']);
+        expect(at).toBe(now);
         expect(out).toEqual({ sent: 2, awarded: 1 });
-        // 'error' is not final: sent again next run. 'awarded' is.
+        // 'error' is not final: sent again next run. 'awarded' is, logged with its user.
         expect(db.logged.map((l) => l.id)).toEqual(['remix:carol/r0', 'rank:2026-11:video_uploads']);
+        expect(db.logged[1]).toMatchObject({ user: 'alice', result: 'awarded' });
     });
 
-    test('the points server failing throws (the next run tries again)', async () => {
+    test('by default pays through services/points/awards.js as an outside sender', async () => {
+        const { awardPoints } = require('../services/points/awards');
+        awardPoints.mockResolvedValueOnce([]);
+        const now = Date.parse('2026-12-03T12:00:00Z');
+        await runPointsAwards({ now, db: fakeDb({ daily: [row('alice', 10, { video_uploads: 1 })] }), finders: RANK_AND_REMIX });
+        expect(awardPoints).toHaveBeenCalledWith([{ id: 'rank:2026-11:video_uploads', user: 'alice', kind: 'rank' }], now, { external: true });
+    });
+
+    test('the payer failing throws (the next run tries again)', async () => {
         const db = fakeDb({ daily: [row('alice', 10, { video_uploads: 1 })] });
-        await expect(runPointsAwards({ now: Date.parse('2026-12-03T12:00:00Z'), db, finders: RANK_AND_REMIX, fetchImpl: async () => ({ ok: false, status: 502 }) }))
-            .rejects.toThrow('502');
+        await expect(runPointsAwards({ now: Date.parse('2026-12-03T12:00:00Z'), db, finders: RANK_AND_REMIX, award: async () => { throw new Error('store down'); } }))
+            .rejects.toThrow('store down');
     });
 });
 
 describe('schedule', () => {
     afterEach(() => { jest.useRealTimers(); });
 
-    test('off without the URL and secret: no timers, a run does nothing', () => {
+    test('off unless points are on AND this is the writer: no timers, a run does nothing', () => {
         jest.isolateModules(() => {
-            const saved = process.env.POINTS_AWARD_URL;
-            delete process.env.POINTS_AWARD_URL;
+            delete process.env.POINTS_WRITER;
             const log = jest.spyOn(console, 'log').mockImplementation(() => {});
             const svc = require('../services/pointsAwards');
             const timer = jest.spyOn(global, 'setTimeout');
             svc.schedule();
             expect(timer).not.toHaveBeenCalled();
             expect(log.mock.calls[0][0]).toMatch(/disabled/);
-            process.env.POINTS_AWARD_URL = saved;
-            return expect(svc.runPointsAwards({ db: fakeDb() })).resolves.toEqual({ sent: 0, awarded: 0 });
+            const out = svc.runPointsAwards({ db: fakeDb() });
+            process.env.POINTS_WRITER = 'true';
+            process.env.POINTS_ENABLED = 'false';
+            expect(svc.finderOn()).toBe(false);
+            process.env.POINTS_ENABLED = 'true';
+            expect(svc.finderOn()).toBe(true);
+            return expect(out).resolves.toEqual({ sent: 0, awarded: 0 });
         });
     });
 
@@ -209,22 +217,20 @@ describe('schedule', () => {
             return base(name);
         };
         getDb.mockReturnValue(db);
-        global.fetch = jest.fn(async () => ({ ok: false, status: 503 }));
         const log = jest.spyOn(console, 'log').mockImplementation(() => {});
         const err = jest.spyOn(console, 'error').mockImplementation(() => {});
         jest.isolateModules(() => { require('../services/pointsAwards').schedule(); });
         expect(log.mock.calls[0][0]).toMatch(/scheduled every 60min/);
         await jest.advanceTimersByTimeAsync(9 * 60 * 1000);
         await jest.advanceTimersByTimeAsync(60 * 60 * 1000);
-        expect(indexes).toEqual(['award_id', 'award_ttl']);
+        expect(indexes).toEqual(['award_id', 'award_ttl', 'award_user']);
         // The activity sync: a minute after start, then every 2 minutes, each from
         // 5 minutes before the previous one started (6 hours back the first time).
         expect(sessionReads).toHaveLength(35);
         expect(sessionReads[0]).toEqual(new Date(Date.parse('2026-12-03T06:00:00Z')));
         expect(sessionReads[1]).toEqual(new Date(Date.parse('2026-12-03T11:56:00Z')));
-        expect(global.fetch).toHaveBeenCalledTimes(2);
         expect(err.mock.calls[0][0]).toMatch(/run failed/);
-        delete global.fetch;
+        expect(err.mock.calls.filter((c) => /run failed/.test(c[0]))).toHaveLength(2);
     });
 
     test('an index failure is logged and tried again next tick', async () => {
@@ -246,9 +252,9 @@ describe('schedule', () => {
         expect(err.mock.calls[0][0]).toMatch(/index setup failed/);
     });
 
-    test('a points server answer without results counts nothing', async () => {
+    test('a payer answer without results counts nothing', async () => {
         const db = fakeDb({ daily: [row('alice', 10, { video_uploads: 1 })] });
-        const out = await runPointsAwards({ now: Date.parse('2026-12-03T12:00:00Z'), db, finders: RANK_AND_REMIX, fetchImpl: async () => ({ ok: true, json: async () => ({}) }) });
+        const out = await runPointsAwards({ now: Date.parse('2026-12-03T12:00:00Z'), db, finders: RANK_AND_REMIX, award: async () => undefined });
         expect(out).toEqual({ sent: 1, awarded: 0 });
         expect(db.logged).toEqual([]);
     });

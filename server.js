@@ -476,9 +476,9 @@ async function startServer() {
     // env (account + posting key); logs "disabled" when credentials aren't set.
     scheduleVerifiedFollow();
 
-    // 3Speak Points awards: last month's #1 of every main leaderboard board and
-    // remixes/reactions, sent to the points server (hangouts) that pays and
-    // mints them. Self-gated on POINTS_AWARD_URL + POINTS_AWARD_SECRET.
+    // 3Speak Points awards: last month's #1 of every main leaderboard board,
+    // remixes/reactions and the other finders, paid in process
+    // (services/points/awards.js). Self-gated on POINTS_ENABLED + POINTS_WRITER.
     schedulePointsAwards();
 
     // Pay-per-listen weekly payout (period ends Sun 00:00 UTC, checked every

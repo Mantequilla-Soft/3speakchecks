@@ -131,6 +131,10 @@ const OWNED = [
   // follower count baseline, worn cosmetics and daily stream extras.
   { coll: 'points-activity', field: 'user', scope: 'points' },
   { coll: 'points-follower-base', field: '_id', scope: 'points' },
+  // Which award ids the finders already had a final answer for (services/pointsAwards.js,
+  // 120 day TTL). Deleting it only makes the next run ask again: the payment itself is
+  // in points-awards (EXPORT_ONLY), which answers `already`.
+  { coll: 'points-award-log', field: 'user', scope: 'points' },
   { coll: 'points-cosmetics', field: 'user', scope: 'points' },
   { coll: 'stream-extra', field: 'user', scope: 'points' },
   // Channel memberships (utils/memberships.js): channels the account is a member

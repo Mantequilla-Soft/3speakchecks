@@ -1,6 +1,7 @@
 /**
- * 3Speak Points awards the checker knows about, sent to the points server
- * (hangouts, live.3speak.tv) which pays them and mints them as 3SP:
+ * 3Speak Points awards the checker knows about, paid in process by
+ * services/points/awards.js (awardPoints), which mints them as 3SP like any
+ * other earning:
  *
  *   rank    the #1 of each main leaderboard board for the last calendar month
  *           (100 points each), summed from `leaderboard-daily`. Boards are the
@@ -22,11 +23,12 @@
  *   services/pointsAwards/activity.js fills from the open player and listen
  *   sessions every POINTS_ACTIVITY_SYNC_MIN minutes.
  *
- * The points server decides amounts and limits (once per board and month,
- * once per source post per maker, daily caps) and every award id pays once
- * there, so sending one twice is harmless. Final answers are kept in
- * `points-award-log` so the same id is not sent every hour. A finder that fails
- * (HafSQL down, say) is logged and skipped; the others still send.
+ * awardPoints decides amounts and limits (once per board and month, once per
+ * source post per maker, daily caps) and every award id pays once (the
+ * `points-awards` collection), so sending one twice is harmless. Final answers
+ * are kept in `points-award-log` so the same id is not tried every hour. A
+ * finder that fails (HafSQL down, say) is logged and skipped; the others still
+ * send.
  *
  * Nothing from before the launch is paid: POINTS_AWARDS_SINCE (a date), or when
  * unset the UTC day of the first run, stored in `points-award-state` so a restart
@@ -36,7 +38,9 @@
  * on /leaderboard. Hidden creators and banned accounts (contentcreators.banned)
  * earn no award of any kind.
  *
- * Off unless POINTS_AWARD_URL and POINTS_AWARD_SECRET are both set.
+ * Off unless POINTS_ENABLED=true, and only on the ONE instance with
+ * POINTS_WRITER=true (the checker runs in more than one place): the finders'
+ * sends and the activity sync are timers.
  */
 
 const { getDb } = require('../utils/db');
@@ -49,8 +53,9 @@ const hive = require('./pointsAwards/hive');
 const { challengeWinAwards } = require('./pointsAwards/challengeWin');
 const { dayStartMs } = require('./pointsAwards/common');
 
-const AWARD_URL = (process.env.POINTS_AWARD_URL || '').trim().replace(/\/+$/, '');
-const AWARD_SECRET = (process.env.POINTS_AWARD_SECRET || '').trim();
+const flag = (v) => String(v || '').trim().toLowerCase() === 'true';
+/** Points on and this instance is the one writer: read per call (tests set them). */
+const finderOn = () => flag(process.env.POINTS_ENABLED) && flag(process.env.POINTS_WRITER);
 const INTERVAL_MIN = Math.max(5, parseFloat(process.env.POINTS_AWARD_INTERVAL_MIN || '60'));
 const FIRST_RUN_MS = Math.max(0, parseFloat(process.env.POINTS_AWARD_FIRST_RUN_MIN || '9')) * 60 * 1000;
 const REMIX_WINDOW_HOURS = 72;
@@ -206,21 +211,12 @@ async function unsent(db, awards) {
     return awards.filter((a) => !seen.has(a.id));
 }
 
-async function post(awards, fetchImpl = fetch) {
-    const res = await fetchImpl(`${AWARD_URL}/points/awards`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', 'x-points-award-secret': AWARD_SECRET },
-        body: JSON.stringify({ awards }),
-        signal: AbortSignal.timeout(30_000),
-    });
-    if (!res.ok) throw new Error(`points server answered ${res.status}`);
-    const body = await res.json();
-    return Array.isArray(body?.results) ? body.results : [];
-}
+/** Pay a chunk in process, as the finders' kinds only (like the old POST /points/awards). */
+const payInProcess = (awards, now) => require('./points/awards').awardPoints(awards, now, { external: true });
 
-/** One run: build the awards, send what has no final answer yet, log those. */
-async function runPointsAwards({ now = Date.now(), db = getDb(), fetchImpl = fetch, finders = FINDERS } = {}) {
-    if (!AWARD_URL || !AWARD_SECRET) return { sent: 0, awarded: 0 };
+/** One run: build the awards, pay what has no final answer yet, log those. */
+async function runPointsAwards({ now = Date.now(), db = getDb(), award = payInProcess, finders = FINDERS } = {}) {
+    if (!finderOn()) return { sent: 0, awarded: 0 };
     const hidden = new Set(hiddenListSync());
     const excluded = new Set([...hidden, ...LEADERBOARD_EXCLUDED_USERS]);
     const launch = await launchDate(db, now);
@@ -231,9 +227,10 @@ async function runPointsAwards({ now = Date.now(), db = getDb(), fetchImpl = fet
     let awarded = 0;
     for (let i = 0; i < todo.length; i += SEND_CHUNK) {
         const chunk = todo.slice(i, i + SEND_CHUNK);
-        const results = await post(chunk, fetchImpl);
+        const results = (await award(chunk, now)) || [];
         sent += chunk.length;
         const final = results.filter((r) => r && r.id && (r.awarded || FINAL_REASONS.has(r.reason)));
+        const userOf = new Map(chunk.map((a) => [a.id, a.user]));
         awarded += results.filter((r) => r && r.awarded).length;
         if (final.length && ENABLE_MONGO_WRITES) {
             const at = new Date(now);
@@ -241,7 +238,8 @@ async function runPointsAwards({ now = Date.now(), db = getDb(), fetchImpl = fet
             await db.collection(LOG).bulkWrite(final.map((r) => ({
                 updateOne: {
                     filter: { id: r.id },
-                    update: { $setOnInsert: { id: r.id, result: r.awarded ? 'awarded' : r.reason, at, expires_at } },
+                    // `user` for the GDPR registry (utils/gdprAdmin.js).
+                    update: { $setOnInsert: { id: r.id, user: userOf.get(r.id), result: r.awarded ? 'awarded' : r.reason, at, expires_at } },
                     upsert: true,
                 },
             })), { ordered: false });
@@ -258,6 +256,7 @@ async function ensureIndexes(db) {
     try {
         await db.collection(LOG).createIndex({ id: 1 }, { unique: true, name: 'award_id' });
         await db.collection(LOG).createIndex({ expires_at: 1 }, { expireAfterSeconds: 0, name: 'award_ttl' });
+        await db.collection(LOG).createIndex({ user: 1 }, { name: 'award_user' });
         await ensureActivityIndexes(db);
         // The tip finder reads supports by time, which routes/supports.js does not index.
         await db.collection('supports').createIndex({ tippedAt: 1 }, { name: 'points_tipped_at' });
@@ -268,11 +267,11 @@ async function ensureIndexes(db) {
 }
 
 function schedule() {
-    if (!AWARD_URL || !AWARD_SECRET) {
-        console.log('[pointsAwards] disabled: set POINTS_AWARD_URL and POINTS_AWARD_SECRET to enable.');
+    if (!finderOn()) {
+        console.log('[pointsAwards] disabled: set POINTS_ENABLED=true and POINTS_WRITER=true (on one instance only) to enable.');
         return;
     }
-    console.log(`[pointsAwards] scheduled every ${INTERVAL_MIN}min to ${AWARD_URL}, first run in ${FIRST_RUN_MS / 60000}min`);
+    console.log(`[pointsAwards] scheduled every ${INTERVAL_MIN}min, paid in process, first run in ${FIRST_RUN_MS / 60000}min`);
     const tick = () => {
         const db = getDb();
         ensureIndexes(db)
@@ -305,5 +304,5 @@ function schedule() {
 
 module.exports = {
     schedule, runPointsAwards, monthlyWinners, remixAwards, previousMonth, launchDate, withoutBlocked, findAwards,
-    RANK_METRICS, FINDERS,
+    RANK_METRICS, FINDERS, finderOn,
 };

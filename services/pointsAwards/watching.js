@@ -14,7 +14,7 @@
  *             10 minutes
  *   premheld  a premiere that went out within 15 minutes of its time, to its creator
  *
- * The points server applies the daily caps (120 a day of vodtime and listen, 10
+ * services/points/awards.js applies the daily caps (120 a day of vodtime and listen, 10
  * finishes, 3 playlists).
  */
 
