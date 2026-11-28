@@ -382,4 +382,80 @@ async function claimLocked(db, id, { ops: prefetchedOps } = {}) {
   };
 }
 
-module.exports = { claimCampaignPayment, getHbdPerHive, parseAsset, priceOf };
+/* ─── paying a self-promotion with 3Speak Points ───────────────────────────
+ *
+ * The points server (hangouts) has taken the points; this marks the booking paid
+ * the way a claim does: a payment row reserved under the unique trx_id
+ * (`points:<spendId>`, method 'points', from the advertiser), then paidHbd and
+ * paidAssets.HBD raised and the flight scheduled. Only for a self-promotion
+ * (routes/adSelfPromo.js) of the user's own account, still awaiting payment, and
+ * only for exactly what is unpaid, so a points payment never mixes with a part
+ * paid transfer.
+ *
+ * 🚨 The HBD this credits is real money on the payout side: the flight's paid HBD
+ * feeds the creator payout pools like any transfer, but nothing arrived in the
+ * payment account for it. AD_POINTS_MAX_HBD_MONTH (services/pointsShop/adCredit.js)
+ * bounds that per user. `paidPointsHbd` on the campaign says how much of it is so.
+ */
+const round3 = (n) => Math.round(n * 1000) / 1000;
+
+/** Why `user` may not pay this campaign `hbd` with points, or null when they may. */
+function pointsPaymentRefusal(campaign, user, hbd) {
+  if (!campaign || campaign.selfPromo !== true) return 'That is not a self-promotion booking';
+  if (String(campaign.hiveAccount || '').toLowerCase() !== user) return 'That booking is not yours';
+  if (campaign.status !== STATES.AWAITING_PAYMENT) return 'That booking is not waiting for payment';
+  const unpaid = round3(priceOf(campaign) - (Number(campaign.paidHbd) || 0));
+  if (!(unpaid > 0)) return 'That booking is paid';
+  if (Math.abs(unpaid - hbd) > 0.0005) return `The booking needs ${unpaid.toFixed(3)} HBD, not ${hbd.toFixed(3)}`;
+  return null;
+}
+
+/**
+ * Returns { already: true } for a trxId credited before, { refused: message } when
+ * the campaign may not be paid so (re-checked under the campaign lock), or
+ * { campaign } with the fresh row once paid.
+ */
+function creditPointsPayment(db, id, { trxId, hbd, user }) {
+  return withCampaignLock(String(id), async () => {
+    await ensureAdIndexes();
+    const campaigns = db.collection(AD_CAMPAIGNS_COLLECTION);
+    const payments = db.collection(AD_PAYMENTS_COLLECTION);
+    if (await payments.findOne({ trx_id: trxId }, { projection: { _id: 1 } })) return { already: true };
+    const campaign = await campaigns.findOne({ _id: id });
+    const why = pointsPaymentRefusal(campaign, user, hbd);
+    if (why) return { refused: why };
+
+    try {
+      await payments.insertOne({
+        trx_id: trxId, campaignId: id, from: user, amount: `${hbd.toFixed(3)} HBD`, hbd,
+        method: 'points', status: 'credited', processedAt: new Date(),
+      });
+    } catch (e) {
+      if (e?.code !== 11000) throw e;
+      return { already: true };
+    }
+
+    const paidHbd = round3((Number(campaign.paidHbd) || 0) + hbd);
+    const assets = { ...(campaign.paidAssets || {}) };
+    assets.HBD = round3((assets.HBD || 0) + hbd);
+    const window = windowFrom(campaign.requestedStartAt, campaign.days);
+    try {
+      await campaigns.updateOne({ _id: id }, {
+        $set: {
+          paidHbd, paidAssets: assets, paidPointsHbd: round3((Number(campaign.paidPointsHbd) || 0) + hbd),
+          startAt: window.startAt, endAt: window.endAt, status: STATES.SCHEDULED, updatedAt: new Date(),
+        },
+      });
+    } catch (creditErr) {
+      // As a claim: release the reservation so the retry can apply it.
+      await payments.deleteOne({ trx_id: trxId }).catch(() => {});
+      throw creditErr;
+    }
+    console.log(`[ad-campaigns] ${id} paid with points: ${hbd.toFixed(3)} HBD for @${user}, flight scheduled`);
+    return { campaign: await campaigns.findOne({ _id: id }) };
+  });
+}
+
+module.exports = {
+  claimCampaignPayment, creditPointsPayment, pointsPaymentRefusal, getHbdPerHive, parseAsset, priceOf,
+};

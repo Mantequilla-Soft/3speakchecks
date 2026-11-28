@@ -49,6 +49,7 @@ describe('one premiere', () => {
       chatUntil: at(60 * MIN + 600 * 1000 + PREMIERE_GRACE_MIN * MIN).toISOString(),
       state: 'upcoming',
       reminders: 0,
+      frontRow: [],
     });
     expect(JSON.stringify(res.body)).not.toMatch(/asset-p1|whole post body|secret/);
     expect(res.body.now).toBe(NOW.toISOString());

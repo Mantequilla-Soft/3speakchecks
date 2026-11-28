@@ -14,8 +14,10 @@
  * the watch page holds the countdown until then.
  *
  * Collections: premiere_chat (one row per message, `offset` = seconds into the
- * video when it was sent) and premiere_reminders (who asked to be told). Both are
- * keyed to the viewer's name, so both are in utils/gdprAdmin.js.
+ * video when it was sent), premiere_reminders (who asked to be told) and
+ * premiere_front_row (who took a front row seat with 3Speak Points,
+ * services/pointsShop/premiereFront.js; one per viewer and premiere). All are
+ * keyed to the viewer's name, so all are in utils/gdprAdmin.js.
  */
 const { getDb } = require('../utils/db');
 const {
@@ -31,7 +33,12 @@ const REMINDER_TTL_DAYS = 120;
 // its chat in every list, but its own page still finds it).
 const LIST_LOOKBACK_MS = 12 * 3600 * 1000;
 
+const FRONT_ROW_COLLECTION = 'premiere_front_row';
+// The most front row names a premiere shows.
+const FRONT_ROW_MAX = 200;
+
 const CHAT = () => getDb().collection(PREMIERE_CHAT_COLLECTION);
+const FRONT_ROW = () => getDb().collection(FRONT_ROW_COLLECTION);
 const REMINDERS = () => getDb().collection(PREMIERE_REMINDERS_COLLECTION);
 const POSTS = () => getDb().collection(SCHEDULED);
 
@@ -46,6 +53,9 @@ async function ensureIndexes() {
     await REMINDERS().createIndex({ user: 1, owner: 1, permlink: 1 }, { unique: true, name: 'premiere_reminder_unique' });
     await REMINDERS().createIndex({ owner: 1, permlink: 1 }, { name: 'premiere_reminder_video' });
     await REMINDERS().createIndex({ expireAt: 1 }, { expireAfterSeconds: 0, name: 'premiere_reminder_ttl' });
+    await FRONT_ROW().createIndex({ owner: 1, permlink: 1, user: 1 }, { unique: true, name: 'premiere_front_row_unique' });
+    await FRONT_ROW().createIndex({ spendId: 1 }, { unique: true, name: 'premiere_front_row_spend' });
+    await FRONT_ROW().createIndex({ user: 1 }, { name: 'premiere_front_row_user' });
     await POSTS().createIndex(
       { premiere: 1, scheduledOn: 1 },
       { name: 'sched_premiere_date', partialFilterExpression: { premiere: true } },
@@ -232,6 +242,21 @@ async function markReminded(ids) {
   return r.modifiedCount;
 }
 
+/* ─── front row ──────────────────────────────────────────────────────── */
+
+/** Who has a front row seat, oldest first, at most FRONT_ROW_MAX names. */
+async function frontRowOf(owner, permlink) {
+  const rows = await FRONT_ROW().find({ owner, permlink }, { projection: { _id: 0, user: 1 } })
+    .sort({ at: 1 }).limit(FRONT_ROW_MAX).toArray();
+  return rows.map((r) => r.user);
+}
+
+/** Take a seat for a points spend. Throws the duplicate key error of either unique index. */
+async function joinFrontRow({ owner, permlink, user, spendId, at = new Date() }) {
+  await ensureIndexes();
+  await FRONT_ROW().insertOne({ owner, permlink, user, spendId, at });
+}
+
 /* ─── chat ───────────────────────────────────────────────────────────── */
 
 const chatShape = (m) => ({
@@ -284,5 +309,8 @@ module.exports = {
   chatSince,
   addChat,
   removeChat,
+  frontRowOf,
+  joinFrontRow,
   SCHEDULED,
+  FRONT_ROW_COLLECTION,
 };

@@ -49,7 +49,7 @@ describe('promoting', () => {
 
     const run = await syncPremiumFromSubs();
 
-    expect(run).toEqual({ active: 1, promoted: 1, demoted: 0, expiredTrials: 0, errors: 0 });
+    expect(run).toEqual({ active: 1, promoted: 1, demoted: 0, expiredTrials: 0, expiredPoints: 0, errors: 0 });
     const row = await users().findOne({ username: 'alice' });
     expect(row).toMatchObject({ username: 'alice', premium: true, premium_source: 'subs', premium_synced_at: NOW, banned: false });
     expect(row).not.toHaveProperty('premium_expires_at');
@@ -177,6 +177,45 @@ describe('demoting', () => {
     expect((await users().findOne({ username: 'trial-on' })).premium).toBe(true);
   });
 
+  test('an expired points day pass is switched off; a running one, and subs rows, are not', async () => {
+    await users().insertMany([
+      { username: 'pass-done', premium: true, premium_source: 'points', premium_expires_at: ago(1000) },
+      { username: 'pass-on', premium: true, premium_source: 'points', premium_expires_at: ahead(HOUR) },
+      { username: 'subbed', premium: true, premium_source: 'subs', premium_expires_at: ago(1000) },
+    ]);
+    subs = [sub('subbed')];
+
+    const run = await syncPremiumFromSubs();
+
+    expect(run).toMatchObject({ expiredPoints: 1, expiredTrials: 0, demoted: 0 });
+    const done = await users().findOne({ username: 'pass-done' });
+    expect(done.premium).toBe(false);
+    expect(done).not.toHaveProperty('premium_source');
+    expect(done).not.toHaveProperty('premium_expires_at');
+    expect(await users().findOne({ username: 'pass-on' })).toMatchObject({ premium: true, premium_source: 'points' });
+    expect(await users().findOne({ username: 'subbed' })).toMatchObject({ premium: true, premium_source: 'subs' });
+  });
+
+  test('a real subscription takes over a points day pass; a one-time pass only when it ends later', async () => {
+    await users().insertMany([
+      { username: 'upgrader', premium: true, premium_source: 'points', premium_expires_at: ahead(HOUR) },
+      { username: 'short-pass', premium: true, premium_source: 'points', premium_expires_at: ahead(2 * HOUR) },
+      { username: 'long-pass', premium: true, premium_source: 'points', premium_expires_at: ahead(2 * DAY) },
+    ]);
+    subs = [sub('upgrader')];
+    passes = [pass('short-pass', ago(HOUR)), pass('long-pass', ago(HOUR))];
+
+    await syncPremiumFromSubs();
+
+    const upgrader = await users().findOne({ username: 'upgrader' });
+    expect(upgrader).toMatchObject({ premium: true, premium_source: 'subs' });
+    expect(upgrader).not.toHaveProperty('premium_expires_at');
+    expect(await users().findOne({ username: 'short-pass' }))
+      .toMatchObject({ premium: true, premium_source: 'subs', premium_expires_at: ahead(DAY - HOUR) });
+    expect(await users().findOne({ username: 'long-pass' }))
+      .toMatchObject({ premium: true, premium_source: 'points', premium_expires_at: ahead(2 * DAY) });
+  });
+
   test('a manually granted premium survives a subscription that later lapses', async () => {
     // Regression: the promote pass used to set premium_source: 'subs' on EVERY active
     // subscriber, including one whose premium was granted by hand (no source tag).
@@ -241,10 +280,10 @@ describe('when Mongo fails', () => {
     expect((await users().findOne({ username: 'lapsed' })).premium).toBe(true);
   });
 
-  test('failed demote and trial sweeps are counted as errors', async () => {
+  test('failed demote, trial and points pass sweeps are counted as errors', async () => {
     await users().insertOne({ username: 'lapsed', premium: true, premium_source: 'subs' });
     jest.spyOn(Collection.prototype, 'updateOne').mockRejectedValue(new Error('demote failed'));
     jest.spyOn(Collection.prototype, 'updateMany').mockRejectedValue(new Error('sweep failed'));
-    expect(await syncPremiumFromSubs()).toMatchObject({ demoted: 0, expiredTrials: 0, errors: 2 });
+    expect(await syncPremiumFromSubs()).toMatchObject({ demoted: 0, expiredTrials: 0, expiredPoints: 0, errors: 3 });
   });
 });

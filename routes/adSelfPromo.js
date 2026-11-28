@@ -25,6 +25,7 @@
  * Routes:
  *   GET  /advertise/selfpromo/options   can this video run, as what, at what price
  *   POST /advertise/selfpromo/book      create the flight + attach the creative
+ *   GET  /advertise/selfpromo/points-quote?user=   paying with 3Speak Points instead
  *
  * Payment is NOT here: the flight is claimed through the existing
  * POST /advertise/campaigns/:id/claim with the reference this returns, so there is
@@ -49,6 +50,8 @@ const {
 const { slotAvailability } = require('../utils/adSlots');
 const { manifestUrlFor } = require('../utils/adGateways');
 const { videoShapeFromManifest } = require('../utils/videoDuration');
+const { pointsSecret } = require('../utils/pointsSecret');
+const { adPointsConfig, usedHbdMonth: usedPointsHbdMonth } = require('../services/pointsShop/adCredit');
 
 /**
  * HBD per HIVE from the on-chain median feed — the same valuation the claim uses, so
@@ -318,6 +321,25 @@ async function channelProfile(acct) {
     return { displayName: `@${acct}`, avatarUrl: `https://images.hive.blog/u/${acct}/avatar` };
   }
 }
+
+/* ─── GET /advertise/selfpromo/points-quote ───────────────────────────── */
+/* What paying a booking with 3Speak Points costs, and how much of this month's cap
+ * the user (optional) has used. The points server takes the points and pays the
+ * booking through PUT /points/grant, item adcredit (services/pointsShop/adCredit.js);
+ * `enabled` only while that route exists (POINTS_AWARD_SECRET set).
+ *   { success, enabled, perHbd, maxHbdMonth, usedHbdMonth } */
+router.get('/selfpromo/points-quote', featureVisible, async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  try {
+    const user = account(req.query.user);
+    const { perHbd, maxHbdMonth } = adPointsConfig();
+    const usedHbdMonth = HIVE_ACCOUNT_RE.test(user) ? await usedPointsHbdMonth(getDb(), user) : 0;
+    res.json({ success: true, enabled: !!pointsSecret(), perHbd, maxHbdMonth, usedHbdMonth });
+  } catch (err) {
+    console.error('[selfpromo] points quote failed:', err && err.message);
+    res.status(500).json({ success: false, error: 'Internal server error' });
+  }
+});
 
 /* ─── POST /advertise/selfpromo/book ──────────────────────────────────── */
 router.post('/selfpromo/book', featureVisible, express.json({ limit: '8kb' }), async (req, res) => {

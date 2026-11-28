@@ -22,12 +22,15 @@ const DAY = 24 * 60 * 60 * 1000;
 beforeEach(() => pinClock(NOW));
 afterEach(() => jest.useRealTimers());
 
-// One row for `user` in every collection the admin API says it covers, plus
-// watch history (matched by _id prefix rather than by a field).
+// One row for `user` in every collection the admin API says it covers (deleted and
+// export-only), plus watch history (matched by _id prefix rather than by a field).
+const rowFor = (user, { coll, field, pull }) => {
+  if (field === '_id') return { _id: user };
+  return { [field]: pull ? [user] : user, permlink: `${user}-${coll}-${field}` };
+};
 async function seedAccount(user) {
-  for (const { coll, field } of gdprUtil.OWNED) {
-    const row = field === '_id' ? { _id: user } : { [field]: user, permlink: `${user}-${coll}-${field}` };
-    await db().collection(coll).insertOne({ ...row, marker: `${user}:${coll}` });
+  for (const entry of [...gdprUtil.OWNED, ...gdprUtil.EXPORT_ONLY]) {
+    await db().collection(entry.coll).insertOne({ ...rowFor(user, entry), marker: `${user}:${entry.coll}` });
   }
   await db().collection('watch_history').insertMany([
     { _id: `${user}:someowner:video-1`, at: NOW },
@@ -35,12 +38,20 @@ async function seedAccount(user) {
   ]);
 }
 
+// Rows that a deletion removes (OWNED + watch history).
 const countFor = async (user) => {
   let n = 0;
   for (const { coll, field } of gdprUtil.OWNED) n += await db().collection(coll).countDocuments({ [field]: user });
   n += await db().collection('watch_history').countDocuments({ _id: { $regex: `^${user}:` } });
   return n;
 };
+const keptFor = async (user) => {
+  let n = 0;
+  for (const { coll, field } of gdprUtil.EXPORT_ONLY) n += await db().collection(coll).countDocuments({ [field]: user });
+  return n;
+};
+const DELETABLE = () => gdprUtil.OWNED.length + 2;
+const EXPORTABLE = () => gdprUtil.OWNED.length + gdprUtil.EXPORT_ONLY.length + 2;
 
 describe('GET /gdpr-request/scope', () => {
   test('lists what is held, each entry saying whether the original lives on Hive', async () => {
@@ -50,6 +61,36 @@ describe('GET /gdpr-request/scope', () => {
     for (const entry of res.body.scope) {
       expect(entry).toEqual({ key: expect.any(String), label: expect.any(String), detail: expect.any(String), onChain: expect.any(Boolean) });
     }
+  });
+});
+
+describe('the promise and the code agree', () => {
+  const { DATA_SCOPE } = require('../../routes/gdpr');
+  const keys = new Set(DATA_SCOPE.map((s) => s.key));
+  const entries = [...gdprUtil.OWNED, ...gdprUtil.EXPORT_ONLY];
+
+  test('every covered collection belongs to a scope entry the user is shown', () => {
+    const unknown = entries.filter((e) => !keys.has(e.scope)).map((e) => `${e.coll}.${e.field} -> ${e.scope}`);
+    const linked = Object.entries(gdprUtil.LINKED_SCOPES).filter(([, k]) => !keys.has(k));
+    expect(unknown).toEqual([]);
+    expect(linked).toEqual([]);
+  });
+
+  test('every scope entry the user is shown is backed by at least one collection', () => {
+    const used = new Set([...entries.map((e) => e.scope), ...Object.values(gdprUtil.LINKED_SCOPES)]);
+    expect([...keys].filter((k) => !used.has(k))).toEqual([]);
+  });
+
+  test('no collection is both deleted and kept, and no entry is listed twice', () => {
+    const owned = new Set(gdprUtil.OWNED.map((e) => e.coll));
+    expect(gdprUtil.EXPORT_ONLY.filter((e) => owned.has(e.coll)).map((e) => e.coll)).toEqual([]);
+    const pairs = entries.map((e) => `${e.coll}.${e.field}`);
+    expect(pairs.length).toBe(new Set(pairs).size);
+  });
+
+  test('legacy users are reached through hiveaccounts, never by a username column', () => {
+    expect(gdprUtil.OWNED.find((e) => e.coll === 'users')).toBeUndefined();
+    expect(gdprUtil.LINKED_SCOPES.users).toBe('legacy_account');
   });
 });
 
@@ -123,7 +164,7 @@ describe('gdpr-admin: the secret gate', () => {
     const res = await request(app)[method](path).send({ username: 'alice', dryRun: false, ref: 'x' }).expect(401);
     expect(res.body).toEqual({ error: 'unauthorized' });
     expect(await db().collection('gdpr-suppressed').countDocuments()).toBe(0);
-    expect(await countFor('alice')).toBe(gdprUtil.OWNED.length + 2);
+    expect(await countFor('alice')).toBe(DELETABLE());
   });
 
   test.each([
@@ -190,9 +231,10 @@ describe('GET /gdpr-admin/export/:username (Art. 15)', () => {
     expect(out.exportedAt).toBe(NOW.toISOString());
 
     const rows = Object.values(out.data).flat();
-    expect(rows).toHaveLength(gdprUtil.OWNED.length + 2);
+    expect(rows).toHaveLength(EXPORTABLE());
     expect(rows.every((r) => String(r.marker || r._id).startsWith('alice'))).toBe(true);
-    expect(Object.keys(out.data)).toEqual(expect.arrayContaining([...new Set(gdprUtil.OWNED.map((o) => o.coll)), 'watch_history']));
+    const all = [...gdprUtil.OWNED, ...gdprUtil.EXPORT_ONLY].map((o) => o.coll);
+    expect(Object.keys(out.data)).toEqual(expect.arrayContaining([...new Set(all), 'watch_history']));
     // announcement_replies is matched on two columns and must keep both rows.
     expect(out.data.announcement_replies).toHaveLength(2);
     expect(out.note).toMatch(/cannot delete blockchain records/);
@@ -232,44 +274,38 @@ describe('POST /gdpr-admin/delete (Art. 17)', () => {
     ['dryRun: 0', { dryRun: 0 }],
   ])('%s only counts: nothing is deleted and nothing is suppressed', async (_label, flag) => {
     const res = await request(app).post('/gdpr-admin/delete').set(admin()).send({ username: 'alice', ...flag }).expect(200);
-    expect(res.body.result).toMatchObject({ username: 'alice', dryRun: true, suppressed: false, total: gdprUtil.OWNED.length + 2 });
-    expect(await countFor('alice')).toBe(gdprUtil.OWNED.length + 2);
+    expect(res.body.result).toMatchObject({ username: 'alice', dryRun: true, suppressed: false, total: DELETABLE() });
+    expect(await countFor('alice')).toBe(DELETABLE());
     expect(await db().collection('gdpr-suppressed').countDocuments()).toBe(0);
   });
 
   test('dryRun: false removes exactly the account rows, leaves others intact, and suppression-lists it', async () => {
     const res = await request(app).post('/gdpr-admin/delete').set(admin()).send({ username: '@ALICE', dryRun: false }).expect(200);
     const { result } = res.body;
-    expect(result).toMatchObject({ username: 'alice', dryRun: false, suppressed: true, total: gdprUtil.OWNED.length + 2 });
+    expect(result).toMatchObject({ username: 'alice', dryRun: false, suppressed: true, total: DELETABLE() });
     expect(result.breakdown.watch_history).toBe(2);
     expect(result.breakdown.announcement_replies).toBe(2);
     expect(result.note).toMatch(/Hive blockchain/);
 
     expect(await countFor('alice')).toBe(0);
-    expect(await countFor('bob')).toBe(gdprUtil.OWNED.length + 2);
+    expect(await countFor('bob')).toBe(DELETABLE());
     expect(await db().collection('gdpr-suppressed').findOne({ _id: 'alice' })).toEqual({ _id: 'alice', suppressedAt: NOW });
   });
 
   test('erasing twice is harmless: the second run finds nothing and keeps the suppression entry', async () => {
     await request(app).post('/gdpr-admin/delete').set(admin()).send({ username: 'alice', dryRun: false }).expect(200);
     const again = await request(app).post('/gdpr-admin/delete').set(admin()).send({ username: 'alice', dryRun: false }).expect(200);
-    expect(again.body.result).toMatchObject({ total: 0, breakdown: {} });
+    expect(again.body.result).toMatchObject({ total: 0, breakdown: {}, kept: expect.any(Object) });
     expect(await db().collection('gdpr-suppressed').countDocuments({ _id: 'alice' })).toBe(1);
   });
 
   test.each([[undefined], [''], ['B'], [{ $ne: null }]])('400 for the username %p, and nothing is touched', async (username) => {
     await request(app).post('/gdpr-admin/delete').set(admin()).send({ username, dryRun: false }).expect(400);
-    expect(await countFor('alice') + await countFor('bob')).toBe(2 * (gdprUtil.OWNED.length + 2));
+    expect(await countFor('alice') + await countFor('bob')).toBe(2 * DELETABLE());
   });
 
-  // BUG (utils/gdprAdmin.js:17-43): OWNED leaves out collections that are keyed to a
-  // Hive name and hold personal data: push subscriptions (browser endpoint, keys,
-  // user agent), push preferences, podcast subscriptions (incl. private, paid or
-  // password-protected feeds) and podcast listening progress. An Art. 17 erase
-  // reports success while these rows stay, and an Art. 15 export omits them.
-  test('erase leaves push subscriptions, push prefs, podcast subscriptions and progress behind', async () => {
+  test('push subscriptions, push prefs, podcast subscriptions and progress are exported and erased', async () => {
     await db().collection('push-subscriptions').insertOne({ username: 'alice', endpoint: 'https://push.example/1', keys: {}, userAgent: 'UA' });
-    // seedAccount already wrote alice's prefs row now that OWNED lists it.
     await db().collection('push-prefs').replaceOne({ _id: 'alice' }, { prefs: { votes: true } }, { upsert: true });
     await db().collection('podcast_subs').insertOne({ _id: 'alice|f1', user: 'alice', feed_id: 'f1' });
     await db().collection('podcast_progress').insertOne({ _id: 'alice|e1', user: 'alice', ep: 'e1', pos: 10 });
@@ -282,6 +318,75 @@ describe('POST /gdpr-admin/delete (Art. 17)', () => {
     expect(await db().collection('push-prefs').countDocuments({ _id: 'alice' })).toBe(0);
     expect(await db().collection('podcast_subs').countDocuments({ user: 'alice' })).toBe(0);
     expect(await db().collection('podcast_progress').countDocuments({ user: 'alice' })).toBe(0);
+  });
+
+  test('payment, points and standing records are kept on erase, listed in `kept`, and still exported', async () => {
+    const res = await request(app).post('/gdpr-admin/delete').set(admin()).send({ username: 'alice', dryRun: false }).expect(200);
+    expect(await keptFor('alice')).toBe(gdprUtil.EXPORT_ONLY.length);
+    expect(res.body.result.kept).toMatchObject({ ad_payouts: 1, points: 1, 'embed-users': 1, supports: 2 });
+    expect(res.body.result.breakdown['embed-users']).toBeUndefined();
+    expect(res.body.result.note).toMatch(/Kept on purpose/);
+
+    const exp = await request(app).get('/gdpr-admin/export/alice').set(admin()).expect(200);
+    expect(Object.values(exp.body.export.data).flat()).toHaveLength(gdprUtil.EXPORT_ONLY.length);
+  });
+
+  test('an attendee is taken off a hangout someone else hosts; the event itself stays', async () => {
+    await db().collection('hangouts-events').insertOne({ _id: 'ev1', hostUsername: 'carol', attendees: ['alice', 'bob'] });
+    const dry = await request(app).post('/gdpr-admin/delete').set(admin()).send({ username: 'alice' }).expect(200);
+    expect(dry.body.result.breakdown['hangouts-events']).toBe(3); // her own event, her seeded attendee row, carol's event
+
+    await request(app).post('/gdpr-admin/delete').set(admin()).send({ username: 'alice', dryRun: false }).expect(200);
+    expect(await db().collection('hangouts-events').findOne({ _id: 'ev1' })).toEqual({ _id: 'ev1', hostUsername: 'carol', attendees: ['bob'] });
+    expect(await db().collection('hangouts-events').countDocuments({ hostUsername: 'alice' })).toBe(0);
+  });
+});
+
+describe('rows reached through another collection', () => {
+  const { ObjectId } = require('mongodb');
+
+  test('the old sign-in row (with the email) is exported and erased through hiveaccounts', async () => {
+    const own = new ObjectId();
+    const asString = new ObjectId();
+    const shared = new ObjectId();
+    await db().collection('users').insertMany([
+      { _id: own, email: 'alice@old.example' },
+      { _id: asString, email: 'alice2@old.example' },
+      { _id: shared, email: 'family@old.example' },
+      { _id: new ObjectId(), email: 'bob@old.example' },
+    ]);
+    await db().collection('hiveaccounts').insertMany([
+      { account: 'alice', user_id: own },
+      { account: 'alice', user_id: String(asString) },
+      { account: 'alice', user_id: shared },
+      { account: 'alicesbrother', user_id: shared },
+    ]);
+
+    const exp = await request(app).get('/gdpr-admin/export/alice').set(admin()).expect(200);
+    expect(exp.body.export.data.users.map((u) => u.email).sort()).toEqual(['alice2@old.example', 'alice@old.example', 'family@old.example']);
+    expect(exp.body.export.data.hiveaccounts).toHaveLength(3);
+
+    const res = await request(app).post('/gdpr-admin/delete').set(admin()).send({ username: 'alice', dryRun: false }).expect(200);
+    expect(res.body.result.breakdown).toMatchObject({ users: 2, hiveaccounts: 3 });
+    // Another account still signs in with the shared row, so it stays (and is reported).
+    expect(res.body.result.kept.users).toBe(1);
+    expect((await db().collection('users').find({}).toArray()).map((u) => u.email).sort()).toEqual(['bob@old.example', 'family@old.example']);
+    expect(await db().collection('hiveaccounts').countDocuments({ account: 'alicesbrother' })).toBe(1);
+  });
+
+  test('feedback screenshots go with the review they belong to', async () => {
+    const mine = new ObjectId();
+    const theirs = new ObjectId();
+    await db().collection('reviews').insertMany([{ _id: mine, username: 'alice', stars: 4 }, { _id: theirs, username: 'bob', stars: 5 }]);
+    await db().collection('review_screenshots').insertMany([{ review_id: mine, mime: 'image/png' }, { review_id: theirs, mime: 'image/png' }]);
+
+    const exp = await request(app).get('/gdpr-admin/export/alice').set(admin()).expect(200);
+    expect(exp.body.export.data.review_screenshots).toHaveLength(1);
+
+    const res = await request(app).post('/gdpr-admin/delete').set(admin()).send({ username: 'alice', dryRun: false }).expect(200);
+    expect(res.body.result.breakdown).toMatchObject({ reviews: 1, review_screenshots: 1 });
+    expect(await db().collection('review_screenshots').countDocuments({ review_id: theirs })).toBe(1);
+    expect(await db().collection('review_screenshots').countDocuments({ review_id: mine })).toBe(0);
   });
 });
 
@@ -340,7 +445,7 @@ describe('utils/gdprAdmin helpers', () => {
     await seedAccount('dana');
     const dry = await gdprUtil.deleteUser(db(), 'dana');
     expect(dry.dryRun).toBe(true);
-    expect(await countFor('dana')).toBe(gdprUtil.OWNED.length + 2);
+    expect(await countFor('dana')).toBe(DELETABLE());
     expect((await gdprUtil.listRequests(db())).length).toBe(0);
   });
 });
