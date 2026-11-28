@@ -140,6 +140,10 @@ const OWNED = [
   // An account waiting for its 3SP welcome grant (services/points/token.js): a
   // name inside the shared `grant-requests` row; delete takes it out of the list.
   { coll: 'points-token', field: 'users', scope: 'points', pull: true },
+  // Hangouts writes these two (same database): earn rows waiting for the checker (TTL 7 days).
+  { coll: 'points-earn-outbox', field: 'user', scope: 'points' },
+  // Hangouts writes this too: live points boosts and stakes waiting for Magi (TTL 1 day).
+  { coll: 'points-live-waiting', field: 'user', scope: 'points' },
   // Shop extras that are no record of value themselves (the orders that paid for
   // them are kept below): monthly support totals, streak freeze days, and the
   // bounties (challenge text) the account started in a stream.
