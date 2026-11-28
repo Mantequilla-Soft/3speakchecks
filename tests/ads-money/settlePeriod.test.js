@@ -338,12 +338,51 @@ describe('accounts that must not be paid', () => {
     expect((await F.cols(db()).watch.findOne({ _id: lowRow._id })).payoutId).toBe(period.key);
   });
 
-  test('an account hivemind says does not exist is not withheld for reputation', async () => {
-    hiveRpcBatch.mockImplementation(F.contentChain({}, { 'creator-x': null }));
+  // Owner 2026-11-28: warm-up accounts (no Hive account) generate no revenue.
+  test('a creator with no Hive account (warm-up) is withheld; the rate does not move', async () => {
+    hiveRpcBatch.mockImplementation(F.contentChain({}, { 'warmup-x': null }));
+    const c = await F.seedCampaign(db(), period);
+    await F.seedImpressions(db(), c, 2, { owner: 'warmup-x', period });
+    await F.seedImpressions(db(), c, 2, { owner: 'creator-x', period });
+    await P.settlePeriod(db(), period);
+    const doc = await periodDoc();
+    expect(doc.ratePerImpression).toBe(12.5);
+    const paid = await F.payoutsOf(db(), period.key);
+    expect(paid['creator-x'].hbd).toBe(25);
+    expect(paid['warmup-x']).toBeUndefined();
+    expect(doc).toMatchObject({ withheldHbd: 25, withheldFrom: ['warmup-x'] });
+  });
+
+  test('a viewer with no Hive account (warm-up) leaves the viewer pool, and their row is claimed', async () => {
+    hiveRpcBatch.mockImplementation(F.contentChain({}, { 'warmup-v': null }));
+    const c = await F.seedCampaign(db(), period);
+    await F.seedImpressions(db(), c, 1, { owner: 'creator-x', period });
+    const [warmRow] = await F.seedWatches(db(), [['warmup-v', 600]]);
+    await F.seedWatches(db(), [['viewer-a', 600]]);
+    await P.settlePeriod(db(), period);
+    const paid = await F.payoutsOf(db(), period.key);
+    expect(paid['viewer-a'].hbd).toBe(10);
+    expect(paid['warmup-v']).toBeUndefined();
+    expect((await F.cols(db()).watch.findOne({ _id: warmRow._id })).payoutId).toBe(period.key);
+  });
+
+  test('an account hivemind has not indexed yet but hived has is paid (a fresh graduate)', async () => {
+    hiveRpcBatch.mockImplementation(F.contentChain({}, {}, ['creator-x']));
     const c = await F.seedCampaign(db(), period);
     await F.seedImpressions(db(), c, 1, { owner: 'creator-x', period });
     await P.settlePeriod(db(), period);
     expect((await F.payoutsOf(db(), period.key))['creator-x'].hbd).toBe(50);
+  });
+
+  test('hived not answering the existence check stops the settlement, it does not withhold', async () => {
+    const chain = F.contentChain({}, { 'creator-x': null });
+    hiveRpcBatch.mockImplementation(async (batch) => (batch[0].method === 'condenser_api.get_accounts' ? [] : chain(batch)));
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    const c = await F.seedCampaign(db(), period);
+    await F.seedImpressions(db(), c, 1, { owner: 'creator-x', period });
+    await expect(P.settlePeriod(db(), period)).rejects.toThrow('could not read Hive reputation');
+    expect(await periodDoc()).toBeNull();
+    expect(await F.cols(db()).impressions.countDocuments({ payoutId: null })).toBe(1);
   });
 
   test('reputation that cannot be read stops the settlement before anything is written', async () => {

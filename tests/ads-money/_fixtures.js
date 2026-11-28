@@ -156,17 +156,23 @@ function stubDeps({ referrers = {}, referrals = {}, real = [] } = {}) {
  *
  *   posts: { 'author/permlink': 'hive-123456' | 'general' | null }
  *   reputations: { account: 12.3 | null } for bridge.get_profile (default 50)
+ *   hivemindLag: accounts hived has but hivemind has not indexed yet
  * A key absent from `posts` is a post that exists with no community. `null` is a
- * post that does not exist on chain.
+ * post that does not exist on chain. A `null` reputation is an account that does
+ * not exist at all (a warm-up handle): hivemind AND hived say so.
  */
-function contentChain(posts = {}, reputations = {}) {
+function contentChain(posts = {}, reputations = {}, hivemindLag = []) {
   return async (batch) => batch.map((req) => {
     // Reputation check in rewardBlockedSet: everyone is a healthy 50 unless named.
     // `null` answers like hivemind for an account that does not exist.
     if (req.method === 'bridge.get_profile') {
       const { account } = req.params;
-      if (reputations[account] === null) return { id: req.id, error: { code: -32602, message: `Assert Exception:[{"${account}": "account does not exist"}]` } };
+      if (reputations[account] === null || hivemindLag.includes(account)) return { id: req.id, error: { code: -32602, message: `Assert Exception:[{"${account}": "account does not exist"}]` } };
       return { id: req.id, result: { name: account, reputation: account in reputations ? reputations[account] : 50 } };
+    }
+    // hived's confirmation of the names hivemind did not know.
+    if (req.method === 'condenser_api.get_accounts') {
+      return { id: req.id, result: req.params[0].filter((a) => reputations[a] !== null).map((name) => ({ name })) };
     }
     const [author, permlink] = req.params;
     const key = `${author}/${permlink}`;
