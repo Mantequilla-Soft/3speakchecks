@@ -1578,6 +1578,15 @@ module.exports = {
     AD_PAYOUTS_ENABLED: parseBool(process.env.AD_PAYOUTS_ENABLED, false),
     AD_PAYOUTS_LIVE: parseBool(process.env.AD_PAYOUTS_LIVE, false),
     AD_PAYOUT_INTERVAL_H: parseInt(process.env.AD_PAYOUT_INTERVAL_H) || 24,
+    // A transfer that fails (a Hive node answering garbage for a few seconds) goes back
+    // to pending. Without a follow-up it waited a whole AD_PAYOUT_INTERVAL_H for the
+    // next run: on 2026-11-27 that held the 12 biggest payouts back for ~19 hours. One
+    // extra payPending pass this many minutes after a run that left failures behind.
+    // 0 turns the follow-up off.
+    AD_PAYOUT_RETRY_MIN: (() => {
+        const n = parseInt(process.env.AD_PAYOUT_RETRY_MIN, 10);
+        return Number.isFinite(n) && n >= 0 ? n : 15;
+    })(),
     // The smallest payout worth sending, as an HBD-equivalent. 0.001 is Hive's own
     // precision for both HBD and HIVE, so this is the smallest amount that can exist
     // on chain rather than a policy choice. Anything under it cannot be transferred at

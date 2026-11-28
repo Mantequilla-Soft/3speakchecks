@@ -37,7 +37,7 @@ const {
   AD_PAYOUTS_COLLECTION, AD_PAYOUT_PERIODS_COLLECTION, AD_CREATOR_POOL_PCT,
   AD_EXCLUDED_ACCOUNTS, AD_REWARD_FLAG_COLLECTION, AD_PAYOUT_MIN_REPUTATION,
   AD_DEFAULT_COMMUNITY_PCT, AD_CREATOR_PREFS_COLLECTION, AD_PAYMENT_ACCOUNT,
-  AD_PAYOUTS_ENABLED, AD_PAYOUT_INTERVAL_H, AD_PAYOUT_MIN_HBD, AD_CREDIT_MIN_HBD, AD_PAYOUT_PERIOD_DAYS, AD_PAYOUT_PERIOD_OFFSET_MIN, AD_PAYMENTS_COLLECTION, AD_BOOKING_EXPIRY_DAYS,
+  AD_PAYOUTS_ENABLED, AD_PAYOUT_INTERVAL_H, AD_PAYOUT_RETRY_MIN, AD_PAYOUT_MIN_HBD, AD_CREDIT_MIN_HBD, AD_PAYOUT_PERIOD_DAYS, AD_PAYOUT_PERIOD_OFFSET_MIN, AD_PAYMENTS_COLLECTION, AD_BOOKING_EXPIRY_DAYS,
   AD_VIEWER_POOL_PCT, AD_VIEWER_WATCH_COLLECTION, AD_REFERRAL_POOL_PCT,
   AD_ENCODER_POOL_PCT, AD_ENCODER_ACCOUNT,
   AD_LISTENER_LISTEN_COLLECTION,
@@ -1263,6 +1263,7 @@ async function payPending(db, deps = {}) {
 
   const key = deps.key || PrivateKey.fromString(ACTIVE_KEY);
   let sent = 0;
+  let retrying = 0; // failed this pass, back to pending (not parked): see scheduleQuickRetry
   for (const p of pending) {
     /* Pay in the assets the advertisers actually sent. `amounts` is written by
      * settlePeriod; a row from before this existed has none, and falls back to the
@@ -1336,8 +1337,43 @@ async function payPending(db, deps = {}) {
       `[adPayout] transfer to @${p.account} failed (attempt ${claimed.attempts}, legs sent: ${[...already].join(',') || 'none'}): ${failure}`
       + (park ? ' — parked for review, CHECK THE CHAIN before resending' : ''),
     );
+    if (!park) retrying += 1;
   }
-  return { sent, dryRun: false };
+  return { sent, retrying, dryRun: false };
+}
+
+/**
+ * One extra payPending pass AD_PAYOUT_RETRY_MIN minutes after a run whose transfers
+ * failed and went back to pending.
+ *
+ * 2026-11-27 21:30 UTC: a Hive node answered garbage ("Unable to parse endpoint data")
+ * for about seven seconds, exactly while the 12 biggest payouts of the period were
+ * being sent. The node was fine again within minutes, but the rows waited for the next
+ * daily run and went out ~19 hours later.
+ *
+ * Deliberately ONE follow-up, not a loop: the retry pass schedules nothing itself.
+ * A row gets attempt 1 in the run, 2 here, 3 at the next daily run, and is parked for
+ * review after that (PAYOUT_MAX_ATTEMPTS), so a long outage still ends with a human
+ * looking at it instead of a tight retry loop eating the attempts in an hour.
+ * Safe next to a daily run: payPending claims each row (pending -> sending) first.
+ */
+let quickRetryTimer = null;
+function scheduleQuickRetry(result, deps = {}) {
+  const delayMin = deps.delayMin ?? AD_PAYOUT_RETRY_MIN;
+  if (!result || !(result.retrying > 0) || !(delayMin > 0) || quickRetryTimer) return false;
+  const later = deps.setTimeout || setTimeout;
+  quickRetryTimer = later(async () => {
+    quickRetryTimer = null;
+    try {
+      const r = await (deps.payPending || payPending)(deps.db || getDb());
+      console.log(`[adPayout] quick retry: ${r.sent} transfer(s) sent${r.retrying ? `, ${r.retrying} still failing (next run)` : ''}`);
+    } catch (err) {
+      console.error('[adPayout] quick retry failed:', err && err.message);
+    }
+  }, delayMin * 60 * 1000);
+  if (quickRetryTimer && typeof quickRetryTimer.unref === 'function') quickRetryTimer.unref();
+  console.log(`[adPayout] ${result.retrying} transfer(s) failed, retrying them in ${delayMin}min`);
+  return true;
 }
 
 /**
@@ -1707,11 +1743,12 @@ function schedule() {
   }
   const mode = ACTIVE_KEY ? 'LIVE' : 'DRY RUN';
   const ms = Math.max(1, AD_PAYOUT_INTERVAL_H) * 60 * 60 * 1000;
-  setTimeout(() => { runOnce(); setInterval(runOnce, ms); }, 5 * 60 * 1000);
+  const run = () => runOnce().then((r) => scheduleQuickRetry(r));
+  setTimeout(() => { run(); setInterval(run, ms); }, 5 * 60 * 1000);
   console.log(
     `[adPayout] scheduled every ${AD_PAYOUT_INTERVAL_H}h, ${AD_PAYOUT_PERIOD_DAYS}-day periods, `
     + `from @${SOURCE_ACCOUNT} [${mode}] (first run in 5min)`,
   );
 }
 
-module.exports = { planEarnerReferralBonus, payoutMemo, schedule, runOnce, settlePeriod, periodContaining, accrualFor, closeFinishedCampaigns, refundRefusedPayments, releaseStaleCredit, payViewers, payPending, writePayoutRows };
+module.exports = { planEarnerReferralBonus, payoutMemo, schedule, runOnce, settlePeriod, periodContaining, accrualFor, closeFinishedCampaigns, refundRefusedPayments, releaseStaleCredit, payViewers, payPending, scheduleQuickRetry, writePayoutRows };

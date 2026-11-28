@@ -43,6 +43,7 @@ describe('the defaults this file is written against', () => {
     expect(cfg.AD_DEFAULT_COMMUNITY_PCT).toBe(0);
     expect(cfg.AD_EXCLUDED_ACCOUNTS).toEqual(['badadib']);
     expect(cfg.AD_PAYOUT_MIN_REPUTATION).toBe(15);
+    expect(cfg.AD_PAYOUT_RETRY_MIN).toBe(15);
     expect(period).toEqual({
       key: '2026-10-01', start: new Date('2026-10-01T07:00:00Z'), end: new Date('2026-10-04T07:00:00Z'),
     });

@@ -132,7 +132,7 @@ describe('returning a payment we refused', () => {
 describe('payPending with the configured key', () => {
   test('signs with the configured active key through its own client', async () => {
     await F.cols(db()).payouts.insertOne({ periodKey: 'p', account: 'creatorx', kind: 'creator', hbd: 1, amounts: [{ symbol: 'HBD', amount: 1 }], status: 'pending' });
-    expect(await P.payPending(db())).toEqual({ sent: 1, dryRun: false });
+    expect(await P.payPending(db())).toEqual({ sent: 1, retrying: 0, dryRun: false });
     const [, key] = mockSendOperations.mock.calls[0];
     expect(key).toBeInstanceOf(PrivateKey);
     expect(key.createPublic().toString()).toBe(PrivateKey.fromString(F.testActiveKey()).createPublic().toString());
@@ -153,7 +153,7 @@ describe('the scheduled run', () => {
     await F.seedImpressions(db(), c, 4, { owner: 'creatorx', period: p25 });
     await F.cols(db()).payments.insertOne({ trx_id: 'stray', status: 'refused', refundStatus: 'pending', from: 'stranger', amount: '1.000 HBD' });
 
-    expect(await P.runOnce()).toEqual({ closed: 1, settled: 2, sent: 2, dryRun: false, refunded: 1 });
+    expect(await P.runOnce()).toEqual({ closed: 1, settled: 2, sent: 2, retrying: 0, dryRun: false, refunded: 1 });
 
     expect(await settledKeys()).toEqual(['2026-10-25', '2026-10-28']);
     expect(sentOps().map((op) => `${op.to} ${op.amount}`).sort()).toEqual(['creatorx 50.000 HBD', 'encoder.pay 5.000 HBD', 'stranger 1.000 HBD']);
@@ -240,6 +240,12 @@ describe('schedule()', () => {
     mod.schedule();
     const [[first]] = firstRuns();
     first();
-    expect(setInterval).toHaveBeenCalledWith(mod.runOnce, DAILY_MS);
+    // The interval runs runOnce wrapped with the quick retry (scheduleQuickRetry).
+    expect(setInterval).toHaveBeenCalledWith(expect.any(Function), DAILY_MS);
+    const [[daily]] = setInterval.mock.calls.filter(([, ms]) => ms === DAILY_MS);
+    // A run that cannot reach the database returns null and schedules no retry.
+    await daily();
+    expect(console.error).toHaveBeenCalledWith('[adPayout] run failed:', 'no database');
+    expect(setTimeout.mock.calls.filter(([, ms]) => ms === 15 * 60 * 1000)).toHaveLength(0);
   });
 });
