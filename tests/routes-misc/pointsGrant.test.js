@@ -8,7 +8,7 @@
  * quote).
  */
 const request = require('supertest');
-const { ObjectId, Collection } = require('mongodb');
+const { Collection } = require('mongodb');
 const testDb = require('../helpers/db');
 const { buildApp } = require('../helpers/app');
 const { pinClock, NOW } = require('./_fixtures');
@@ -98,8 +98,6 @@ describe('access and input', () => {
     ['spotlight', { author: 'badadib', permlink: 'p', week: '2027-W10', bid: 10 }],
     ['spotlight', { author: 'badadib', permlink: 'p', week: '2026-W54', bid: 10 }],
     ['spotlight', { permlink: 'p', week: '2026-W44', bid: 10 }],
-    ['adcredit', { campaignId: 'nope', hbd: 1 }],
-    ['adcredit', { campaignId: String(new ObjectId()), hbd: 0 }],
     ['premierefront', { owner: 'badadib', permlink: 'bad permlink' }],
     ['encode', { author: 'badadib' }],
   ])('%s with %j is a 400', async (item, fields) => {
@@ -358,109 +356,6 @@ describe('spotlight', () => {
     spotlightRoutes._clearCache();
     jest.spyOn(Collection.prototype, 'findOne').mockRejectedValueOnce(new Error('down'));
     await request(app).get('/feeds/spotlight').expect(500);
-  });
-});
-
-describe('adcredit', () => {
-  const campaign = (over = {}) => {
-    const doc = {
-      _id: new ObjectId(), selfPromo: true, hiveAccount: 'badadib', status: 'awaiting_payment',
-      totalHbd: 1.5, paidHbd: 0, days: 3, requestedStartAt: null, startAt: null, endAt: null, createdAt: NOW, ...over,
-    };
-    return coll(AD_CAMPAIGNS_COLLECTION).insertOne(doc).then(() => doc);
-  };
-  const pay = (c, over = {}) => grant({ item: 'adcredit', campaignId: String(c._id), hbd: 1.5, ...over });
-  const quote = (query = {}) => request(app).get('/advertise/selfpromo/points-quote').query(query).expect(200);
-
-  test('pays the booking like a claim: scheduled, paid in HBD, one ledger row', async () => {
-    const c = await campaign();
-    expect((await check({ item: 'adcredit', campaignId: String(c._id), hbd: '1.5' })).body).toEqual({ ok: true });
-
-    const res = await pay(c, { spendId: 'ad-1' }).expect(200);
-
-    expect(res.body).toEqual({
-      ok: true, campaignId: String(c._id), status: 'scheduled', startAt: NOW.toISOString(), endAt: at(3 * DAY).toISOString(),
-    });
-    expect(await coll(AD_CAMPAIGNS_COLLECTION).findOne({ _id: c._id })).toMatchObject({
-      status: 'scheduled', paidHbd: 1.5, paidAssets: { HBD: 1.5 }, paidPointsHbd: 1.5, startAt: NOW, endAt: at(3 * DAY),
-    });
-    expect(await coll(AD_PAYMENTS_COLLECTION).find({}, { projection: { _id: 0 } }).toArray()).toEqual([{
-      trx_id: 'points:ad-1', campaignId: c._id, from: 'badadib', amount: '1.500 HBD', hbd: 1.5,
-      method: 'points', status: 'credited', processedAt: NOW,
-    }]);
-    expect((await pay(c, { spendId: 'ad-1' }).expect(200)).body).toEqual({ ok: true, already: true });
-    expect((await pay(c).expect(409)).body.error).toBe('not_payable');
-  });
-
-  test('a requested start later than now is kept', async () => {
-    const c = await campaign({ requestedStartAt: at(2 * DAY) });
-    await pay(c).expect(200);
-    expect(await coll(AD_CAMPAIGNS_COLLECTION).findOne({ _id: c._id })).toMatchObject({ startAt: at(2 * DAY), endAt: at(5 * DAY) });
-  });
-
-  test.each([
-    ['somebody else\'s booking', { hiveAccount: 'meno' }, {}],
-    ['a booking from an advertiser, not a self-promotion', { selfPromo: undefined }, {}],
-    ['a booking paid already', { status: 'scheduled' }, {}],
-    ['a booking with nothing left to pay', { paidHbd: 1.5 }, {}],
-    ['the wrong amount', {}, { hbd: 1 }],
-    ['the unpaid rest of a part paid booking, but not all of it', { paidHbd: 0.5, totalHbd: 2 }, { hbd: 2 }],
-  ])('%s is not_payable', async (_label, over, body) => {
-    const c = await campaign(over);
-    expect((await pay(c, body).expect(409)).body.error).toBe('not_payable');
-    expect(await coll(AD_PAYMENTS_COLLECTION).countDocuments()).toBe(0);
-  });
-
-  test('the unpaid rest of a part paid booking is payable', async () => {
-    const c = await campaign({ paidHbd: 0.5, totalHbd: 2, paidAssets: { HIVE: 2 } });
-    await pay(c, { hbd: 1.5 }).expect(200);
-    expect(await coll(AD_CAMPAIGNS_COLLECTION).findOne({ _id: c._id })).toMatchObject({ paidHbd: 2, paidAssets: { HIVE: 2, HBD: 1.5 } });
-  });
-
-  test('an unknown campaign is not_payable', async () => {
-    expect((await grant({ item: 'adcredit', campaignId: String(new ObjectId()), hbd: 1 }).expect(409)).body.error).toBe('not_payable');
-  });
-
-  test('at most AD_POINTS_MAX_HBD_MONTH a month, shown by the points quote', async () => {
-    expect((await quote({ user: 'badadib' })).body).toEqual({ success: true, enabled: true, perHbd: 10000, maxHbdMonth: 2, usedHbdMonth: 0 });
-    await pay(await campaign()).expect(200);
-    const second = await campaign({ totalHbd: 1 });
-    expect((await pay(second, { hbd: 1 }).expect(409)).body.error).toBe('monthly_limit');
-    expect((await quote({ user: 'badadib' })).body.usedHbdMonth).toBe(1.5);
-    expect((await quote()).body.usedHbdMonth).toBe(0);
-
-    process.env.AD_POINTS_MAX_HBD_MONTH = '3';
-    process.env.AD_POINTS_PER_HBD = '5000';
-    expect((await quote()).body).toMatchObject({ perHbd: 5000, maxHbdMonth: 3 });
-    await pay(second, { hbd: 1 }).expect(200);
-    // A new month starts from nothing.
-    process.env.AD_POINTS_MAX_HBD_MONTH = 'junk';
-    pinClock(new Date('2026-12-01T00:00:00Z'));
-    expect((await quote({ user: 'badadib' })).body).toMatchObject({ maxHbdMonth: 2, usedHbdMonth: 0 });
-  });
-
-  test('the quote says disabled while the points route does not exist, and a read error is a 500', async () => {
-    delete process.env.POINTS_AWARD_SECRET;
-    expect((await quote()).body.enabled).toBe(false);
-    quiet();
-    jest.spyOn(Collection.prototype, 'aggregate').mockImplementationOnce(() => { throw new Error('down'); });
-    await request(app).get('/advertise/selfpromo/points-quote').query({ user: 'badadib' }).expect(500);
-  });
-
-  test('two spends at once for one booking pay it once', async () => {
-    const c = await campaign();
-    const results = await Promise.all([pay(c), pay(c)]);
-    expect(results.map((r) => r.status).sort()).toEqual([200, 409]);
-    expect(await coll(AD_PAYMENTS_COLLECTION).countDocuments()).toBe(1);
-  });
-
-  test('a failed campaign write releases the ledger row, so the retry pays it', async () => {
-    quiet();
-    const c = await campaign();
-    jest.spyOn(Collection.prototype, 'updateOne').mockRejectedValueOnce(new Error('write conflict'));
-    await pay(c, { spendId: 'retry' }).expect(500);
-    expect(await coll(AD_PAYMENTS_COLLECTION).countDocuments()).toBe(0);
-    await pay(c, { spendId: 'retry' }).expect(200);
   });
 });
 

@@ -8,7 +8,6 @@ module.exports = new Map([
     ['story48', require('./story48')],
     ['storyfreeze', require('./storyFreeze')],
     ['spotlight', require('./spotlight')],
-    ['adcredit', require('./adCredit')],
     ['premierefront', require('./premiereFront')],
     ['encode', require('./encode')],
 ]);

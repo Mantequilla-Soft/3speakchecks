@@ -2,7 +2,7 @@
  * The points shop, the checker's side. The points server (hangouts) sells the
  * items, takes the points and asks the checker to fulfil the ones that live here
  * (services/pointsShop/*.js): publishslot, story48, storyfreeze, spotlight,
- * adcredit, premierefront, encode.
+ * premierefront, encode. (Ads are not paid with points.)
  *
  *   PUT /points/grant   header x-points-award-secret: <POINTS_AWARD_SECRET>
  *       body { spendId, item, user, ...the item's fields }
