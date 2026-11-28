@@ -31,6 +31,8 @@ beforeEach(() => {
     created = null;
     lookups = 0;
     setAccountCreatedLookup(async () => { lookups += 1; return created; });
+    // No freezes unless a test sets some (and the shop module is not loaded).
+    awards.setStreakFreezes(async () => []);
     delete process.env.POINTS_DOUBLE_WEEKENDS;
     delete process.env.POINTS_DOUBLE_WINDOWS;
 });
@@ -109,7 +111,7 @@ describe('streak', () => {
         try {
             expect(await awards.loginStreak('alice', day + 4 * D)).toEqual({ run: 4, today: false });
         } finally {
-            awards.setStreakFreezes(null);
+            awards.setStreakFreezes(async () => []);
         }
     });
 
@@ -120,7 +122,7 @@ describe('streak', () => {
             await loginDays(day + 4 * D, 3);
             expect(streaks()).toEqual(['7:20']);
         } finally {
-            awards.setStreakFreezes(null);
+            awards.setStreakFreezes(async () => []);
         }
     });
 });
@@ -373,6 +375,10 @@ describe('the checker kinds', () => {
         expect(EXTERNAL_KINDS).not.toContain('collab');
     });
 
+    test('the live room\'s award kinds: what happens in a room, nothing the site or the finders pay', () => {
+        expect(awards.LIVE_AWARD_KINDS).toEqual(['first', 'collab', 'premheld', 'clip', 'pollvote', 'raided', 'peak10', 'party']);
+    });
+
     test('banned accounts earn nothing; a failing ban check does not block', async () => {
         setAwardBanCheck(async (u) => u === 'spammer');
         expect(await pay([{ id: 'first5:spammer:2026-11-25', user: 'spammer', kind: 'first5' }])).toEqual(['banned']);
@@ -546,12 +552,28 @@ describe('the Mongo store (points-awards)', () => {
         expect(await s.has('remix:alice/r1')).toBe(false);
     });
 
-    test('the default ban check reads contentcreators.banned', async () => {
+    test('the default ban check reads embed-users.banned (as hangouts did) and contentcreators.banned (as the finders do)', async () => {
         setAwardBanCheck(null);
         await db().collection('contentcreators').insertMany([{ username: 'spammer', banned: true }, { username: 'fine', banned: false }]);
+        await db().collection('embed-users').insertMany([{ username: 'suspended', banned: true }, { username: 'fine', banned: false }]);
         expect(await pay([
             { id: 'first5:spammer:2026-11-25', user: 'spammer', kind: 'first5' },
+            { id: 'first5:suspended:2026-11-25', user: 'suspended', kind: 'first5' },
             { id: 'first5:fine:2026-11-25', user: 'fine', kind: 'first5' },
-        ])).toEqual(['banned', 'ok:10']);
+        ])).toEqual(['banned', 'banned', 'ok:10']);
+    });
+});
+
+// The chain log is agent A's (services/points/log.js, the port of lib/pointsLog.ts):
+// this runs once both are in the same tree.
+const LOG = require('path').join(__dirname, '../../services/points/log.js');
+(require('fs').existsSync(LOG) ? describe : describe.skip)('the chain log codes', () => {
+    test('every award kind (and invited) has a log code, none twice; viewing refs stay off the chain', () => {
+        const { KIND_CODE, PRIVATE_REF_KINDS } = require(LOG);
+        for (const k of [...Object.keys(awards.KINDS), 'invited']) expect([k, typeof KIND_CODE[k]]).toEqual([k, 'string']);
+        expect(KIND_CODE.challengewin).toBe('cw');
+        expect(new Set(Object.values(KIND_CODE)).size).toBe(Object.keys(KIND_CODE).length);
+        expect([...PRIVATE_REF_KINDS].sort()).toEqual(['clip', 'finish', 'playlist', 'pollvote', 'premiere', 'tag', 'tip']);
+        expect(PRIVATE_REF_KINDS.has('challengewin')).toBe(false);
     });
 });

@@ -2,7 +2,8 @@
  * The awards and engagement routes (routes/pointsAwards.js), ported from the
  * hangouts server's test/routes/pointsToken.test.ts and pointsNotify.test.ts.
  * The core store, the session check (utils/pointsAuth.js), transfers and the
- * shop's streak freezes are stand-ins; the award store is Mongo.
+ * shop's streak freezes are stand-ins (tests/points/fakeCore.js); the award
+ * store is Mongo.
  */
 jest.mock('../../services/points/points', () => require('./fakeCore').points, { virtual: true });
 jest.mock('../../services/points/ledger', () => require('./fakeCore').ledger, { virtual: true });
@@ -12,15 +13,8 @@ jest.mock('../../services/points/shopAccount', () => ({
     missedDays: jest.fn(async () => ['2026-11-20']),
     freezesThisMonth: jest.fn(async () => 1),
 }), { virtual: true });
-// The session: `x-test-user` stands for a good vouch (utils/pointsAuth.js has its own tests).
-jest.mock('../../utils/pointsAuth', () => ({
-    requirePointsUser: (req, res, next) => {
-        const u = req.get('x-test-user');
-        if (!u) return res.status(401).json({ message: 'Sign in first.' });
-        req.pointsUser = u;
-        return next();
-    },
-}), { virtual: true });
+jest.mock('../../services/points/config', () => require('./fakeCore').config, { virtual: true });
+jest.mock('../../utils/pointsAuth', () => require('./fakeCore').auth, { virtual: true });
 
 const request = require('supertest');
 const fake = require('./fakeCore');

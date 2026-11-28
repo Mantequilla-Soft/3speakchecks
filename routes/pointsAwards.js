@@ -39,7 +39,6 @@ const express = require('express');
 const rateLimit = require('express-rate-limit');
 const { clientIp } = require('../utils/clientIp');
 const { ENABLE_MONGO_WRITES } = require('../utils/config');
-const { pointsSecretOk } = require('../utils/pointsSecret');
 const { membershipsEnabled } = require('../utils/memberships');
 const awards = require('../services/points/awards');
 const { DOUBLE_FACTOR, doubleState } = require('../services/points/events');
@@ -54,19 +53,12 @@ const router = express.Router();
 const core = () => require('../services/points/points');
 const pointsAuth = () => require('../utils/pointsAuth');
 
-const pointsEnabled = () => String(process.env.POINTS_ENABLED || '').trim().toLowerCase() === 'true';
-const internalSecret = () => (process.env.POINTS_INTERNAL_SECRET || '').trim();
-
-/** Every route: 404 while points are off. */
-function enabled(_req, res, next) {
-    if (!pointsEnabled()) return res.status(404).json({ message: 'Not found' });
-    return next();
-}
-
-/** The signed-in account (req.pointsUser), from utils/pointsAuth.js. */
-function session(req, res, next) {
-    return pointsAuth().requirePointsUser(req, res, next);
-}
+/** Every route: 404 while POINTS_ENABLED is off. */
+const enabled = (req, res, next) => pointsAuth().pointsGate(req, res, next);
+/** The signed-in account (req.pointsUser). */
+const session = (req, res, next) => pointsAuth().requirePointsUser(req, res, next);
+/** The hangouts server's secret (x-points-internal): 404 unset, 401 wrong. */
+const internal = (req, res, next) => pointsAuth().requirePointsInternal(req, res, next);
 
 function writes(_req, res, next) {
     if (!ENABLE_MONGO_WRITES) return res.status(503).json({ message: 'Writes disabled' });
@@ -193,10 +185,7 @@ function readAwards(body) {
 // Awards from outside (the finders' kinds: leaderboards, remixes, watching,
 // listening, posts, tips, followers...). Each id pays once, the amounts and
 // limits are ours. `units` scales vodtime and listen (minutes) and tip (milli-HBD).
-router.post('/points/awards', enabled, limiter(30), async (req, res) => {
-    const secret = internalSecret();
-    if (!secret) return res.status(404).json({ message: 'Not found' });
-    if (!pointsSecretOk(req.get('x-points-internal'), secret)) return res.status(401).json({ message: 'Unauthorized' });
+router.post('/points/awards', enabled, limiter(30), internal, async (req, res) => {
     const items = readAwards(req.body);
     if (!items) return res.status(400).json({ message: `awards: up to ${MAX_AWARDS} of { id, user, kind, ref?, units? } with kind one of ${awards.EXTERNAL_KINDS.join(', ')}` });
     if (!ENABLE_MONGO_WRITES) return res.status(503).json({ message: 'Writes disabled' });

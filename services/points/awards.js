@@ -17,7 +17,7 @@
  * the wallet.
  *
  * Nothing for your own content (checked where the id or ref says whose it is),
- * nothing for banned accounts (contentcreators.banned). Each award is a ledger
+ * nothing for banned accounts (embed-users or contentcreators). Each award is a ledger
  * row with the kind and a ref, so the wallet history can say what it was for,
  * and it mints like any other earning (and pays x2 in a double-points window).
  */
@@ -240,6 +240,13 @@ const KINDS = {
 /** Kinds a sender from outside may send to POST /points/awards (the finders' kinds). */
 const EXTERNAL_KINDS = Object.keys(KINDS).filter((k) => KINDS[k].from !== 'hangouts');
 
+/** Kinds paid here for the site itself (POST /points/daily, /points/pwa, the quests). */
+const SITE_KINDS = new Set(['login', 'streak', 'week5', 'anniv', 'pwa', 'quest']);
+/** Award kinds the hangouts server sends for a live room (POST /points/internal/earn
+ *  hands them to awardPoints): collab, premheld, clip, pollvote, raided, peak10,
+ *  party and first (a first stream). */
+const LIVE_AWARD_KINDS = Object.keys(KINDS).filter((k) => KINDS[k].from !== 'checker' && !SITE_KINDS.has(k));
+
 /** The finders' threshold for `reach` (their REACH_MIN_VIEWERS default), shown
  *  in the wallet only: the finder decides it. */
 const REACH_MIN_VIEWERS_SHOWN = 20;
@@ -357,11 +364,17 @@ let store = mongoAwards;
 function setAwardStore(next) { store = next || mongoAwards; }
 function awardStore() { return store; }
 
-/** Banned accounts (contentcreators.banned, like the finders) earn nothing. Tests swap it. */
+/** Banned accounts earn nothing: embed-users.banned (as on hangouts) or
+ *  contentcreators.banned (as the finders filter). Tests swap it. */
 const defaultBanCheck = async (user) => {
     const db = getDb();
     if (!db) return false;
-    return (await db.collection('contentcreators').countDocuments({ username: user, banned: true }, { limit: 1 })) > 0;
+    const q = { username: user, banned: true };
+    const [a, b] = await Promise.all([
+        db.collection('embed-users').countDocuments(q, { limit: 1 }),
+        db.collection('contentcreators').countDocuments(q, { limit: 1 }),
+    ]);
+    return a + b > 0;
 };
 let isBanned = defaultBanCheck;
 function setAwardBanCheck(fn) { isBanned = fn || defaultBanCheck; }
@@ -489,13 +502,29 @@ async function loginDays(user, since) {
     return new Set(rows.map((a) => a.id.slice(a.id.lastIndexOf(':') + 1)));
 }
 
-/** Days a streak freeze covers (services/points/shopAccount.js sets it): they keep the sign-in streak going. */
+/** Days a streak freeze covers (services/points/shopAccount.js sets it when it
+ *  loads): they keep the sign-in streak going. */
 let frozenDays = async () => [];
-function setStreakFreezes(fn) { frozenDays = fn || (async () => []); }
+let frozenSet = false;
+function setStreakFreezes(fn) { frozenDays = fn || (async () => []); frozenSet = !!fn; }
+
+/** Load the shop's streak freezes once, whoever asks first (a login may come
+ *  before anything else loaded the shop). Without the shop: no freezes. */
+let shopTried = false;
+function loadFreezes() {
+    if (frozenSet || shopTried) return;
+    shopTried = true;
+    try {
+        require('./shopAccount');
+    } catch (err) {
+        if (!(err && err.code === 'MODULE_NOT_FOUND' && String(err.message).includes("'./shopAccount'"))) throw err;
+    }
+}
 
 /** The sign-in streak: { run, today }, consecutive days up to today (or up to
  *  yesterday when today has no sign-in yet), frozen days included. */
 async function loginStreak(user, now = Date.now()) {
+    loadFreezes();
     const today = utcMidnight(now);
     const since = today - (STREAK_LOOKBACK_DAYS - 1) * DAY_MS;
     const days = await loginDays(user, since);
@@ -508,6 +537,7 @@ async function loginStreak(user, now = Date.now()) {
 }
 
 async function loginMilestones(user, now) {
+    loadFreezes();
     const today = utcMidnight(now);
     const since = today - (STREAK_LOOKBACK_DAYS - 1) * DAY_MS;
     const days = await loginDays(user, since);
@@ -567,7 +597,7 @@ async function awardScheduledStart(ev, now = Date.now()) {
 
 module.exports = {
     LOGIN_POINTS, RANK_POINTS, REMIX_POINTS, REMIX_PER_DAY, REACH_MIN_VIEWERS_SHOWN, COLLECTION,
-    KINDS, EXTERNAL_KINDS, awardsConfig,
+    KINDS, EXTERNAL_KINDS, LIVE_AWARD_KINDS, awardsConfig,
     memoryAwardStore, setAwardStore, awardStore, setAwardBanCheck,
     utcDay, utcMidnight, isoWeekStart, isoWeek,
     awardPoints,

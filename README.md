@@ -146,6 +146,11 @@ an instance behaves:
 | `PULSE_API_KEY` | Key Video Pulse sends to `/pulse/hot-set` | unset (401) |
 | `PUSH_ADMIN_KEY` | Key for `POST /push/test` | unset (403) |
 | `POINTS_AWARD_SECRET` | Shared secret of the points server for `PUT /promote/points` and `PUT /points/grant` | unset (404) |
+| `POINTS_ENABLED` | `true` turns 3Speak Points on here (routes and timers); off, the points routes are a 404 | unset (off) |
+| `POINTS_WRITER` | `true` on exactly ONE instance: only it runs the points timers (the award finders) | unset |
+| `POINTS_INTERNAL_SECRET` | Shared secret of the hangouts server for the internal points routes and `POST /points/awards` | unset (404) |
+| `POINTS_DOUBLE_WEEKENDS`, `POINTS_DOUBLE_WINDOWS` | Double points every weekend (`true`), and/or in `<ISO start>/<ISO end>` windows, comma separated | off |
+| `POINTS_QUESTS` | A fixed set of weekly quest ids instead of three rotating ones | unset |
 | `IP_HASH_SECRET`, `PODCAST_ART_SECRET`, `LISTEN_BEAT_KEY` | Server-side HMAC secrets (hashed IPs, art tokens, listen beats) | optional |
 | `AD_PAYOUT_ACTIVE_KEY`, `PPL_PAYOUT_ACTIVE_KEY`, `THREESPEAK_PRO_POSTING_KEY`, `VERIFIED_BADGE_POSTING_KEY` | Hive keys for payouts and broadcasts; only on the instance that runs them | unset |
 
@@ -177,6 +182,8 @@ in `routes/`.
 | `pulse key` | `Authorization: Bearer <PULSE_API_KEY>` |
 | `push admin` | `X-Admin-Key: <PUSH_ADMIN_KEY>` |
 | `points secret` | `X-Points-Award-Secret: <POINTS_AWARD_SECRET>`, the shared secret of the points server; the route is a 404 while it is unset |
+| `points internal` | `X-Points-Internal: <POINTS_INTERNAL_SECRET>`, the shared secret of the hangouts server; the route is a 404 while it is unset |
+| `points session` | The session vouch in `X-Points-User`, `X-Points-Signature`, `X-Points-Timestamp` (or the JSON body), or `points internal` plus `X-Points-User` from the hangouts server |
 | `loopback` | Only from the same machine, with no proxy headers; anything else gets 404 |
 
 ### Health
@@ -617,6 +624,25 @@ it in the body, or the query of the check):
 | `spotlight` | `author`, `permlink`, `week`, `bid` | The home spotlight for an ISO week (`2026-W49`), any promotable video | `ineligible`, `week_taken` |
 | `premierefront` | `owner`, `permlink` | A front row seat at a premiere that has not ended | `not_a_premiere`, `ended`, `already` |
 | `encode` | `author`, `permlink` | The user's waiting encoding job goes first in line | `not_waiting`, `already` |
+
+### 3Speak Points: awards and engagement
+
+Moved from the hangouts server with the same paths and answers
+(`routes/pointsAwards.js`, `services/points/awards.js`, `events.js`, `quests.js`,
+`notify.js`). All are a 404 while `POINTS_ENABLED` is off; the writes answer 503 on a
+read replica. The award finders (`services/pointsAwards.js`) pay in process on the
+`POINTS_WRITER` instance.
+
+| Method | Path | Auth | Purpose |
+|---|---|---|---|
+| POST | `/points/daily` | `points session` | The day's sign-in point, and on the first sign-in of a day the streak, week and anniversary awards: `{ awarded, points, balance }` |
+| POST | `/points/pwa` | `points session` | 50 points once ever for installing the app (200, then 409) |
+| GET | `/points/streak` | `points session` | `{ run, today, missed, freezesLeft, perMonth }` |
+| GET | `/points/notifications` | `points session` | The last 30 days of earnings for the bell, grouped (`?limit=` 1 to 50); what was seen is `/notify/seen` |
+| GET | `/points/quests?user=` | | This week's quests with progress; a done quest not paid yet pays on the read |
+| GET | `/points/events` | | Double points: `{ double: { active, until?, next? } }` |
+| GET | `/points/awards/config` | | Every award kind with its amounts and limits, the quests, and the `transfer` and `memberships` capability flags |
+| POST | `/points/awards` | `points internal` | Awards from outside, the finders' kinds only (kept for compatibility) |
 
 ## Development and tests
 

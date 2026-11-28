@@ -39,8 +39,9 @@
  * earn no award of any kind.
  *
  * Off unless POINTS_ENABLED=true, and only on the ONE instance with
- * POINTS_WRITER=true (the checker runs in more than one place): the finders'
- * sends and the activity sync are timers.
+ * POINTS_WRITER=true and Mongo writes on (services/points/config.js
+ * pointsWriter; the checker runs in more than one place): the finders' sends
+ * and the activity sync are timers.
  */
 
 const { getDb } = require('../utils/db');
@@ -53,9 +54,8 @@ const hive = require('./pointsAwards/hive');
 const { challengeWinAwards } = require('./pointsAwards/challengeWin');
 const { dayStartMs } = require('./pointsAwards/common');
 
-const flag = (v) => String(v || '').trim().toLowerCase() === 'true';
-/** Points on and this instance is the one writer: read per call (tests set them). */
-const finderOn = () => flag(process.env.POINTS_ENABLED) && flag(process.env.POINTS_WRITER);
+/** Points on and this instance is the one writer (services/points/config.js), read per call. */
+const finderOn = () => require('./points/config').pointsWriter();
 const INTERVAL_MIN = Math.max(5, parseFloat(process.env.POINTS_AWARD_INTERVAL_MIN || '60'));
 const FIRST_RUN_MS = Math.max(0, parseFloat(process.env.POINTS_AWARD_FIRST_RUN_MIN || '9')) * 60 * 1000;
 const REMIX_WINDOW_HOURS = 72;

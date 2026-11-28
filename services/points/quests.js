@@ -5,8 +5,9 @@
  *
  * Progress is counted from the account's award rows of that week (videos
  * watched to the end, listening minutes, poll votes, tags), and for live
- * watching from the minutes the hangouts sampler reports (POST
- * /points/internal/earn calls noteLiveWatch). A quest pays when the award or
+ * watching from the minutes the hangouts sampler reports (services/points/live.js
+ * calls noteLiveWatch for the `watch` rows of POST /points/internal/earn, past
+ * the daily cap too). A quest pays when the award or
  * minute that completes it arrives, and again on GET /points/quests if that
  * failed.
  *

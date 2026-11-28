@@ -7,6 +7,8 @@
  *
  *   jest.mock('../../services/points/points', () => require('./fakeCore').points, { virtual: true });
  *   jest.mock('../../services/points/ledger', () => require('./fakeCore').ledger, { virtual: true });
+ *
+ * and for the routes the switches (config) and the session check (auth).
  */
 const { pointsMultiplier } = require('../../services/points/events');
 
@@ -80,4 +82,29 @@ const ledger = {
     },
 };
 
-module.exports = { state, reset, points, ledger, POINTS_START, newRow };
+// services/points/config.js: the switches, as agent A's module reads them.
+const flag = (name) => String(process.env[name] || '').trim().toLowerCase() === 'true';
+const config = {
+    pointsEnabled: () => flag('POINTS_ENABLED'),
+    pointsWriter: () => flag('POINTS_ENABLED') && flag('POINTS_WRITER') && String(process.env.ENABLE_MONGO_WRITES || '').trim().toLowerCase() !== 'false',
+};
+
+// utils/pointsAuth.js: `x-test-user` stands for a good session vouch (that module has its own tests).
+const auth = {
+    pointsGate: (_req, res, next) => (config.pointsEnabled() ? next() : res.status(404).json({ message: 'Not found' })),
+    requirePointsUser: (req, res, next) => {
+        const u = req.get('x-test-user');
+        if (!u) return res.status(401).json({ message: 'Unauthorized' });
+        req.pointsUser = u;
+        return next();
+    },
+    requirePointsInternal: (req, res, next) => {
+        const secret = (process.env.POINTS_INTERNAL_SECRET || '').trim();
+        if (!secret) return res.status(404).json({ message: 'Not found' });
+        if (req.get('x-points-internal') !== secret) return res.status(401).json({ message: 'Unauthorized' });
+        req.pointsInternal = true;
+        return next();
+    },
+};
+
+module.exports = { state, reset, points, ledger, config, auth, POINTS_START, newRow };
