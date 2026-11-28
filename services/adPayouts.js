@@ -37,7 +37,7 @@ const {
   AD_PAYOUTS_COLLECTION, AD_PAYOUT_PERIODS_COLLECTION, AD_CREATOR_POOL_PCT,
   AD_EXCLUDED_ACCOUNTS, AD_REWARD_FLAG_COLLECTION, AD_PAYOUT_MIN_REPUTATION,
   AD_DEFAULT_COMMUNITY_PCT, AD_CREATOR_PREFS_COLLECTION, AD_PAYMENT_ACCOUNT,
-  AD_PAYOUTS_ENABLED, AD_PAYOUT_INTERVAL_H, AD_PAYOUT_MIN_HBD, AD_CREDIT_MIN_HBD, AD_PAYOUT_PERIOD_DAYS, AD_PAYOUT_PERIOD_OFFSET_MIN, AD_PAYMENTS_COLLECTION, AD_BOOKING_EXPIRY_DAYS,
+  AD_PAYOUTS_ENABLED, AD_PAYOUT_INTERVAL_H, AD_PAYOUT_RETRY_MIN, AD_PAYOUT_MIN_HBD, AD_CREDIT_MIN_HBD, AD_PAYOUT_PERIOD_DAYS, AD_PAYOUT_PERIOD_OFFSET_MIN, AD_PAYMENTS_COLLECTION, AD_BOOKING_EXPIRY_DAYS,
   AD_VIEWER_POOL_PCT, AD_VIEWER_WATCH_COLLECTION, AD_REFERRAL_POOL_PCT,
   AD_ENCODER_POOL_PCT, AD_ENCODER_ACCOUNT,
   AD_LISTENER_LISTEN_COLLECTION,
@@ -624,7 +624,14 @@ async function resolveCommunities(db, pairs) {
  * somebody's money — this decides whether a real person gets paid.
  *
  * Since 2026-11-18 a third source: accounts whose Hive reputation is below
- * AD_PAYOUT_MIN_REPUTATION (15) at settlement time, see lowReputationSet().
+ * AD_PAYOUT_MIN_REPUTATION (15) at settlement time, see hiveStandingOf().
+ *
+ * Since 2026-11-28 a fourth: names with NO Hive account. That is every warm-up
+ * (incubating) user: owner, 2026-11-28, "the warmup accounts should not generate any
+ * revenue". A warm-up uploader's videos carried ads, so settlement credited the handle,
+ * and the transfer could only fail ("Account X doesn't exist") until the row was parked
+ * for review: 74 such rows by then. Now the share is withheld at settlement like any
+ * other blocked account, and on the viewer side their seconds leave the pool.
  */
 async function rewardBlockedSet(db, accounts) {
   const blocked = new Set(AD_EXCLUDED_ACCOUNTS);
@@ -645,35 +652,52 @@ async function rewardBlockedSet(db, accounts) {
     throw err;
   }
   // Throws when the chain cannot answer, for the same reason as the flag read above.
-  const low = await lowReputationSet(names.filter((n) => !blocked.has(n)));
+  const { low, missing } = await hiveStandingOf(names.filter((n) => !blocked.has(n)));
+  const list = (set) => `${[...set].slice(0, 20).join(', ')}${set.size > 20 ? ', …' : ''}`;
+  if (missing.size) {
+    console.log(`[adPayout] ${missing.size} account(s) with no Hive account (warm-up) are not paid: ${list(missing)}`);
+    for (const n of missing) blocked.add(n);
+  }
   if (low.size) {
-    console.log(`[adPayout] ${low.size} account(s) below reputation ${AD_PAYOUT_MIN_REPUTATION} are not paid: ${[...low].slice(0, 20).join(', ')}${low.size > 20 ? ', …' : ''}`);
+    console.log(`[adPayout] ${low.size} account(s) below reputation ${AD_PAYOUT_MIN_REPUTATION} are not paid: ${list(low)}`);
     for (const n of low) blocked.add(n);
   }
   return blocked;
 }
 
 const REPUTATION_BATCH = 50;
-// hivemind's answer for a name that cannot hold money anyway. Not a reason to
-// refuse the settlement: such a row is no different from before this check.
+const ACCOUNTS_BATCH = 100;
+// hivemind's answer for a name with no Hive account behind it.
 const NO_SUCH_ACCOUNT = /does not exist|invalid account/i;
 
 /**
- * Accounts whose Hive reputation (the human score, 25 for a new account) is below
- * AD_PAYOUT_MIN_REPUTATION. Owner 2026-11-18: "let us not pay users with hive
- * reputation below 15 anymore for ad revenue".
+ * Two answers from one hivemind pass over `names`:
  *
- * Read from hivemind (`bridge.get_profile`), because `condenser_api.get_accounts`
- * reports 0 for everybody since reputation moved out of hived.
+ *   low:     reputation (the human score, 25 for a new account) below
+ *             AD_PAYOUT_MIN_REPUTATION. Owner 2026-11-18: "let us not pay users with
+ *             hive reputation below 15 anymore for ad revenue". Read from hivemind
+ *             (`bridge.get_profile`), because `condenser_api.get_accounts` reports 0
+ *             for everybody since reputation moved out of hived.
+ *   missing: no Hive account at all (warm-up users, see rewardBlockedSet).
  *
- * Fails CLOSED, like the flag read: if any account's reputation cannot be read, the
- * whole settlement is refused and the next run retries. Paying on a guess is the
- * thing this check exists to stop, and the money is not going anywhere.
+ * 🚨 "missing" is CONFIRMED against hived (`condenser_api.get_accounts`) before it
+ * withholds anything. hivemind trails the chain, and a user who graduated minutes
+ * before settlement must not lose a period's money because the index had not caught
+ * up. Only a name hived also does not know is treated as missing. (Not through
+ * existingHiveAccounts(): that answers "nobody" when the node fails, which is right
+ * for a referral and here would withhold everyone's money.)
+ *
+ * Fails CLOSED, like the flag read: if any account cannot be read, the whole
+ * settlement is refused and the next run retries. Paying on a guess is the thing
+ * this check exists to stop, and the money is not going anywhere.
  */
-async function lowReputationSet(names) {
+async function hiveStandingOf(names) {
   const low = new Set();
-  if (AD_PAYOUT_MIN_REPUTATION === null || AD_PAYOUT_MIN_REPUTATION === undefined) return low;
+  const missing = new Set();
+  if (!names.length) return { low, missing };
+  const checkRep = AD_PAYOUT_MIN_REPUTATION !== null && AD_PAYOUT_MIN_REPUTATION !== undefined;
   const unknown = [];
+  const notInHivemind = [];
   for (let i = 0; i < names.length; i += REPUTATION_BATCH) {
     const chunk = names.slice(i, i + REPUTATION_BATCH);
     const results = await hiveRpcBatch(chunk.map((account, n) => ({
@@ -684,19 +708,28 @@ async function lowReputationSet(names) {
       const r = byId.get(n);
       const rep = r && r.result && r.result.reputation;
       if (typeof rep === 'number' && Number.isFinite(rep)) {
-        if (rep < AD_PAYOUT_MIN_REPUTATION) low.add(account);
+        if (checkRep && rep < AD_PAYOUT_MIN_REPUTATION) low.add(account);
         return;
       }
-      if (r && r.error && NO_SUCH_ACCOUNT.test(String(r.error.message || ''))) return;
+      if (r && r.error && NO_SUCH_ACCOUNT.test(String(r.error.message || ''))) { notInHivemind.push(account); return; }
       unknown.push(account);
     });
+  }
+  for (let i = 0; i < notInHivemind.length && !unknown.length; i += ACCOUNTS_BATCH) {
+    const chunk = notInHivemind.slice(i, i + ACCOUNTS_BATCH);
+    const [r] = await hiveRpcBatch([{ jsonrpc: '2.0', id: 1, method: 'condenser_api.get_accounts', params: [chunk] }]);
+    if (!r || !Array.isArray(r.result)) { unknown.push(...chunk); break; }
+    const onChain = new Set(r.result.map((a) => String(a && a.name).toLowerCase()));
+    // On chain but not indexed yet: paid normally. Its reputation is a new account's
+    // 25, which is above the threshold anyway.
+    for (const account of chunk) if (!onChain.has(account)) missing.add(account);
   }
   if (unknown.length) {
     const msg = `could not read Hive reputation for ${unknown.length} account(s) (${unknown.slice(0, 3).join(', ')}${unknown.length > 3 ? ', …' : ''})`;
     console.error(`[adPayout] ${msg}; not settling on a guess, retrying next run`);
     throw new Error(msg);
   }
-  return low;
+  return { low, missing };
 }
 
 async function communitySharePctOf(db, owner) {
@@ -1263,6 +1296,7 @@ async function payPending(db, deps = {}) {
 
   const key = deps.key || PrivateKey.fromString(ACTIVE_KEY);
   let sent = 0;
+  let retrying = 0; // failed this pass, back to pending (not parked): see scheduleQuickRetry
   for (const p of pending) {
     /* Pay in the assets the advertisers actually sent. `amounts` is written by
      * settlePeriod; a row from before this existed has none, and falls back to the
@@ -1336,8 +1370,43 @@ async function payPending(db, deps = {}) {
       `[adPayout] transfer to @${p.account} failed (attempt ${claimed.attempts}, legs sent: ${[...already].join(',') || 'none'}): ${failure}`
       + (park ? ' — parked for review, CHECK THE CHAIN before resending' : ''),
     );
+    if (!park) retrying += 1;
   }
-  return { sent, dryRun: false };
+  return { sent, retrying, dryRun: false };
+}
+
+/**
+ * One extra payPending pass AD_PAYOUT_RETRY_MIN minutes after a run whose transfers
+ * failed and went back to pending.
+ *
+ * 2026-11-27 21:30 UTC: a Hive node answered garbage ("Unable to parse endpoint data")
+ * for about seven seconds, exactly while the 12 biggest payouts of the period were
+ * being sent. The node was fine again within minutes, but the rows waited for the next
+ * daily run and went out ~19 hours later.
+ *
+ * Deliberately ONE follow-up, not a loop: the retry pass schedules nothing itself.
+ * A row gets attempt 1 in the run, 2 here, 3 at the next daily run, and is parked for
+ * review after that (PAYOUT_MAX_ATTEMPTS), so a long outage still ends with a human
+ * looking at it instead of a tight retry loop eating the attempts in an hour.
+ * Safe next to a daily run: payPending claims each row (pending -> sending) first.
+ */
+let quickRetryTimer = null;
+function scheduleQuickRetry(result, deps = {}) {
+  const delayMin = deps.delayMin ?? AD_PAYOUT_RETRY_MIN;
+  if (!result || !(result.retrying > 0) || !(delayMin > 0) || quickRetryTimer) return false;
+  const later = deps.setTimeout || setTimeout;
+  quickRetryTimer = later(async () => {
+    quickRetryTimer = null;
+    try {
+      const r = await (deps.payPending || payPending)(deps.db || getDb());
+      console.log(`[adPayout] quick retry: ${r.sent} transfer(s) sent${r.retrying ? `, ${r.retrying} still failing (next run)` : ''}`);
+    } catch (err) {
+      console.error('[adPayout] quick retry failed:', err && err.message);
+    }
+  }, delayMin * 60 * 1000);
+  if (quickRetryTimer && typeof quickRetryTimer.unref === 'function') quickRetryTimer.unref();
+  console.log(`[adPayout] ${result.retrying} transfer(s) failed, retrying them in ${delayMin}min`);
+  return true;
 }
 
 /**
@@ -1707,11 +1776,12 @@ function schedule() {
   }
   const mode = ACTIVE_KEY ? 'LIVE' : 'DRY RUN';
   const ms = Math.max(1, AD_PAYOUT_INTERVAL_H) * 60 * 60 * 1000;
-  setTimeout(() => { runOnce(); setInterval(runOnce, ms); }, 5 * 60 * 1000);
+  const run = () => runOnce().then((r) => scheduleQuickRetry(r));
+  setTimeout(() => { run(); setInterval(run, ms); }, 5 * 60 * 1000);
   console.log(
     `[adPayout] scheduled every ${AD_PAYOUT_INTERVAL_H}h, ${AD_PAYOUT_PERIOD_DAYS}-day periods, `
     + `from @${SOURCE_ACCOUNT} [${mode}] (first run in 5min)`,
   );
 }
 
-module.exports = { planEarnerReferralBonus, payoutMemo, schedule, runOnce, settlePeriod, periodContaining, accrualFor, closeFinishedCampaigns, refundRefusedPayments, releaseStaleCredit, payViewers, payPending, writePayoutRows };
+module.exports = { planEarnerReferralBonus, payoutMemo, schedule, runOnce, settlePeriod, periodContaining, accrualFor, closeFinishedCampaigns, refundRefusedPayments, releaseStaleCredit, payViewers, payPending, scheduleQuickRetry, writePayoutRows };

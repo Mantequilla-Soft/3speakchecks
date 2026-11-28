@@ -61,7 +61,7 @@ describe('sending a payout', () => {
   test('one transfer per asset leg, from the payout account, with the memo, then marked paid', async () => {
     await seed(pending({ hbd: 30, amounts: [{ symbol: 'HBD', amount: 10 }, { symbol: 'hive', amount: 200 }] }));
     const client = F.recordingClient();
-    expect(await P.payPending(db(), { client, key: KEY })).toEqual({ sent: 1, dryRun: false });
+    expect(await P.payPending(db(), { client, key: KEY })).toEqual({ sent: 1, retrying: 0, dryRun: false });
     expect(client.sent).toEqual([
       { from: 'payout-source', to: 'creatorx', amount: '10.000 HBD', memo: '3Speak ad revenue share (creator) - 2026-10-01' },
       { from: 'payout-source', to: 'creatorx', amount: '200.000 HIVE', memo: '3Speak ad revenue share (creator) - 2026-10-01' },
@@ -95,7 +95,7 @@ describe('sending a payout', () => {
   test('a row with no leg that can be sent is parked for review, never marked paid', async () => {
     await seed(pending({ hbd: 0.0004, amounts: [{ symbol: 'HBD', amount: 0.0004 }] }));
     const client = F.recordingClient();
-    expect(await P.payPending(db(), { client, key: KEY })).toEqual({ sent: 0, dryRun: false });
+    expect(await P.payPending(db(), { client, key: KEY })).toEqual({ sent: 0, retrying: 0, dryRun: false });
     expect(client.attempts).toEqual([]);
     expect(await rowOf()).toMatchObject({ status: 'review', lastError: 'no leg reaches the 0.001 minimum', lastTriedAt: F.NOW });
   });
@@ -126,7 +126,10 @@ describe('a payout that fails part way', () => {
   test('after three failed attempts the row is parked for a human to check the chain', async () => {
     await seed(pending());
     const broken = F.recordingClient(() => true);
-    for (let i = 0; i < 3; i += 1) await P.payPending(db(), { client: broken, key: KEY });
+    const runs = [];
+    for (let i = 0; i < 3; i += 1) runs.push(await P.payPending(db(), { client: broken, key: KEY }));
+    // Back to pending twice; the parked third failure is not counted as retrying.
+    expect(runs.map((r) => r.retrying)).toEqual([1, 1, 0]);
     expect(await rowOf()).toMatchObject({ status: 'review', attempts: 3 });
     expect(console.error).toHaveBeenLastCalledWith(expect.stringContaining('CHECK THE CHAIN'));
     // Parked means parked: a fourth run does not try again.
@@ -137,7 +140,7 @@ describe('a payout that fails part way', () => {
   test('one failing recipient does not stop the others', async () => {
     await seed(pending({ account: 'unlucky' }), pending({ account: 'lucky' }));
     const client = F.recordingClient((op) => op.to === 'unlucky');
-    expect(await P.payPending(db(), { client, key: KEY })).toEqual({ sent: 1, dryRun: false });
+    expect(await P.payPending(db(), { client, key: KEY })).toEqual({ sent: 1, retrying: 1, dryRun: false });
     expect([(await rowOf('unlucky')).status, (await rowOf('lucky')).status]).toEqual(['pending', 'paid']);
   });
 });
@@ -175,7 +178,65 @@ describe('two runs at once', () => {
       }),
     };
     const client = F.recordingClient();
-    expect(await P.payPending(racing, { client, key: KEY })).toEqual({ sent: 0, dryRun: false });
+    expect(await P.payPending(racing, { client, key: KEY })).toEqual({ sent: 0, retrying: 0, dryRun: false });
     expect(client.attempts).toEqual([]);
+  });
+});
+
+/* 2026-11-27: a node hiccup failed the 12 biggest transfers of a period and they
+ * waited ~19 hours for the next daily run. scheduleQuickRetry runs ONE extra pass. */
+describe('the quick retry after a run with failures', () => {
+  const timers = () => {
+    const queued = [];
+    return { queued, setTimeout: (fn, ms) => { queued.push({ fn, ms }); return { unref() {} }; } };
+  };
+
+  test('a run that left failures pending gets one payPending pass, delayMin later', async () => {
+    const t = timers();
+    const payPending = jest.fn(async () => ({ sent: 12, retrying: 0, dryRun: false }));
+    jest.spyOn(console, 'log').mockImplementation(() => {});
+    expect(P.scheduleQuickRetry({ sent: 263, retrying: 12 }, { delayMin: 15, setTimeout: t.setTimeout, payPending, db: 'the-db' })).toBe(true);
+    expect(t.queued).toHaveLength(1);
+    expect(t.queued[0].ms).toBe(15 * 60 * 1000);
+    expect(payPending).not.toHaveBeenCalled();
+
+    // A second failing run while one retry is queued does not stack another.
+    expect(P.scheduleQuickRetry({ retrying: 3 }, { delayMin: 15, setTimeout: t.setTimeout, payPending })).toBe(false);
+
+    await t.queued[0].fn();
+    expect(payPending).toHaveBeenCalledWith('the-db');
+    // The retry pass schedules nothing itself: one follow-up, not a loop.
+    expect(t.queued).toHaveLength(1);
+  });
+
+  test('the retry really sends the rows the run failed on', async () => {
+    await seed(pending({ account: 'unlucky' }), pending({ account: 'lucky' }));
+    const flaky = F.recordingClient((op) => op.to === 'unlucky');
+    const first = await P.payPending(db(), { client: flaky, key: KEY });
+    const t = timers();
+    jest.spyOn(console, 'log').mockImplementation(() => {});
+    const good = F.recordingClient();
+    P.scheduleQuickRetry(first, { delayMin: 15, setTimeout: t.setTimeout, payPending: (d) => P.payPending(d, { client: good, key: KEY }), db: db() });
+    await t.queued[0].fn();
+    expect(good.attempts.map((a) => a.ops[0][1].to)).toEqual(['unlucky']);
+    expect(await rowOf('unlucky')).toMatchObject({ status: 'paid', attempts: 2 });
+  });
+
+  test('nothing is scheduled for a clean run, a failed run, a dry run, or when switched off', () => {
+    const t = timers();
+    const opts = { delayMin: 15, setTimeout: t.setTimeout, payPending: jest.fn() };
+    expect(P.scheduleQuickRetry({ sent: 5, retrying: 0, dryRun: false }, opts)).toBe(false);
+    expect(P.scheduleQuickRetry(null, opts)).toBe(false);
+    expect(P.scheduleQuickRetry({ sent: 0, dryRun: true }, opts)).toBe(false);
+    expect(P.scheduleQuickRetry({ retrying: 2 }, { ...opts, delayMin: 0 })).toBe(false);
+    expect(t.queued).toHaveLength(0);
+  });
+
+  test('a retry pass that throws is logged, not thrown into the timer', async () => {
+    const t = timers();
+    jest.spyOn(console, 'log').mockImplementation(() => {});
+    P.scheduleQuickRetry({ retrying: 1 }, { delayMin: 15, setTimeout: t.setTimeout, payPending: async () => { throw new Error('mongo down'); } });
+    await expect(t.queued[0].fn()).resolves.toBeUndefined();
+    expect(console.error).toHaveBeenCalledWith('[adPayout] quick retry failed:', 'mongo down');
   });
 });
