@@ -29,7 +29,7 @@
  * other sites (they have no viewer), outside podcast episodes (no 3Speak owner to
  * tell "not your own" by). Rows go after ROW_TTL_DAYS.
  *
- * Only runs while 3Speak Points awards are on (POINTS_AWARD_URL + secret).
+ * Only runs while 3Speak Points awards are on (POINTS_ENABLED, on the POINTS_WRITER instance).
  */
 
 const { ENABLE_MONGO_WRITES, AD_VIEWER_PREFS_COLLECTION } = require('../../utils/config');

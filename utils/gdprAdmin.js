@@ -67,9 +67,11 @@ const OWNED = [
   // account's notification choices (utils/webPush.js).
   { coll: 'push-subscriptions', field: 'username', scope: 'push' },
   { coll: 'push-prefs', field: '_id', scope: 'push' },
-  // Social: per-creator notification levels (utils/notifyLevels.js), poll votes
+  // Social: per-creator notification levels (utils/notifyLevels.js), the bell's
+  // "seen until" per section (utils/notifySeen.js, four dates, no items), poll votes
   // (routes/polls.js), collab invites on both sides (routes/collabs.js), badges followed.
   { coll: 'notify_levels', field: 'user', scope: 'social' },
+  { coll: 'notify-seen', field: '_id', scope: 'social' },
   { coll: 'poll_votes', field: 'voter', scope: 'social' },
   { coll: 'collabs', field: 'collaborator', scope: 'social' },
   { coll: 'collabs', field: 'author', scope: 'social' },
@@ -129,8 +131,36 @@ const OWNED = [
   // follower count baseline, worn cosmetics and daily stream extras.
   { coll: 'points-activity', field: 'user', scope: 'points' },
   { coll: 'points-follower-base', field: '_id', scope: 'points' },
+  // Which award ids the finders already had a final answer for (services/pointsAwards.js,
+  // 120 day TTL). Deleting it only makes the next run ask again: the payment itself is
+  // in points-awards (EXPORT_ONLY), which answers `already`.
+  { coll: 'points-award-log', field: 'user', scope: 'points' },
   { coll: 'points-cosmetics', field: 'user', scope: 'points' },
   { coll: 'stream-extra', field: 'user', scope: 'points' },
+  // An account waiting for its 3SP welcome grant (services/points/token.js): a
+  // name inside the shared `grant-requests` row; delete takes it out of the list.
+  { coll: 'points-token', field: 'users', scope: 'points', pull: true },
+  // Hangouts writes these two (same database): earn rows waiting for the checker (TTL 7 days).
+  { coll: 'points-earn-outbox', field: 'user', scope: 'points' },
+  // Hangouts writes this too: live points boosts and stakes waiting for Magi (TTL 1 day).
+  { coll: 'points-live-waiting', field: 'user', scope: 'points' },
+  // Shop extras that are no record of value themselves (the orders that paid for
+  // them are kept below): monthly support totals, streak freeze days, and the
+  // bounties (challenge text) the account started in a stream.
+  { coll: 'points-support', field: 'user', scope: 'points' },
+  { coll: 'points-streak-freezes', field: 'user', scope: 'points' },
+  { coll: 'points-bounties', field: 'createdBy', scope: 'points' },
+  // Channel memberships (utils/memberships.js): channels the account is a member
+  // of, paid playlists and posts it bought, and for its own channel the membership
+  // settings, paid playlists and one-time post prices it set up. The payments themselves are on Magi. A creator's
+  // member list is not in their export or erasure: each row is the MEMBER's (a
+  // collection is either OWNED or EXPORT_ONLY, never both, see the gdpr test).
+  { coll: 'channel-memberships', field: 'member', scope: 'memberships' },
+  { coll: 'playlist-purchases', field: 'buyer', scope: 'memberships' },
+  { coll: 'channel-membership-settings', field: 'channel', scope: 'memberships' },
+  { coll: 'paid-playlists', field: 'channel', scope: 'memberships' },
+  { coll: 'post-purchases', field: 'buyer', scope: 'memberships' },
+  { coll: 'paid-posts', field: 'channel', scope: 'memberships' },
 ];
 
 // Exported, but KEPT on a deletion request (GDPR Art. 17(3)(b)/(e): records we must
@@ -142,6 +172,7 @@ const EXPORT_ONLY = [
   { coll: 'supports', field: 'tipper', scope: 'payments' },
   { coll: 'supports', field: 'author', scope: 'payments' },
   { coll: 'promotion_payments', field: 'from', scope: 'payments' },
+  { coll: 'promotion_payments', field: 'user', scope: 'payments' },
   { coll: 'ad_payments', field: 'from', scope: 'payments' },
   { coll: 'stream-boosts', field: 'sender', scope: 'payments' },
   { coll: 'stream-boosts', field: 'host', scope: 'payments' },
@@ -151,10 +182,13 @@ const EXPORT_ONLY = [
   { coll: 'points', field: 'user', scope: 'points' },
   { coll: 'points-ledger', field: 'user', scope: 'points' },
   { coll: 'points-spends', field: 'user', scope: 'points' },
+  // 3SP mint batches that minted to the account (services/points/token.js `users`).
+  { coll: 'points-mint', field: 'users', scope: 'points' },
   { coll: 'points-awards', field: 'user', scope: 'points' },
   { coll: 'points-shop-orders', field: 'user', scope: 'points' },
-  { coll: 'points-support', field: 'user', scope: 'points' },
-  { coll: 'points-streak-freezes', field: 'user', scope: 'points' },
+  { coll: 'points-shop-orders', field: 'target', scope: 'points' },
+  { coll: 'points-membership-pays', field: 'user', scope: 'points' },
+  { coll: 'points-membership-collects', field: 'channel', scope: 'points' },
   { coll: 'audio_length_grants', field: 'user', scope: 'points' },
   { coll: 'publish_slot_grants', field: 'owner', scope: 'points' },
   { coll: 'story_extensions', field: 'user', scope: 'points' },

@@ -159,6 +159,12 @@ app.use('/', require('./routes/boosts'));      // GET /boosts/:author/:permlink,
 app.use('/', require('./routes/shortsChallenges')); // weekly Shorts challenge + team review (admin); same ordering rule
 app.use('/', require('./routes/publishQuota')); // GET /publish-quota/:owner, the daily publish limit; same ordering rule
 app.use('/', require('./routes/pointsGrant')); // PUT /points/grant (+ /check), the points shop items; same ordering rule
+app.use('/', require('./routes/points'));      // 3Speak Points core: balances, history, transfers, spends, /points/internal/* (POINTS_ENABLED); same ordering rule
+app.use('/', require('./routes/pointsAwards')); // 3Speak Points awards, daily, pwa, streak, quests, events, bell (POINTS_ENABLED); same ordering rule
+app.use('/', require('./routes/pointsShop')); // 3Speak Points shop, cosmetics, supporters, requests, spotlight (POINTS_ENABLED); same ordering rule
+app.use('/', require('./routes/pointsShopInternal')); // the shop for hangouts' room routes (POINTS_INTERNAL_SECRET); same ordering rule
+app.use('/', require('./routes/pointsPromote')); // promote a video with points; same ordering rule
+app.use('/', require('./routes/pointsMemberships')); // pay memberships, playlists and posts with points; same ordering rule
 app.use('/advertise', advertiseRoutes);   // same reason as above: must precede streamStatsRoutes
 app.use('/advertise', adCampaignRoutes);  // booking + payment, same mount, same ordering rule
 app.use('/advertise', adSelfPromoRoutes); // a creator promoting their OWN video, same mount
@@ -176,6 +182,10 @@ app.use('/pulse', require('./routes/pulse')); // Video Pulse hot set (#93); same
 app.use('/', require('./routes/polls'));   // poll votes on community snaps (one per account); same ordering rule
 app.use('/', require('./routes/collabs')); // collab post invites (accept / decline); same ordering rule
 app.use('/', require('./routes/notify'));  // per-creator notification levels + the bell's "went live" feed; same ordering rule
+app.use('/', require('./routes/memberships')); // channel memberships (MEMBERSHIPS_ENABLED); same ordering rule
+// GET /points/:channel (older clients): AFTER every other points router, its
+// parameter would shadow GET /points/<word>; still before the streamStats gate.
+app.use('/', require('./routes/pointsChannel'));
 app.use('/', streamStatsRoutes);
 
 // Last: any error a route did not answer itself becomes a JSON 500.
@@ -237,6 +247,14 @@ async function startServer() {
     // checker's own copy daily. EVERY instance, replicas too: each box reads its own
     // file, and without one the ad gate fails open. Fetch-only, writes no shared data.
     require('./services/ipRanges').start();
+
+    // 3Speak Points (POINTS_ENABLED): routes answer on every instance; the timers
+    // (mint queue, chain log, spend follower...) run only where POINTS_WRITER=true,
+    // a choice of its own so Helsinki and the US never both run them.
+    if (require('./services/points/config').pointsEnabled()) {
+        require('./services/points/core').startPointsCore();
+        if (!require('./services/points/timers').startPointsTimers()) console.log('[Points] not the points writer: routes only');
+    }
 
     // ── Shared jobs: ONE instance only. Everything below writes shared data, moves
     // money or broadcasts to Hive (payouts, scheduled posts, follows, syncs, scans),
@@ -454,6 +472,16 @@ async function startServer() {
     }, 30 * 1000);
     console.log('Premium subs sync scheduled every 60s (first run in 30s)');
 
+    // Channel memberships from the same Okinoko indexer (services/channelMembershipsSync.js).
+    // Off unless MEMBERSHIPS_ENABLED=true; the routes answer 404 then too.
+    if (require('./utils/memberships').membershipsEnabled()) {
+        const { syncChannelMemberships } = require('./services/channelMembershipsSync');
+        const membershipsMs = (parseInt(process.env.MEMBERSHIPS_SYNC_INTERVAL_SEC, 10) || 120) * 1000;
+        const runMemberships = () => syncChannelMemberships().catch((err) => console.error('Memberships sync error:', err));
+        setTimeout(() => { runMemberships(); setInterval(runMemberships, membershipsMs); }, 40 * 1000);
+        console.log(`Channel memberships sync scheduled every ${membershipsMs / 1000}s (first run in 40s)`);
+    }
+
     // Periodic collect_subscriptions for the Pro contract. Self-gated on
     // env (THREESPEAK_PRO_USERNAME + THREESPEAK_PRO_POSTING_KEY); no-op
     // and logs "disabled" when credentials aren't configured.
@@ -464,9 +492,9 @@ async function startServer() {
     // env (account + posting key); logs "disabled" when credentials aren't set.
     scheduleVerifiedFollow();
 
-    // 3Speak Points awards: last month's #1 of every main leaderboard board and
-    // remixes/reactions, sent to the points server (hangouts) that pays and
-    // mints them. Self-gated on POINTS_AWARD_URL + POINTS_AWARD_SECRET.
+    // 3Speak Points awards: last month's #1 of every main leaderboard board,
+    // remixes/reactions and the other finders, paid in process
+    // (services/points/awards.js). Self-gated on POINTS_ENABLED + POINTS_WRITER.
     schedulePointsAwards();
 
     // Pay-per-listen weekly payout (period ends Sun 00:00 UTC, checked every

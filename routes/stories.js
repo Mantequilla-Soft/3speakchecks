@@ -30,6 +30,13 @@
  * it still counts as a story posted (streaks here, the leaderboard's story_uploads
  * and story_streak, which an external rollup job writes).
  *
+ * Members-only Stories: a post with `json_metadata['3speak'].membersOnly === true`
+ * is mirrored as `story_members_only: true`. Such a story is listed (row,
+ * notifications, the creator's shorts tab and story viewer) only for its owner and
+ * active members of the owner's channel (utils/memberships.js dropMembersOnly), and
+ * never in the mixed shorts feeds (utils/hiddenFromFeed.js). Kept as a short, it
+ * stays members-only.
+ *
  * Env (read here, not in utils/config.js):
  *   STORIES_ALLOWED_OWNERS  comma list of who may post stories; EMPTY = everyone.
  *                           Unset = the closed trial (badadib,meno,tibfox). Keep in
@@ -48,6 +55,7 @@ const { ENABLE_MONGO_WRITES, SIGNATURE_TIMESTAMP_TOLERANCE_MS, AD_SIGNING_DELEGA
 const { verifyHiveAuthority } = require('../utils/hiveAuth');
 const { postReferencesAsset } = require('../services/videoHiveSync');
 const { frozenDays } = require('../services/pointsShop/storyFreeze');
+const { dropMembersOnly } = require('../utils/memberships');
 
 const router = express.Router();
 
@@ -103,7 +111,7 @@ async function activeStories(db, req) {
     }, {
         projection: {
             owner: 1, permlink: 1, hive_permlink: 1, embed_url: 1, thumbnail_url: 1,
-            story_posted_at: 1, story_expires_at: 1, createdAt: 1,
+            story_posted_at: 1, story_expires_at: 1, story_members_only: 1, createdAt: 1,
         },
     }).sort({ story_posted_at: -1 }).toArray();
 
@@ -131,7 +139,8 @@ async function visibleStories(db, req, currentuser) {
     if (wantsHideAi(req)) {
         docs = await dropAiDocs(db, docs, { keep: (d) => !!currentuser && d.owner === currentuser });
     }
-    return docs;
+    // Members-only stories: the owner and the channel's active members only.
+    return dropMembersOnly(db, docs, currentuser);
 }
 
 // Which of these the viewer has already watched, from the same watch_history rows
@@ -151,6 +160,7 @@ const storyCard = (d, seen) => ({
     thumbnail_url: d.thumbnail_url || null,
     posted_at: d.story_posted_at,
     expires_at: d.story_expires_at,
+    ...(d.story_members_only === true ? { membersOnly: true } : {}),
     seen,
 });
 
@@ -511,11 +521,22 @@ router.post('/stories/register', express.json({ limit: '4kb' }), async (req, res
             const tags = Array.isArray(meta.tags) ? meta.tags.filter((t) => typeof t === 'string') : [];
             if (tags.length) set.hive_tags = tags;
         }
-        await embed.updateOne({ _id: doc._id }, { $set: set });
+        // Members-only follows the post on every register, both ways.
+        const membersOnly = meta?.['3speak']?.membersOnly === true;
+        const update = { $set: set };
+        if (membersOnly) set.story_members_only = true;
+        else update.$unset = { story_members_only: '' };
+        await embed.updateOne({ _id: doc._id }, update);
         storiesChanged();
 
         console.log(`[stories] registered ${author}/${assetPermlink} -> @${author}/${post.permlink}, expires ${expiresAt.toISOString()}`);
-        res.json({ success: true, story: { owner: author, permlink: assetPermlink, hive_permlink: post.permlink, expires_at: expiresAt } });
+        res.json({
+            success: true,
+            story: {
+                owner: author, permlink: assetPermlink, hive_permlink: post.permlink, expires_at: expiresAt,
+                ...(membersOnly ? { membersOnly: true } : {}),
+            },
+        });
     } catch (error) {
         console.error('[stories] register failed:', error);
         res.status(500).json({ success: false, error: 'Internal server error' });

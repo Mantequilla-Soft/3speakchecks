@@ -9,12 +9,12 @@
  *                whole history at once
  *   firstsSince  Date, POINTS_FIRSTS_SINCE (default: launch), for the `first` kinds
  *   hidden       Set of hidden creators
- * and returns award rows `{ id, user, kind, ref?, units? }` for the points server.
+ * and returns award rows `{ id, user, kind, ref?, units? }` for services/points/awards.js.
  */
 
 const HOUR_MS = 3600 * 1000;
 const DAY_MS = 24 * HOUR_MS;
-// How far back the incremental finders look. The points server pays an id once,
+// How far back the incremental finders look. awardPoints pays an id once,
 // so the overlap between hourly runs costs a log lookup, nothing more.
 const WINDOW_HOURS = 72;
 // A UTC day's watch and listen totals are sent once the day is this far behind

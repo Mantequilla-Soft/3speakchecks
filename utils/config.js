@@ -1076,6 +1076,8 @@ module.exports = {
     // ─── Social: notification levels, "went live", polls, collab posts ───
     // Per followed creator All / Highlights / Off (utils/notifyLevels.js).
     NOTIFY_LEVELS_COLLECTION: process.env.NOTIFY_LEVELS_COLLECTION || 'notify_levels',
+    // "Seen until" per bell section (utils/notifySeen.js): four dates per account, nothing more.
+    NOTIFY_SEEN_COLLECTION: process.env.NOTIFY_SEEN_COLLECTION || 'notify-seen',
     // One row per stream that went live (services/liveNotify.js), read by the bell
     // feed (routes/notify.js) for the followers of its host. Kept LIVE_EVENTS_TTL_DAYS.
     LIVE_EVENTS_COLLECTION: process.env.LIVE_EVENTS_COLLECTION || 'live_events',

@@ -14,6 +14,7 @@ const { INTEREST_MULTIPLIER, parseInterests, fetchTranscriptionTags, normalizeTa
 const { getUserFilters, applyUserFilters, excludeHiddenCreators } = require('../utils/userFilters');
 const { wantsHideWatched } = require('../utils/feedRank');
 const { wantsHideAi, dropAiDocs } = require('../utils/aiFilter');
+const { activeChannelsOf } = require('../utils/memberships');
 const { getWinners } = require('../utils/effectiveTags');
 const { applyRetention } = require('../utils/retentionRank');
 const { getCurationCounts, curationBoost, keyOf, EMPTY } = require('../utils/curation');
@@ -321,6 +322,13 @@ router.get('/shorts/:username', async (req, res) => {
         } else {
             query.$or = [{ story: { $ne: true } }, { story_expires_at: { $gt: new Date() } }];
         }
+        // Members-only Stories (routes/stories.js): the creator and their channel's
+        // active members (?currentuser=) see them, nobody else.
+        const viewer = String(req.query.currentuser || '').trim().toLowerCase();
+        const channel = String(username).toLowerCase();
+        if (viewer !== channel && !(await activeChannelsOf(db, viewer, [channel])).size) {
+            query.story_members_only = { $ne: true };
+        }
 
         const [total, shortsData] = await Promise.all([
             embedVideoCollection.countDocuments(query),
@@ -396,6 +404,7 @@ router.get('/shorts/:username', async (req, res) => {
                     embed_title: short.embed_title,
                     // A live 24h story: the player shows a "Story" badge with time left.
                     ...(short.story === true ? { story: true, story_expires_at: short.story_expires_at } : {}),
+                    ...(short.story_members_only === true ? { membersOnly: true } : {}),
                     // false only when explicitly unlisted; lets the owner's profile badge it.
                     listed_on_3speak: short.listed_on_3speak !== false,
                     unlisted: short.listed_on_3speak === false
