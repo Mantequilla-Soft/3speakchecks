@@ -174,6 +174,8 @@ const EXPORT_ONLY = [
   { coll: 'points-awards', field: 'user', scope: 'points' },
   { coll: 'points-shop-orders', field: 'user', scope: 'points' },
   { coll: 'points-shop-orders', field: 'target', scope: 'points' },
+  { coll: 'points-membership-pays', field: 'user', scope: 'points' },
+  { coll: 'points-membership-collects', field: 'channel', scope: 'points' },
   { coll: 'audio_length_grants', field: 'user', scope: 'points' },
   { coll: 'publish_slot_grants', field: 'owner', scope: 'points' },
   { coll: 'story_extensions', field: 'user', scope: 'points' },
