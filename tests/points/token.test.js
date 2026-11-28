@@ -1,0 +1,507 @@
+/**
+ * 3Speak Points as the 3SP token (services/points/token.js), ported from the
+ * hangouts tests (test/lib/pointsToken.test.ts): the mint queue, spends that
+ * burn first, prediction stakes, plus the checker's additions (token-off
+ * spends with a spend doc, refunds by id, live spends hangouts completes, the
+ * running-polls report). Magi and Hive are fakes (tests/points/fakes.js).
+ */
+process.env.POINTS_SPEND_WAIT_MS = '0';
+process.env.POINTS_TOKEN_CONTRACT = 'vsc1test';
+process.env.POINTS_MINTER_POSTING_KEY = 'minter-key';
+process.env.POINTS_SPEND_SIGNER_POSTING_KEY = 'signer-key';
+
+const testDb = require('../helpers/db');
+const { freshPoints, resetAll } = require('./fakes');
+const { POINTS_START, expirePoints, pointsDetails } = require('../../services/points/points');
+const { newRow } = require('../../services/points/ledger');
+const T = require('../../services/points/token');
+
+const {
+    PointsSpendError, buildMintBatch, mintBatchId, mintTick, refundOrphanStakes, registerSpendCompleter, resetPointsToken,
+    setStakeLiveCheck, setTokenEnabled, settlePrediction, spendOnChain, spendTick, tokenLive, spendNow, refundSpend,
+    completeLiveSpend, refundUnfinishedLive, setLivePolls, tokenInfo, burnOp, spendStatus, checkSpend, startPointsToken,
+} = T;
+
+const INTERVAL = 60 * 60_000;
+let magi;
+let points;
+let ledger;
+let token;
+let support;
+
+beforeEach(() => {
+    ({ magi, points, ledger, token, support } = freshPoints());
+    process.env.POINTS_SPEND_SIGNER_POSTING_KEY = 'signer-key';
+    process.env.POINTS_MINTER_POSTING_KEY = 'minter-key';
+});
+afterAll(resetAll);
+
+const earn = async (user, delta, kind = 'watch', at = Date.now()) => {
+    await points.apply(new Map([[user, delta]]));
+    await ledger.insert([newRow(user, delta, kind, at)]);
+};
+
+describe('on or off', () => {
+    test('is live only once configured and the airdrop is done', async () => {
+        token.airdrop = false;
+        resetPointsToken();
+        expect(await tokenLive()).toBe(false);
+        setTokenEnabled(false);
+        token.airdrop = true;
+        expect(await tokenLive()).toBe(false);
+        setTokenEnabled(true);
+        expect(await tokenLive()).toBe(true);
+        setTokenEnabled(null);
+        expect(await tokenLive()).toBe(true); // from POINTS_TOKEN_CONTRACT
+        expect(tokenInfo()).toEqual({ contract: 'vsc1test', netId: 'vsc-mainnet', symbol: '3SP' });
+    });
+
+    test('no expiry while the token is configured', async () => {
+        await points.apply(new Map([['alice', 500]]));
+        const later = Date.now() + 400 * 24 * 3600 * 1000;
+        expect(await expirePoints(later)).toBe(0);
+        expect(await points.get('alice')).toBe(POINTS_START + 500);
+        expect((await pointsDetails('alice')).expiresAt).toBeNull();
+    });
+});
+
+describe('minting', () => {
+    test('one row per account, its welcome grant first, a content id; the rows are claimed', async () => {
+        await earn('alice', 10);
+        await earn('alice', 5, 'chat');
+        await earn('bob', 100, 'stream');
+        magi.grants.add('hive:bob');
+        await mintTick();
+        expect(magi.calls).toHaveLength(1);
+        const { payload } = magi.calls[0];
+        expect(payload.to).toEqual([
+            ['hive:alice', String(POINTS_START), 'g'],
+            ['hive:alice', '15', 'e'],
+            ['hive:bob', '100', 's'],
+        ]);
+        expect(payload.id).toBe(mintBatchId(payload.to, ledger.rows.map((r) => r.id)));
+        expect(ledger.rows.every((r) => r.mint === payload.id)).toBe(true);
+        // The batch names its accounts (the GDPR export finds them).
+        expect([...token.batches.values()][0].users).toEqual(['alice', 'bob']);
+        await mintTick();
+        expect([...token.batches.values()][0].status).toBe('ok');
+        expect(magi.balances.get('hive:alice')).toBe(POINTS_START + 15);
+        expect(magi.balances.get('hive:bob')).toBe(100);
+    });
+
+    test('never mints to an account that does not exist on Hive', async () => {
+        await earn('ghostuser1', 10);
+        await earn('alice', 10);
+        magi.grants.add('hive:alice');
+        await mintTick();
+        expect(magi.calls[0].payload.to).toEqual([['hive:alice', '10', 'w']]);
+        expect(ledger.rows.find((r) => r.user === 'ghostuser1').mint).toBe('skip:account');
+    });
+
+    test('waits for the airdrop, and builds only every POINTS_MINT_INTERVAL_MIN', async () => {
+        token.airdrop = false;
+        resetPointsToken();
+        await earn('alice', 10);
+        await mintTick();
+        expect(magi.calls).toHaveLength(0);
+        token.airdrop = true;
+        resetPointsToken();
+        const t0 = Date.now();
+        await mintTick(t0);
+        await mintTick(t0 + 1000);
+        await earn('bob', 10);
+        await mintTick(t0 + 2000);
+        expect(magi.calls).toHaveLength(1);
+        await mintTick(t0 + INTERVAL + 3000);
+        expect(magi.calls).toHaveLength(2);
+    });
+
+    test('an aborted batch releases its rows; the rebuild knows the grant was given', async () => {
+        jest.spyOn(console, 'warn').mockImplementation(() => {});
+        await earn('alice', 10);
+        magi.grants.add('hive:alice');
+        jest.spyOn(magi.api, 'read')
+            .mockImplementationOnce(async () => [{ ok: true, ret: { perBatch: '50000', perDay: '250000', mintedToday: '0' } }])
+            .mockImplementationOnce(async () => [{ ok: true, ret: { granted: false } }]);
+        await mintTick();
+        await mintTick();
+        const [first] = token.batches.values();
+        expect(first.status).toBe('failed');
+        expect(ledger.rows[0].mint ?? null).toBeNull();
+        await mintTick(Date.now() + INTERVAL + 1);
+        expect(magi.calls.at(-1).payload.to).toEqual([['hive:alice', '10', 'w']]);
+    });
+
+    test('no answer for 10 minutes: the same id again; "already used" means it landed', async () => {
+        await earn('alice', 10);
+        magi.grants.add('hive:alice');
+        magi.state.auto = false;
+        const t0 = Date.now();
+        await mintTick(t0);
+        await mintTick(t0 + 5 * 60_000);
+        expect(magi.calls).toHaveLength(1);
+        await mintTick(t0 + 11 * 60_000);
+        expect(magi.calls).toHaveLength(2);
+        expect(magi.calls[1].payload.id).toBe(magi.calls[0].payload.id);
+        magi.txs.set(magi.calls[1].tx, { status: 'failed', error: 'Batch id already used' });
+        await mintTick(t0 + 12 * 60_000);
+        expect([...token.batches.values()][0].status).toBe('ok');
+    });
+
+    test('a crash after saving a batch but before claiming its rows never mints them twice', async () => {
+        await earn('alice', 10);
+        magi.grants.add('hive:alice');
+        const b = await buildMintBatch({ room: 50_000 });
+        await token.saveBatch(b);
+        expect(ledger.rows[0].mint ?? null).toBeNull();
+        await mintTick();
+        expect(ledger.rows[0].mint).toBe(b.id);
+        await mintTick();
+        await mintTick(Date.now() + INTERVAL + 1);
+        expect(magi.calls.filter((c) => c.action === 'mintBatch')).toHaveLength(1);
+        expect(magi.balances.get('hive:alice')).toBe(10);
+    });
+
+    test('a broadcast that fails is tried again with the same id; no key, nothing sent', async () => {
+        await earn('alice', 10);
+        magi.grants.add('hive:alice');
+        jest.spyOn(console, 'warn').mockImplementation(() => {});
+        jest.spyOn(magi.api, 'call').mockRejectedValueOnce(new Error('node down'));
+        await mintTick();
+        expect([...token.batches.values()][0]).toMatchObject({ status: 'new', tries: 1 });
+        await mintTick();
+        expect(magi.calls).toHaveLength(1);
+        process.env.POINTS_MINTER_POSTING_KEY = '';
+        await earn('bob', 10);
+        await mintTick(Date.now() + 3 * INTERVAL);
+        expect(magi.calls).toHaveLength(1);
+    });
+
+    test('stays under the per-batch cap and what is left of the day', async () => {
+        for (const u of ['alice', 'bob', 'carol']) { magi.grants.add(`hive:${u}`); await earn(u, 400); }
+        jest.spyOn(console, 'warn').mockImplementation(() => {});
+        const b = await buildMintBatch({ room: 900 });
+        expect(b.rows.map((r) => r[0])).toEqual(['hive:alice', 'hive:bob']);
+        expect(b.total).toBe(800);
+        expect(await buildMintBatch({ room: 100 })).toBeNull();
+        magi.state.mintedToday = 250_000;
+        await mintTick();
+        expect(magi.calls).toHaveLength(0);
+    });
+
+    test('a grant request with no earnings gets its own row', async () => {
+        await token.requestGrant('carol');
+        const b = await buildMintBatch({ room: 50_000 });
+        expect(b.rows).toEqual([['hive:carol', String(POINTS_START), 'g']]);
+        expect(await (async () => { await token.clearGrantRequests(['carol']); return buildMintBatch({ room: 50_000 }); })()).toBeNull();
+    });
+});
+
+describe('spending: burn first, then grant', () => {
+    const purpose = { type: 'boost', room: 'r1', message: 'hi', recipient: 'host', minUsd: 0 };
+    let completed;
+    beforeEach(() => {
+        completed = [];
+        registerSpendCompleter('boost', async (s) => { completed.push(s.amount); return { boosted: s.amount }; });
+    });
+
+    test('the server signs the burn as the user; Mongo and the ledger follow', async () => {
+        magi.balances.set('hive:alice', 5000);
+        await points.apply(new Map([['alice', 4000]]));
+        const res = await spendOnChain('alice', 2500, purpose, { waitMs: 0 });
+        expect(res.state).toBe('done');
+        expect(magi.calls[0]).toMatchObject({ user: 'alice', action: 'burn', payload: { amount: '2500' } });
+        expect(magi.balances.get('hive:alice')).toBe(2500);
+        expect(await points.get('alice')).toBe(POINTS_START + 4000 - 2500);
+        expect(ledger.rows.at(-1)).toMatchObject({ user: 'alice', delta: -2500, kind: 'spend', mint: 'burn' });
+        expect(completed).toEqual([2500]);
+        expect(res.result).toEqual({ boosted: 2500 });
+        expect(await spendStatus('Alice', res.spend.id)).toMatchObject({ status: 'ok' });
+        expect(await spendStatus('bob', res.spend.id)).toBeNull();
+    });
+
+    test('too few on chain: nothing broadcast; says what is on the way and asks for the grant', async () => {
+        await earn('alice', 300);
+        const err = await spendOnChain('alice', 2500, purpose).catch((e) => e);
+        expect(err).toBeInstanceOf(PointsSpendError);
+        expect(err.code).toBe('insufficient');
+        expect(err.extra).toEqual({ onChain: 0, unminted: 300 + POINTS_START });
+        expect(magi.calls).toHaveLength(0);
+        expect(await token.grantRequests()).toEqual(['alice']);
+    });
+
+    test('Magi unreachable: 503', async () => {
+        magi.state.down = true;
+        await expect(spendOnChain('alice', 10, purpose)).rejects.toMatchObject({ status: 503, code: 'unavailable' });
+        magi.state.down = false;
+        magi.balances.set('hive:alice', 5000);
+        jest.spyOn(magi.api, 'call').mockRejectedValueOnce(new Error('node down'));
+        await expect(spendOnChain('alice', 10, purpose)).rejects.toMatchObject({ status: 503 });
+    });
+
+    test('no posting authority (or no signer key): a 428 with the op for the wallet', async () => {
+        magi.balances.set('hive:alice', 5000);
+        magi.state.missingAuthority = true;
+        const err = await spendOnChain('alice', 2500, purpose).catch((e) => e);
+        expect(err.status).toBe(428);
+        const [type, op] = err.extra.op;
+        expect(type).toBe('custom_json');
+        expect(op.id).toBe('vsc.call');
+        expect(op.required_posting_auths).toEqual(['alice']);
+        expect(JSON.parse(op.json)).toMatchObject({ caller: 'hive:alice', contract_id: 'vsc1test', action: 'burn', payload: '{"amount":"2500"}' });
+        expect(burnOp('alice', 2500).json).toBe(op.json);
+        magi.state.missingAuthority = false;
+        process.env.POINTS_SPEND_SIGNER_POSTING_KEY = '';
+        expect((await spendOnChain('alice', 2500, purpose).catch((e) => e)).status).toBe(428);
+    });
+
+    test('a burn the wallet signed: must be exactly this spend, and pays once', async () => {
+        magi.balances.set('hive:alice', 5000);
+        const tx = 'ab'.repeat(20);
+        magi.apply(tx, 'alice', 'burn', { amount: '2500' });
+        await expect(spendOnChain('alice', 2500, purpose, { burnTx: 'nope' })).rejects.toMatchObject({ code: 'invalid' });
+        await expect(spendOnChain('alice', 2600, purpose, { burnTx: tx })).rejects.toMatchObject({ code: 'invalid' });
+        await expect(spendOnChain('bob', 2500, purpose, { burnTx: tx })).rejects.toMatchObject({ code: 'invalid' });
+        const ok = await spendOnChain('alice', 2500, purpose, { burnTx: tx, waitMs: 0 });
+        expect(ok.state).toBe('done');
+        expect(ok.spend.signedBy).toBe('user');
+        await expect(spendOnChain('alice', 2500, purpose, { burnTx: tx })).rejects.toMatchObject({ code: 'used', status: 409 });
+        expect(completed).toEqual([2500]);
+    });
+
+    test('the contract aborts: nothing granted', async () => {
+        jest.spyOn(magi.api, 'read').mockResolvedValueOnce([{ ok: true, ret: { balance: '9000' } }]);
+        magi.balances.set('hive:alice', 100);
+        await expect(spendOnChain('alice', 2500, purpose, { waitMs: 0 })).rejects.toMatchObject({ code: 'insufficient' });
+        expect(completed).toEqual([]);
+        expect([...token.spends.values()][0].status).toBe('failed');
+        // Another failure reason says what the contract said.
+        jest.spyOn(magi.api, 'tx').mockResolvedValueOnce({ status: 'failed', error: 'Paused' });
+        magi.balances.set('hive:alice', 5000);
+        await expect(spendOnChain('alice', 2500, purpose, { waitMs: 0 })).rejects.toMatchObject({ code: 'failed', message: 'Paused' });
+    });
+
+    test('a confirmed call that is not this spend fails it', async () => {
+        magi.balances.set('hive:alice', 5000);
+        magi.state.auto = false;
+        const res = await spendOnChain('alice', 100, purpose, { waitMs: 0 });
+        magi.txs.set(res.spend.tx, { status: 'ok', caller: 'hive:alice', contract: 'vsc1test', action: 'burn', payload: '{"amount":"1"}' });
+        expect(await checkSpend(res.spend)).toBe('failed');
+        expect(await checkSpend(res.spend)).toBe('failed'); // settled once
+    });
+
+    test('slow to confirm: pending now, finished by the follower later; an hour without an answer is unknown', async () => {
+        magi.balances.set('hive:alice', 5000);
+        magi.state.auto = false;
+        const res = await spendOnChain('alice', 2500, purpose, { waitMs: 0 });
+        expect(res.state).toBe('pending');
+        expect(completed).toEqual([]);
+        const { tx, user, action, payload } = magi.calls[0];
+        magi.apply(tx, user, action, payload);
+        await spendTick();
+        expect(completed).toEqual([2500]);
+        expect((await token.getSpend(res.spend.id)).status).toBe('ok');
+        const lost = await spendOnChain('alice', 100, purpose, { waitMs: 0 });
+        jest.spyOn(console, 'warn').mockImplementation(() => {});
+        await spendTick(Date.now() + 2 * 60 * 60_000);
+        expect((await token.getSpend(lost.spend.id)).status).toBe('unknown');
+    });
+
+    test('paid but it cannot happen any more: refunded, minted with the next batch', async () => {
+        magi.balances.set('hive:alice', 5000);
+        registerSpendCompleter('boost', async () => { throw new Error('The stream ended.'); });
+        await points.apply(new Map([['alice', 4000]]));
+        await expect(spendOnChain('alice', 2500, purpose, { waitMs: 0 })).rejects.toMatchObject({ status: 409 });
+        expect(await points.get('alice')).toBe(POINTS_START + 4000);
+        expect(ledger.rows.at(-1)).toMatchObject({ user: 'alice', delta: 2500, kind: 'refund' });
+        expect(ledger.rows.at(-1).mint ?? null).toBeNull();
+    });
+});
+
+describe('prediction stakes', () => {
+    const stake = (user, option, amount, poll = 'p1') => spendOnChain(user, amount, { type: 'stake', room: 'r1', poll, option }, { waitMs: 0 });
+    beforeEach(() => {
+        registerSpendCompleter('stake', async () => ({}));
+        for (const u of ['alice', 'bob', 'carol']) magi.balances.set(`hive:${u}`, 10_000);
+    });
+
+    test('the winners split the pot from the confirmed burns, once', async () => {
+        await stake('alice', 0, 300);
+        await stake('alice', 0, 100);
+        await stake('bob', 1, 600);
+        const out = await settlePrediction('p1', 0);
+        expect(out).toEqual(new Map([['alice', 1000]]));
+        expect(ledger.rows.at(-1)).toMatchObject({ user: 'alice', delta: 1000, kind: 'prediction' });
+        expect((await settlePrediction('p1', 0)).size).toBe(0);
+    });
+
+    test('cancelled, or nobody on the winning side: every stake comes back', async () => {
+        await stake('alice', 0, 300);
+        await stake('bob', 0, 200);
+        expect(await settlePrediction('p1', 1)).toEqual(new Map([['alice', 300], ['bob', 200]]));
+        await stake('carol', 1, 50, 'p2');
+        expect(await settlePrediction('p2', null)).toEqual(new Map([['carol', 50]]));
+    });
+
+    test('a prediction that is gone (a restart) refunds its stakes', async () => {
+        await stake('alice', 0, 300);
+        setStakeLiveCheck(() => true);
+        expect(await refundOrphanStakes(Date.now() + 120_000)).toBe(0);
+        setStakeLiveCheck(() => false);
+        expect(await refundOrphanStakes(Date.now())).toBe(0); // a minute of grace
+        expect(await refundOrphanStakes(Date.now() + 120_000)).toBe(1);
+        expect(ledger.rows.at(-1)).toMatchObject({ user: 'alice', delta: 300, kind: 'refund' });
+        expect(await refundOrphanStakes(Date.now() + 120_000)).toBe(0);
+    });
+
+    test('hangouts\' report of its running predictions: a fresh report without the poll refunds, no report waits 4 hours', async () => {
+        const now = Date.now();
+        await stake('alice', 0, 300, 'p1');
+        await stake('bob', 0, 300, 'p2');
+        expect(await refundOrphanStakes(now + 120_000)).toBe(0); // no report: young stakes stay
+        await setLivePolls(['p2'], now + 100_000);
+        expect(await refundOrphanStakes(now + 120_000)).toBe(1); // p1 is gone
+        expect((await token.unsettledStakes(10)).map((s) => s.purpose.poll)).toEqual(['p2']);
+        // A stake made after the last report is not judged by it.
+        await stake('carol', 0, 300, 'p3');
+        const later = [...token.spends.values()].find((s) => s.purpose.poll === 'p3');
+        later.createdAt = now + 110_000;
+        expect(await refundOrphanStakes(now + 200_000)).toBe(0);
+        // The report goes stale: only stakes older than 4 hours come back.
+        expect(await refundOrphanStakes(now + 30 * 60_000)).toBe(0);
+        expect(await refundOrphanStakes(now + 5 * 60 * 60_000)).toBe(2);
+    });
+});
+
+describe('the checker additions', () => {
+    test('token off: spendNow takes the Mongo balance and keeps a spend doc; a refund by id gives it back once', async () => {
+        setTokenEnabled(false);
+        await points.apply(new Map([['alice', 500]]));
+        const res = await spendNow('alice', 1200, { type: 'boost', room: 'r1' }, { doc: { live: true, clientId: 'ls-1', channel: 'host1' } });
+        expect(res).toMatchObject({ state: 'done', balance: POINTS_START + 500 - 1200 });
+        expect(res.spend).toMatchObject({ status: 'ok', offchain: true, tx: `mongo:${res.spend.id}`, live: true, clientId: 'ls-1', channel: 'host1' });
+        expect(ledger.rows.at(-1)).toMatchObject({ user: 'alice', delta: -1200, kind: 'spend', ref: 'r1' });
+        expect(magi.calls).toEqual([]);
+        expect((await refundSpend(res.spend.id, 'Stream gone.')).status).toBe('refunded');
+        expect((await refundSpend(res.spend.id, 'again')).status).toBe('refunded');
+        expect(await points.get('alice')).toBe(POINTS_START + 500);
+        expect(await refundSpend('sp-nope')).toBeNull();
+        await expect(spendNow('alice', 100_000, { type: 'gift', room: 'r1' })).rejects.toMatchObject({ code: 'insufficient' });
+        await expect(spendNow('alice', 0, { type: 'gift', room: 'r1' })).rejects.toMatchObject({ code: 'invalid' });
+        await expect(spendNow('alice', 5, { type: 'transfer', room: 'bob', to: 'bob' })).rejects.toMatchObject({ code: 'invalid' });
+    });
+
+    test('token off: the same client id twice spends once; a completer that throws refunds', async () => {
+        setTokenEnabled(false);
+        await spendNow('alice', 10, { type: 'gift', room: 'r1' }, { doc: { clientId: 'ls-2' } });
+        await expect(spendNow('alice', 10, { type: 'gift', room: 'r1' }, { doc: { clientId: 'ls-2' } })).rejects.toMatchObject({ code: 'used' });
+        expect(await points.get('alice')).toBe(POINTS_START - 10);
+        registerSpendCompleter('shopthing', async () => { throw new Error('Sold out.'); });
+        await expect(spendNow('alice', 10, { type: 'shopthing', room: 'r1' })).rejects.toMatchObject({ status: 409, message: 'Sold out. Your points are back.' });
+        expect(await points.get('alice')).toBe(POINTS_START - 10);
+    });
+
+    test('token off: a store that fails gives the points back (503)', async () => {
+        setTokenEnabled(false);
+        jest.spyOn(token, 'insertSpend').mockRejectedValueOnce(new Error('mongo down'));
+        await expect(spendNow('alice', 10, { type: 'gift', room: 'r1' })).rejects.toMatchObject({ status: 503 });
+        expect(await points.get('alice')).toBe(POINTS_START);
+    });
+
+    test('token on: spendNow burns; a live spend waits for hangouts, which completes it once (supporters counted)', async () => {
+        magi.balances.set('hive:alice', 5000);
+        registerSpendCompleter('boost', async () => { throw new Error('never called for live spends'); });
+        const res = await spendNow('alice', 2500, { type: 'boost', room: 'r1' }, { waitMs: 0, doc: { live: true, channel: 'host1' } });
+        expect(res.state).toBe('done');
+        expect(res.spend.result).toBeUndefined();
+        expect(magi.calls[0].action).toBe('burn');
+        const done = await completeLiveSpend(res.spend.id, { id: 'ev1' });
+        expect(done.result).toEqual({ id: 'ev1' });
+        expect(support).toEqual([['alice', 'host1', 2500]]);
+        await completeLiveSpend(res.spend.id, { id: 'ev2' });
+        expect((await token.getSpend(res.spend.id)).result).toEqual({ id: 'ev1' });
+        expect(support).toHaveLength(1);
+        expect(await completeLiveSpend('sp-none', {})).toBeNull();
+    });
+
+    test('a live spend nobody completed comes back after 10 minutes; completed ones stay', async () => {
+        setTokenEnabled(false);
+        const a = await spendNow('alice', 100, { type: 'boost', room: 'r1' }, { doc: { live: true } });
+        const b = await spendNow('alice', 50, { type: 'boost', room: 'r1' }, { doc: { live: true } });
+        await completeLiveSpend(b.spend.id, null);
+        expect(await refundUnfinishedLive(Date.now() + 60_000)).toBe(0);
+        expect(await refundUnfinishedLive(Date.now() + 11 * 60_000)).toBe(1);
+        expect((await token.getSpend(a.spend.id)).status).toBe('refunded');
+        expect((await token.getSpend(b.spend.id)).status).toBe('ok');
+        expect(await points.get('alice')).toBe(POINTS_START - 50);
+    });
+
+    test('a live stake counts in the pot only once hangouts completed it', async () => {
+        setTokenEnabled(false);
+        const counted = await spendNow('alice', 300, { type: 'stake', room: 'r1', poll: 'p9', option: 0 }, { doc: { live: true } });
+        await spendNow('bob', 200, { type: 'stake', room: 'r1', poll: 'p9', option: 1 }, { doc: { live: true } });
+        await completeLiveSpend(counted.spend.id, { poll: 'p9', option: 0 });
+        expect(await settlePrediction('p9', 0)).toEqual(new Map([['alice', 300]]));
+    });
+
+    test('a transfer is never refunded by id', async () => {
+        magi.balances.set('hive:alice', 5000);
+        const res = await spendOnChain('alice', 10, { type: 'transfer', room: 'bob', to: 'bob' }, { waitMs: 0 });
+        expect((await refundSpend(res.spend.id)).status).toBe('ok');
+    });
+
+    test('startPointsToken registers the writer timers', () => {
+        const timers = require('../../services/points/timers');
+        const log = jest.fn();
+        process.env.POINTS_MINTER_POSTING_KEY = '';
+        process.env.POINTS_SPEND_SIGNER_POSTING_KEY = '';
+        startPointsToken(log);
+        expect(timers.pointsTimerNames()).toEqual(expect.arrayContaining(['points-mint', 'points-spends']));
+        expect(log).toHaveBeenCalledWith(expect.stringContaining('no minter posting key'));
+    });
+});
+
+describe('the Mongo token store', () => {
+    const db = testDb.use();
+    beforeEach(() => { T.setTokenStore(null); });
+    afterAll(() => { T.setTokenStore(null); });
+
+    test('spends, batches, stakes and the state rows', async () => {
+        const s = T.tokenStore();
+        expect(await s.airdropDone()).toBe(false);
+        await s.markAirdropDone({ total: 1 });
+        expect(await s.airdropDone()).toBe(true);
+        const spend = { id: 'sp-1', user: 'alice', amount: 5, purpose: { type: 'stake', room: 'r', poll: 'p1', option: 0 }, tx: 'a'.repeat(40), signedBy: 'server', status: 'sent', createdAt: 1, clientId: 'ls-1' };
+        expect(await s.insertSpend(spend)).toBe(true);
+        expect(await s.insertSpend({ ...spend, id: 'sp-2' })).toBe(false); // same tx
+        expect(await s.insertSpend({ ...spend, id: 'sp-3', tx: 'b'.repeat(40) })).toBe(false); // same client id
+        expect((await s.spendByClientId('ls-1')).id).toBe('sp-1');
+        expect((await s.pendingSpends(10)).map((d) => d.id)).toEqual(['sp-1']);
+        expect(await s.updateSpend('sp-1', ['ok'], { status: 'failed' })).toBeNull();
+        expect((await s.updateSpend('sp-1', ['sent'], { status: 'ok', doneAt: 5, live: true })).status).toBe('ok');
+        expect((await s.getSpend('sp-1')).status).toBe('ok');
+        expect((await s.unfinishedLive(10, 10)).map((d) => d.id)).toEqual(['sp-1']);
+        expect(await s.settleStakes('p1')).toEqual([]); // live and not completed yet
+        await s.updateSpend('sp-1', ['ok'], { result: null });
+        expect((await s.unsettledStakes(10)).map((d) => d.id)).toEqual(['sp-1']);
+        expect((await s.settleStakes('p1')).map((d) => d.id)).toEqual(['sp-1']);
+        expect(await s.settleSpend('sp-1')).toBe(false);
+        await s.insertSpend({ ...spend, id: 'sp-4', tx: 'c'.repeat(40), clientId: undefined, status: 'ok' });
+        expect(await s.settleSpend('sp-4')).toBe(true);
+
+        await s.saveBatch({ id: 'm-1', rows: [['hive:alice', '5', 'w']], users: ['alice'], ledgerIds: [], total: 5, status: 'new', tries: 0, createdAt: 1 });
+        expect((await s.openBatch()).id).toBe('m-1');
+        await s.saveBatch({ id: 'm-1', rows: [], users: ['alice'], ledgerIds: [], total: 5, status: 'ok', tries: 1, createdAt: 1 });
+        expect(await s.openBatch()).toBeNull();
+        expect(await db().collection('points-mint').countDocuments({ users: 'alice' })).toBe(1);
+
+        await s.requestGrant('alice');
+        await s.requestGrant('bob');
+        await s.clearGrantRequests(['alice']);
+        await s.clearGrantRequests([]);
+        expect(await s.grantRequests()).toEqual(['bob']);
+        expect(await s.livePolls()).toBeNull();
+        await s.setLivePolls(['p1'], 1000);
+        expect(await s.livePolls()).toEqual({ polls: ['p1'], at: 1000 });
+    });
+});
