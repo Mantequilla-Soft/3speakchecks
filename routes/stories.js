@@ -43,6 +43,7 @@ const { unavailableMatch } = require('../utils/unavailable');
 const { nsfwFilterHiveTags, isNsfwAllowed } = require('../utils/filters');
 const { hiddenListSync } = require('../utils/hiddenCreators');
 const { getUserFilters, applyUserFilters } = require('../utils/userFilters');
+const { wantsHideAi, dropAiDocs } = require('../utils/aiFilter');
 const { ENABLE_MONGO_WRITES, SIGNATURE_TIMESTAMP_TOLERANCE_MS, AD_SIGNING_DELEGATES } = require('../utils/config');
 const { verifyHiveAuthority } = require('../utils/hiveAuth');
 const { postReferencesAsset } = require('../services/videoHiveSync');
@@ -125,6 +126,11 @@ async function visibleStories(db, req, currentuser) {
         const uf = await getUserFilters(db, currentuser);
         docs = applyUserFilters(docs, uf, (d) => ({ owner: d.owner, permlink: hivePermlinkOf(d) }));
     }
+    // "Hide AI-generated" (?hideai=1): AI-flagged stories leave the row and the
+    // notifications. The viewer's own stories stay.
+    if (wantsHideAi(req)) {
+        docs = await dropAiDocs(db, docs, { keep: (d) => !!currentuser && d.owner === currentuser });
+    }
     return docs;
 }
 
@@ -198,7 +204,7 @@ function storiesChanged() {
 }
 
 /**
- * GET /stories?currentuser=&nsfw=
+ * GET /stories?currentuser=&nsfw=&hideai=
  * Creators with a live story, for the row on the home page. Unseen first, then
  * newest. { success, currentUserHasStory, creators: [{ username, story_count,
  * unseen_count, latest_at, latest_expires_at, followed, streak }],

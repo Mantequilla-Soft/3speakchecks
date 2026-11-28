@@ -102,6 +102,25 @@ describe('GET /stories (the row on the home page)', () => {
     await embeds().insertOne(F.storyVideo({ owner: 'someone', permlink: 'x' }));
     expect((await get('/stories', { currentuser: 'viewer' }).expect(200)).body.creators[0].followed).toBe(false);
   });
+
+  test('with ?hideai=1, AI-flagged stories leave the row; the viewer\'s own still counts', async () => {
+    await embeds().insertMany([
+      F.storyVideo({ owner: 'bot', permlink: 'b1' }),
+      F.storyVideo({ owner: 'human', permlink: 'h1' }),
+      F.storyVideo({ owner: 'viewer', permlink: 'v1' }),
+    ]);
+    await db().collection('subtitles-tags').insertMany([
+      { author: 'bot', permlink: 'b1', ai_generated_v2: true },
+      { author: 'viewer', permlink: 'v1', ai_generated_v2: true },
+    ]);
+
+    const off = await get('/stories', { currentuser: 'viewer' }).expect(200);
+    const on = await get('/stories', { currentuser: 'viewer', hideai: '1' }).expect(200);
+
+    expect(off.body.creators.map((c) => c.username).sort()).toEqual(['bot', 'human']);
+    expect(on.body.creators.map((c) => c.username)).toEqual(['human']);
+    expect(on.body.currentUserHasStory).toBe(true);
+  });
 });
 
 describe('GET /stories/following (the notification list)', () => {
