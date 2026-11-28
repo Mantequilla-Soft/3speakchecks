@@ -13,6 +13,7 @@ const { sortedShortsCache, SORTED_SHORTS_CACHE_TTL, getCachedViews, setCachedVie
 const { INTEREST_MULTIPLIER, parseInterests, fetchTranscriptionTags, normalizeTags, tagsMatchInterests } = require('../utils/interests');
 const { getUserFilters, applyUserFilters, excludeHiddenCreators } = require('../utils/userFilters');
 const { wantsHideWatched } = require('../utils/feedRank');
+const { wantsHideAi, dropAiDocs } = require('../utils/aiFilter');
 const { getWinners } = require('../utils/effectiveTags');
 const { applyRetention } = require('../utils/retentionRank');
 const { getCurationCounts, curationBoost, keyOf, EMPTY } = require('../utils/curation');
@@ -206,6 +207,14 @@ router.get('/shorts/stories', async (req, res) => {
             const uf = await getUserFilters(db, currentuser);
             unwatchedShorts = applyUserFilters(unwatchedShorts, uf,
                 (s) => ({ owner: s.owner, permlink: getHivePermlink(s) }));
+        }
+
+        // The viewer's "Hide AI-generated" setting (?hideai=1). The row only carries
+        // creators, so the browser cannot filter it: a creator whose recent shorts
+        // are all AI-flagged must drop out here. Their own shorts never count.
+        if (wantsHideAi(req)) {
+            unwatchedShorts = await dropAiDocs(db, unwatchedShorts,
+                { keep: (s) => !!currentuser && s.owner === currentuser });
         }
 
         // Then hide already-watched, but ONLY when that preference is on. The

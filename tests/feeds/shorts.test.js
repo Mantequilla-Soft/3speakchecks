@@ -138,6 +138,31 @@ describe('/shorts/stories', () => {
     expect(hide.body.creators.find((c) => c.username === 'followed').followed).toBe(true);
     expect(show.body.creators.map((c) => c.username).sort()).toEqual(['followed', 'viewer', 'watchedone']);
   });
+
+  test('with ?hideai=1, AI-flagged shorts do not count: an all-AI creator drops out, the viewer\'s own stay', async () => {
+    await addShorts(
+      F.shortVideo({ owner: 'aionly', permlink: 'a1', thumbnail_url: '1' }),
+      F.shortVideo({ owner: 'aionly', permlink: 'a2', thumbnail_url: '2' }),
+      F.shortVideo({ owner: 'mixed', permlink: 'm1', thumbnail_url: '1' }),
+      F.shortVideo({ owner: 'mixed', permlink: 'm2', thumbnail_url: '2' }),
+      F.shortVideo({ owner: 'unchecked', permlink: 'u1' }),
+      F.shortVideo({ owner: 'viewer', permlink: 'mine' }),
+    );
+    await db().collection('subtitles-tags').insertMany([
+      { author: 'aionly', permlink: 'a1', ai_generated_v2: true },
+      { author: 'aionly', permlink: 'a2', ai_generated_v2: true },
+      { author: 'mixed', permlink: 'm1', ai_generated_v2: true },
+      { author: 'mixed', permlink: 'm2', ai_generated_v2: false },
+      { author: 'viewer', permlink: 'mine', ai_generated_v2: true },
+    ]);
+
+    const off = await get('/shorts/stories', { currentuser: 'viewer' }).expect(200);
+    const on = await get('/shorts/stories', { currentuser: 'viewer', hideai: '1' }).expect(200);
+
+    expect(off.body.creators.map((c) => c.username).sort()).toEqual(['aionly', 'mixed', 'unchecked', 'viewer']);
+    expect(on.body.creators.map((c) => [c.username, c.unseen_count]).sort())
+      .toEqual([['mixed', 1], ['unchecked', 1], ['viewer', 1]]);
+  });
 });
 
 describe('/shorts/:username', () => {
