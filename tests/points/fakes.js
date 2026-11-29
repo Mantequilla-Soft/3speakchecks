@@ -50,6 +50,11 @@ function fakeMagi(contract = 'vsc1test') {
             });
         },
         async tx(id) { return txs.get(id) ?? null; },
+        async rc(account) {
+            if (state.down) throw new Error('magi down');
+            state.rcAsked = account;
+            return state.rc ?? null;
+        },
         async call(user, _key, action, payload) {
             if (state.missingAuthority && action !== 'mintBatch') throw new Error('missing required posting authority: Missing Posting Authority');
             if (state.down) throw new Error('node down');

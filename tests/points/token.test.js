@@ -532,8 +532,70 @@ describe('the checker additions', () => {
         process.env.POINTS_MINTER_POSTING_KEY = '';
         process.env.POINTS_SPEND_SIGNER_POSTING_KEY = '';
         startPointsToken(log);
-        expect(timers.pointsTimerNames()).toEqual(expect.arrayContaining(['points-mint', 'points-spends']));
+        expect(timers.pointsTimerNames()).toEqual(expect.arrayContaining(['points-mint', 'points-spends', 'points-rc']));
         expect(log).toHaveBeenCalledWith(expect.stringContaining('no minter posting key'));
+    });
+});
+
+describe("the minter's RC check", () => {
+    const { rcTick, minterRc } = T;
+    afterEach(() => { delete process.env.POINTS_RC_WARN; });
+
+    test('reads the minter, stays quiet while there is enough', async () => {
+        magi.state.rc = { amount: 30_000, max: 41_539 };
+        const log = jest.fn();
+        expect(await rcTick(1000, log)).toEqual({ amount: 30_000, max: 41_539, at: 1000, low: false, nextNeeds: 0 });
+        expect(magi.state.rcAsked).toBe('hive:threespeak-pro');
+        expect(minterRc()).toEqual({ amount: 30_000, max: 41_539, at: 1000 });
+        expect(log).not.toHaveBeenCalled();
+    });
+
+    test('warns below POINTS_RC_WARN at most once an hour, and once when it is back', async () => {
+        process.env.POINTS_RC_WARN = '5000';
+        await earn('alice', 10);
+        await earn('bob', 10);
+        magi.state.rc = { amount: 1568, max: 41_539 };
+        const log = jest.fn();
+        const t0 = 1_000_000;
+        expect(await rcTick(t0, log)).toMatchObject({ low: true, nextNeeds: 1000 + 200 * 2 });
+        expect(log).toHaveBeenCalledTimes(1);
+        expect(log.mock.calls[0][0]).toMatch(/low RC: @threespeak-pro has 1568 of 41539 Magi RC left \(warns below 5000\); the next mint \(2 account\(s\) waiting\) asks for at least 1400/);
+        await rcTick(t0 + 10 * 60_000, log);
+        expect(log).toHaveBeenCalledTimes(1);
+        await rcTick(t0 + 60 * 60_000, log);
+        expect(log).toHaveBeenCalledTimes(2);
+        magi.state.rc = { amount: 20_000, max: 41_539 };
+        expect(await rcTick(t0 + 70 * 60_000, log)).toMatchObject({ low: false });
+        expect(log).toHaveBeenLastCalledWith('[Points] RC ok again: @threespeak-pro has 20000 of 41539 Magi RC');
+        await rcTick(t0 + 80 * 60_000, log);
+        expect(log).toHaveBeenCalledTimes(3);
+    });
+
+    test('also warns when the next mint asks for more than is left, above the threshold', async () => {
+        process.env.POINTS_RC_WARN = '0';
+        for (const u of ['alice', 'bob', 'carol', 'dave', 'fan']) await earn(u, 10);
+        magi.state.rc = { amount: 1500, max: 41_539 };
+        const log = jest.fn();
+        expect(await rcTick(1000, log)).toMatchObject({ low: true, nextNeeds: 2000 });
+        expect(log).toHaveBeenCalledWith(expect.stringContaining('low RC'));
+    });
+
+    test('nothing to read: token off, a client without rc, no answer, Magi down', async () => {
+        const log = jest.fn();
+        setTokenEnabled(false);
+        expect(await rcTick(1000, log)).toBeNull();
+        setTokenEnabled(true);
+        const { setMagiApi } = require('../../services/points/magi');
+        const { rc, ...noRc } = magi.api;
+        setMagiApi(noRc);
+        expect(await rcTick(1000, log)).toBeNull();
+        setMagiApi(magi.api);
+        magi.state.rc = null;
+        expect(await rcTick(1000, log)).toBeNull();
+        magi.state.down = true;
+        expect(await rcTick(1000, log)).toBeNull();
+        expect(log).toHaveBeenCalledWith("[Points] could not read the minter's Magi RC: magi down");
+        expect(minterRc()).toBeNull();
     });
 });
 

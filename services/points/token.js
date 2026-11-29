@@ -551,6 +551,53 @@ async function mintTick(now = Date.now()) {
     await sendBatch(b, now);
 }
 
+// ── the minter's resource credits ────────────────────────────────────────
+// Every mint batch spends the minter's Magi RC (up to mintRcLimit). A batch
+// without enough is refused by Magi and its rows wait for the next one, so
+// nothing is lost, but nothing is minted either: warn early.
+
+const rcWarnAt = () => envInt('POINTS_RC_WARN', 10_000, 0);
+const RC_CHECK_MS = 10 * 60_000;
+const RC_WARN_EVERY_MS = 60 * 60_000;
+let rcState = { last: null, warnedAt: 0, low: false };
+
+/** The last RC reading of the minter ({ amount, max, at }), or null. */
+function minterRc() { return rcState.last ? { ...rcState.last } : null; }
+
+/** Read the minter's RC and log when it runs low: at most once an hour while
+ *  low, once more when it is back. Returns the reading, or null. */
+async function rcTick(now = Date.now(), log = console.warn) {
+    if (!(await tokenLive(now))) return null;
+    const api = magi();
+    if (typeof api.rc !== 'function') return null;
+    let r;
+    try {
+        r = await api.rc(hiveAddress(minter()));
+    } catch (err) {
+        log(`[Points] could not read the minter's Magi RC: ${err instanceof Error ? err.message : err}`);
+        return null;
+    }
+    if (!r) return null;
+    rcState.last = { amount: r.amount, max: r.max, at: now };
+    const warnAt = rcWarnAt();
+    const users = new Set((await ledgerStore().unminted(5000).catch(() => [])).map((row) => row.user)).size;
+    const nextNeeds = users ? mintRcLimit(users) : 0;
+    const low = r.amount < warnAt || (nextNeeds > 0 && r.amount < nextNeeds);
+    if (low) {
+        if (!rcState.low || now - rcState.warnedAt >= RC_WARN_EVERY_MS) {
+            log(`[Points] low RC: @${minter()} has ${r.amount} of ${r.max} Magi RC left (warns below ${warnAt}); `
+                + `the next mint (${users} account(s) waiting) asks for at least ${nextNeeds}. Top up HBD on its Magi account.`);
+            rcState.warnedAt = now;
+        }
+        rcState.low = true;
+    } else if (rcState.low) {
+        log(`[Points] RC ok again: @${minter()} has ${r.amount} of ${r.max} Magi RC`);
+        rcState.low = false;
+        rcState.warnedAt = 0;
+    }
+    return { ...rcState.last, low, nextNeeds };
+}
+
 // ── spending ──────────────────────────────────────────────────────────────
 
 class PointsSpendError extends Error {
@@ -936,8 +983,8 @@ async function spendTick(now = Date.now()) {
     await refundUnfinishedLive(now).catch(() => 0);
 }
 
-/** The mint queue every minute and the spend follower every 10 seconds, on the
- *  points writer only (timers.js). */
+/** The mint queue every minute, the spend follower every 10 seconds and the
+ *  minter's RC check every 10 minutes, on the points writer only (timers.js). */
 function startPointsToken(log = console.log) {
     if (tokenConfigured()) {
         if (!minterKey()) log('[Points] token on but no minter posting key: earnings wait in Mongo');
@@ -946,6 +993,7 @@ function startPointsToken(log = console.log) {
     }
     registerPointsTimer('points-mint', () => mintTick(), 60_000);
     registerPointsTimer('points-spends', () => spendTick(), 10_000);
+    registerPointsTimer('points-rc', () => rcTick(), RC_CHECK_MS, { firstMs: 30_000 });
 }
 
 /** Tests. */
@@ -954,6 +1002,7 @@ function resetPointsToken() {
     knownAccounts.clear();
     lastBuild = 0;
     liveCache = null;
+    rcState = { last: null, warnedAt: 0, low: false };
 }
 
 module.exports = {
@@ -961,5 +1010,5 @@ module.exports = {
     chainBalance, existingAccounts, mintBatchId, buildMintBatch, mintTick,
     PointsSpendError, registerSpendCompleter, burnOp, spendSignerKey, insufficient, checkSpend, spendOnChain, spendNow,
     spendStatus, refundSpend, completeLiveSpend, refundUnfinishedLive, settlePrediction, setLivePolls, setStakeLiveCheck, refundOrphanStakes, spendTick,
-    startPointsToken, resetPointsToken,
+    startPointsToken, resetPointsToken, rcTick, minterRc,
 };
