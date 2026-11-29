@@ -15,10 +15,11 @@
  *      row carries the sharer, a per-day viewer hash and whether the viewer's login
  *      was proven. tally() turns rows into counted views: crawlers out, each viewer
  *      once per video per day (first sharer wins), at most SHARE_BOUNTY_SHARER_DAILY_CAP
- *      views per sharer per day, a proven signed-in viewer weighs
- *      SHARE_BOUNTY_SIGNED_WEIGHT.
- *   3. SETTLEMENT, after the window closes. Sharers are paid by weight, each weighted
- *      view worth at most SHARE_BOUNTY_MAX_PER_VIEW HBD (so one viewer cannot take a
+ *      views per sharer per day. Every counted view is worth the same, signed in or
+ *      not (owner, 2026-11-29): a proven login only makes a viewer count once a day
+ *      on any device, instead of once per connection.
+ *   3. SETTLEMENT, after the window closes. Sharers are paid by views, each view
+ *      worth at most SHARE_BOUNTY_MAX_PER_VIEW HBD (so one viewer cannot take a
  *      whole pool), from the pool less the fee share. 3Speak keeps SHARE_BOUNTY_FEE_PCT
  *      of what is SPENT (paid out plus fee), not of the pool: a bounty nobody earned
  *      costs the creator nothing. Payouts below SHARE_BOUNTY_MIN_PAYOUT, sharers who
@@ -36,8 +37,7 @@
  *   SHARE_BOUNTY_DAYS               default 7
  *   SHARE_BOUNTY_FEE_PCT            default 10
  *   SHARE_BOUNTY_MIN_PAYOUT         default 0.010
- *   SHARE_BOUNTY_MAX_PER_VIEW       default 0.02 (HBD per weighted view)
- *   SHARE_BOUNTY_SIGNED_WEIGHT      default 3
+ *   SHARE_BOUNTY_MAX_PER_VIEW       default 0.02 (HBD per view)
  *   SHARE_BOUNTY_SHARER_DAILY_CAP   default 100 (views)
  *   SHARE_BOUNTY_INTERVAL_MIN       default 3
  */
@@ -60,7 +60,6 @@ const CONFIG = {
   feePct: Math.min(90, Math.max(0, num(process.env.SHARE_BOUNTY_FEE_PCT, 10))),
   minPayout: Math.max(0.001, num(process.env.SHARE_BOUNTY_MIN_PAYOUT, 0.01)),
   maxPerView: Math.max(0.001, num(process.env.SHARE_BOUNTY_MAX_PER_VIEW, 0.02)),
-  signedWeight: Math.max(1, num(process.env.SHARE_BOUNTY_SIGNED_WEIGHT, 3)),
   sharerDailyCap: Math.max(1, Math.floor(num(process.env.SHARE_BOUNTY_SHARER_DAILY_CAP, 100))),
   intervalMin: Math.max(1, num(process.env.SHARE_BOUNTY_INTERVAL_MIN, 3)),
 };
@@ -295,14 +294,13 @@ async function tally(db, bounty, { until } = {}) {
     if (n >= CONFIG.sharerDailyCap) continue;
     seen.add(viewer);
     perDay.set(dayCount, n + 1);
-    const w = r.signed ? CONFIG.signedWeight : 1;
     const s = sharers.get(sharer) || { sharer, views: 0, signedViews: 0, weight: 0 };
     s.views += 1;
     if (r.signed) s.signedViews += 1;
-    s.weight += w;
+    s.weight += 1;
     sharers.set(sharer, s);
     views += 1;
-    weight += w;
+    weight += 1;
   }
   return { views, weight, sharers: [...sharers.values()].sort((a, b) => b.weight - a.weight || a.sharer.localeCompare(b.sharer)) };
 }
