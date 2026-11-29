@@ -333,6 +333,7 @@ describe('GET /videodetails/:author/:permlink', () => {
         expect(embedQuery.$or).toEqual([
             { owner: 'bob', permlink: 'snap1' },
             { hive_author: 'bob', hive_permlink: 'snap1' },
+            { hive_author: 'bob', permlink: 'snap1' },
         ]);
     });
 
