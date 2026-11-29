@@ -92,6 +92,7 @@ function memoryTokenStore() {
         async markAirdropDone() { s.airdrop = true; },
         async openBatch() { return [...batches.values()].find((b) => b.status === 'new' || b.status === 'sent') ?? null; },
         async saveBatch(b) { batches.set(b.id, { ...b, rows: b.rows.map((r) => [...r]) }); },
+        async lastBatchAt() { return [...batches.values()].reduce((m, b) => Math.max(m, Number(b.createdAt) || 0), 0) || null; },
         async grantRequests() { return [...grants]; },
         async requestGrant(user) { grants.add(user); },
         async clearGrantRequests(users) { for (const u of users) grants.delete(u); },
@@ -190,6 +191,13 @@ const mongoTokenStore = {
         const c = await collections();
         if (!c) return fallback.saveBatch(b);
         await c.batches.replaceOne({ id: b.id }, b, { upsert: true });
+    },
+    /** When the newest batch was built (ms), or null. */
+    async lastBatchAt() {
+        const c = await collections();
+        if (!c) return fallback.lastBatchAt();
+        const b = await c.batches.findOne({}, { projection: { _id: 0, createdAt: 1 }, sort: { createdAt: -1 } });
+        return Number(b?.createdAt) || null;
     },
     async grantRequests() {
         const c = await collections();
@@ -514,6 +522,9 @@ async function advanceBatch(b, now) {
 }
 
 let lastBuild = 0;
+// lastBuild starts from the newest batch in the store, so a restart (every
+// deploy) does not mint at once: a mint costs the minter's RC.
+let lastBuildLoaded = false;
 /**
  * One step of the mint queue (every minute): follow the open batch, and when
  * none is open and POINTS_MINT_INTERVAL_MIN has passed (or someone waits for
@@ -523,6 +534,11 @@ async function mintTick(now = Date.now()) {
     if (!(await tokenLive(now))) return;
     const open = await store.openBatch();
     if (open && !(await advanceBatch(open, now))) return;
+    if (!lastBuildLoaded) {
+        const at = await store.lastBatchAt().catch(() => null);
+        if (at) lastBuild = Math.max(lastBuild, at);
+        lastBuildLoaded = true;
+    }
     const mintAsked = await store.mintRequests();
     const waiting = (await store.grantRequests()).length > 0 || mintAsked.length > 0;
     const due = now - lastBuild >= mintIntervalMin() * 60_000;
@@ -1006,6 +1022,7 @@ function resetPointsToken() {
     granted.clear();
     knownAccounts.clear();
     lastBuild = 0;
+    lastBuildLoaded = false;
     liveCache = null;
     rcState = { last: null, warnedAt: 0, low: false };
 }

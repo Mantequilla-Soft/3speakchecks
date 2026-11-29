@@ -117,6 +117,49 @@ describe('minting', () => {
         expect(magi.calls).toHaveLength(2);
     });
 
+    test('a restart does not mint at once: the day counts from the newest batch', async () => {
+        const t0 = Date.now();
+        await earn('alice', 10);
+        magi.grants.add('hive:alice');
+        await mintTick(t0);
+        await mintTick(t0 + 1000);
+        expect(magi.calls).toHaveLength(1);
+        expect([...token.batches.values()][0].status).toBe('ok');
+        // The process restarts an hour later (a deploy): nothing is minted.
+        resetPointsToken();
+        await earn('bob', 10);
+        magi.grants.add('hive:bob');
+        await mintTick(t0 + 60 * 60_000);
+        expect(magi.calls).toHaveLength(1);
+        // A day after that batch it mints as usual.
+        await mintTick(t0 + INTERVAL);
+        expect(magi.calls).toHaveLength(2);
+        expect(magi.calls[1].payload.to).toEqual([['hive:bob', '10', 'w']]);
+    });
+
+    test('after a restart a spend that waits for a mint still gets one within two minutes', async () => {
+        const t0 = Date.now();
+        await earn('alice', 10);
+        magi.grants.add('hive:alice');
+        await mintTick(t0);
+        resetPointsToken();
+        await earn('bob', 10);
+        magi.grants.add('hive:bob');
+        await token.requestMint('bob');
+        await mintTick(t0 + 60_000);
+        expect(magi.calls).toHaveLength(1);
+        await mintTick(t0 + 2 * 60_000);
+        expect(magi.calls).toHaveLength(2);
+    });
+
+    test('a store that cannot say when it last minted: mints as before', async () => {
+        await earn('alice', 10);
+        magi.grants.add('hive:alice');
+        jest.spyOn(token, 'lastBatchAt').mockRejectedValueOnce(new Error('db down'));
+        await mintTick();
+        expect(magi.calls).toHaveLength(1);
+    });
+
     test('an aborted batch releases its rows; the rebuild knows the grant was given', async () => {
         jest.spyOn(console, 'warn').mockImplementation(() => {});
         await earn('alice', 10);
@@ -638,6 +681,8 @@ describe('the Mongo token store', () => {
         expect((await s.openBatch()).id).toBe('m-1');
         await s.saveBatch({ id: 'm-1', rows: [], users: ['alice'], ledgerIds: [], total: 5, status: 'ok', tries: 1, createdAt: 1 });
         expect(await s.openBatch()).toBeNull();
+        await s.saveBatch({ id: 'm-2', rows: [], users: [], ledgerIds: [], total: 0, status: 'ok', tries: 1, createdAt: 7 });
+        expect(await s.lastBatchAt()).toBe(7);
         expect(await db().collection('points-mint').countDocuments({ users: 'alice' })).toBe(1);
 
         await s.requestGrant('alice');
