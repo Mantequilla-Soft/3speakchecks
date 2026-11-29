@@ -557,6 +557,11 @@ async function mintTick(now = Date.now()) {
 // nothing is lost, but nothing is minted either: warn early.
 
 const rcWarnAt = () => envInt('POINTS_RC_WARN', 10_000, 0);
+// What a mint really costs per account in it (its earnings row, plus its
+// welcome grant on the first one). Measured 2026-11-29: a 104-row batch for 61
+// accounts used about 15,750 RC, although its rc_limit (21,800) was more than
+// the 17,300 left, so the limit is not what has to be there.
+const rcPerAccount = () => envInt('POINTS_RC_PER_ACCOUNT', 260, 1);
 const RC_CHECK_MS = 10 * 60_000;
 const RC_WARN_EVERY_MS = 60 * 60_000;
 let rcState = { last: null, warnedAt: 0, low: false };
@@ -581,12 +586,12 @@ async function rcTick(now = Date.now(), log = console.warn) {
     rcState.last = { amount: r.amount, max: r.max, at: now };
     const warnAt = rcWarnAt();
     const users = new Set((await ledgerStore().unminted(5000).catch(() => [])).map((row) => row.user)).size;
-    const nextNeeds = users ? mintRcLimit(users) : 0;
+    const nextNeeds = users * rcPerAccount();
     const low = r.amount < warnAt || (nextNeeds > 0 && r.amount < nextNeeds);
     if (low) {
         if (!rcState.low || now - rcState.warnedAt >= RC_WARN_EVERY_MS) {
             log(`[Points] low RC: @${minter()} has ${r.amount} of ${r.max} Magi RC left (warns below ${warnAt}); `
-                + `the next mint (${users} account(s) waiting) asks for at least ${nextNeeds}. Top up HBD on its Magi account.`);
+                + `the next mint (${users} account(s) waiting) needs about ${nextNeeds}. Top up HBD on its Magi account.`);
             rcState.warnedAt = now;
         }
         rcState.low = true;

@@ -557,9 +557,9 @@ describe("the minter's RC check", () => {
         magi.state.rc = { amount: 1568, max: 41_539 };
         const log = jest.fn();
         const t0 = 1_000_000;
-        expect(await rcTick(t0, log)).toMatchObject({ low: true, nextNeeds: 1000 + 200 * 2 });
+        expect(await rcTick(t0, log)).toMatchObject({ low: true, nextNeeds: 260 * 2 });
         expect(log).toHaveBeenCalledTimes(1);
-        expect(log.mock.calls[0][0]).toMatch(/low RC: @threespeak-pro has 1568 of 41539 Magi RC left \(warns below 5000\); the next mint \(2 account\(s\) waiting\) asks for at least 1400/);
+        expect(log.mock.calls[0][0]).toMatch(/low RC: @threespeak-pro has 1568 of 41539 Magi RC left \(warns below 5000\); the next mint \(2 account\(s\) waiting\) needs about 520/);
         await rcTick(t0 + 10 * 60_000, log);
         expect(log).toHaveBeenCalledTimes(1);
         await rcTick(t0 + 60 * 60_000, log);
@@ -571,12 +571,14 @@ describe("the minter's RC check", () => {
         expect(log).toHaveBeenCalledTimes(3);
     });
 
-    test('also warns when the next mint asks for more than is left, above the threshold', async () => {
+    test('also warns when the next mint needs more than is left, above the threshold', async () => {
         process.env.POINTS_RC_WARN = '0';
         for (const u of ['alice', 'bob', 'carol', 'dave', 'fan']) await earn(u, 10);
+        process.env.POINTS_RC_PER_ACCOUNT = '400';
         magi.state.rc = { amount: 1500, max: 41_539 };
         const log = jest.fn();
         expect(await rcTick(1000, log)).toMatchObject({ low: true, nextNeeds: 2000 });
+        delete process.env.POINTS_RC_PER_ACCOUNT;
         expect(log).toHaveBeenCalledWith(expect.stringContaining('low RC'));
     });
 
