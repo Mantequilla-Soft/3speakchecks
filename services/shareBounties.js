@@ -14,8 +14,10 @@
  *      own measured on-screen time passes 30 s (snapievideoplayer shareViews.js). A
  *      row carries the sharer, a per-day viewer hash and whether the viewer's login
  *      was proven. tally() turns rows into counted views: crawlers out, each viewer
- *      once per video per day (first sharer wins), at most SHARE_BOUNTY_SHARER_DAILY_CAP
- *      views per sharer per day. Every counted view is worth the same, signed in or
+ *      once per video per day (first sharer wins). No cap per sharer (owner,
+ *      2026-11-29): the per-view rate below already bounds what a pool pays. The
+ *      player only writes rows for sessions watched on 3speak.tv itself, never an
+ *      embed on another site. Every counted view is worth the same, signed in or
  *      not (owner, 2026-11-29): a proven login only makes a viewer count once a day
  *      on any device, instead of once per connection.
  *   3. SETTLEMENT, after the window closes. Sharers are paid by views, each view
@@ -37,8 +39,9 @@
  *   SHARE_BOUNTY_DAYS               default 7
  *   SHARE_BOUNTY_FEE_PCT            default 10
  *   SHARE_BOUNTY_MIN_PAYOUT         default 0.010
- *   SHARE_BOUNTY_MAX_PER_VIEW       default 0.02 (HBD per view)
- *   SHARE_BOUNTY_SHARER_DAILY_CAP   default 100 (views)
+ *   SHARE_BOUNTY_MAX_PER_VIEW       default 0.005 (HBD per view)
+ *   SHARE_BOUNTIES_COLLECTION, SHARE_BOUNTY_FUNDINGS_COLLECTION, SHARE_BOUNTY_PAYOUTS_COLLECTION,
+ *   SHARE_VIEWS_COLLECTION          collection names (a test setup can keep its rows apart)
  *   SHARE_BOUNTY_INTERVAL_MIN       default 3
  */
 const { Client, PrivateKey } = require('@hiveio/dhive');
@@ -59,14 +62,13 @@ const CONFIG = {
   days: Math.max(1, num(process.env.SHARE_BOUNTY_DAYS, 7)),
   feePct: Math.min(90, Math.max(0, num(process.env.SHARE_BOUNTY_FEE_PCT, 10))),
   minPayout: Math.max(0.001, num(process.env.SHARE_BOUNTY_MIN_PAYOUT, 0.01)),
-  maxPerView: Math.max(0.001, num(process.env.SHARE_BOUNTY_MAX_PER_VIEW, 0.02)),
-  sharerDailyCap: Math.max(1, Math.floor(num(process.env.SHARE_BOUNTY_SHARER_DAILY_CAP, 100))),
+  maxPerView: Math.max(0.001, num(process.env.SHARE_BOUNTY_MAX_PER_VIEW, 0.005)),
   intervalMin: Math.max(1, num(process.env.SHARE_BOUNTY_INTERVAL_MIN, 3)),
 };
 
-const BOUNTIES = 'share_bounties';
-const FUNDINGS = 'share_bounty_fundings';
-const PAYOUTS = 'share_bounty_payouts';
+const BOUNTIES = process.env.SHARE_BOUNTIES_COLLECTION || 'share_bounties';
+const FUNDINGS = process.env.SHARE_BOUNTY_FUNDINGS_COLLECTION || 'share_bounty_fundings';
+const PAYOUTS = process.env.SHARE_BOUNTY_PAYOUTS_COLLECTION || 'share_bounty_payouts';
 const VIEWS = process.env.SHARE_VIEWS_COLLECTION || 'share_views';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -278,7 +280,6 @@ async function tally(db, bounty, { until } = {}) {
   ).sort({ at: 1 }).toArray();
 
   const seen = new Set();
-  const perDay = new Map();
   const sharers = new Map();
   let views = 0;
   let weight = 0;
@@ -289,11 +290,7 @@ async function tally(db, bounty, { until } = {}) {
     const day = r.day || new Date(r.at).toISOString().slice(0, 10);
     const viewer = `${day}:${r.key}`;
     if (seen.has(viewer)) continue;           // this viewer already counted today
-    const dayCount = `${day}:${sharer}`;
-    const n = perDay.get(dayCount) || 0;
-    if (n >= CONFIG.sharerDailyCap) continue;
     seen.add(viewer);
-    perDay.set(dayCount, n + 1);
     const s = sharers.get(sharer) || { sharer, views: 0, signedViews: 0, weight: 0 };
     s.views += 1;
     if (r.signed) s.signedViews += 1;

@@ -5,7 +5,6 @@
  */
 process.env.SHARE_BOUNTIES_ENABLED = 'true';
 process.env.SHARE_BOUNTY_ACCOUNT = 'threespeakfund';
-process.env.SHARE_BOUNTY_SHARER_DAILY_CAP = '3';
 
 jest.mock('../utils/hive', () => ({ transfersSince: jest.fn(async () => []), hiveRpcBatch: jest.fn(), historySince: jest.fn() }));
 jest.mock('../utils/hiddenCreators', () => ({ isHiddenSync: jest.fn(() => false), hiddenListSync: jest.fn(() => []) }));
@@ -177,13 +176,13 @@ describe('counting views', () => {
     ]);
   });
 
-  it('a sharer counts at most the daily cap per day', async () => {
+  it('there is no cap on how many viewers one sharer brings', async () => {
     const b = await openBounty();
     const d1 = new Date(T0.getTime() + DAY);
     await db().collection(sb.VIEWS).insertMany([1, 2, 3, 4, 5].map((i) => shareView({ at: new Date(d1.getTime() + i) })));
     await db().collection(sb.VIEWS).insertOne(shareView({ at: new Date(d1.getTime() + DAY) }));
     const t = await sb.tally(db(), b, { until: new Date(T0.getTime() + 30 * DAY) });
-    expect(t.sharers[0].views).toBe(4); // 3 on day one, 1 on day two
+    expect(t.sharers[0].views).toBe(6);
   });
 
   it('without `until`, only what has happened so far', async () => {
@@ -201,16 +200,16 @@ describe('the split', () => {
   it('below the per-view cap each view earns the cap; the fee is 10% of what is spent; the rest goes back', () => {
     const p = sb.plan(2, [s('bob', 30), s('alice', 10)]);
     expect(p.rewards).toEqual([
-      { to: 'bob', amount: 0.6, views: 30, weight: 30 },
-      { to: 'alice', amount: 0.2, views: 10, weight: 10 },
+      { to: 'bob', amount: 0.15, views: 30, weight: 30 },
+      { to: 'alice', amount: 0.05, views: 10, weight: 10 },
     ]);
-    expect(p.paid).toBe(0.8);
-    expect(p.fee).toBeCloseTo(0.089, 3);
-    expect(p.refund).toBeCloseTo(1.111, 3);
+    expect(p.paid).toBe(0.2);
+    expect(p.fee).toBe(0.022);
+    expect(p.refund).toBe(1.778);
   });
 
   it('a pool too small for the views is shared by views, and the fee is 10% of the pool', () => {
-    const p = sb.plan(2, [s('bob', 300), s('alice', 100)]);
+    const p = sb.plan(2, [s('bob', 600), s('alice', 200)]);
     expect(p.rewards.map((r) => r.amount)).toEqual([1.35, 0.45]);
     expect(p.paid).toBe(1.8);
     expect(p.fee).toBe(0.2);
@@ -248,17 +247,16 @@ describe('settling', () => {
     expect(await sb.settleDue(db(), { client, now: after(b) })).toBe(1);
     const rows = await db().collection(sb.PAYOUTS).find({}).sort({ _id: 1 }).toArray();
     expect(rows.map((r) => [r.kind, r.to, r.amount])).toEqual([
-      ['refund', 'badadib', 1.911],
-      ['reward', 'alice', 0.02],
-      ['reward', 'bob', 0.06],
+      ['refund', 'badadib', 1.983],
+      ['reward', 'bob', 0.015], // alice's one view (0.005) is under the 0.010 minimum
     ]);
     expect(rows[1].memo).toBe('3Speak Share & earn: your reward for sharing @badadib/my-post');
     const settled = await db().collection(sb.BOUNTIES).findOne({ _id: b._id });
-    expect(settled).toMatchObject({ status: 'settled', result: { views: 5, weight: 5, sharers: 2, paid: 0.08, fee: 0.009, refund: 1.911 } });
+    expect(settled).toMatchObject({ status: 'settled', result: { views: 5, weight: 5, sharers: 1, paid: 0.015, fee: 0.002, refund: 1.983 } });
     // Run again: nothing new is planned.
     await db().collection(sb.BOUNTIES).updateOne({ _id: b._id }, { $set: { status: 'settling' } });
     await sb.settleDue(db(), { client, now: after(b) });
-    expect(await db().collection(sb.PAYOUTS).countDocuments()).toBe(3);
+    expect(await db().collection(sb.PAYOUTS).countDocuments()).toBe(2);
   });
 
   it('the refund carries the fee off what was paid', async () => {
@@ -359,14 +357,14 @@ describe('routes', () => {
 
   it('the list: running bounties with views so far and what is left, hidden creators left out, cached a minute', async () => {
     await liveBounty();
-    await db().collection(sb.VIEWS).insertMany([shareView({ at: new Date() }), shareView({ sharer: 'bob', at: new Date(), signed: true })]);
+    await db().collection(sb.VIEWS).insertMany([shareView({ at: new Date() }), shareView({ at: new Date(), signed: true })]);
     const r = await request(app).get('/share-bounties').expect(200);
     expect(r.body).toMatchObject({ success: true, enabled: true, account: 'threespeakfund', minHbd: 2, days: 7, feePct: 10 });
     expect(r.body.bounties).toEqual([expect.objectContaining({
-      author: 'badadib', permlink: 'my-post', title: 'My post', thumbnail: 'https://img/x.jpg', short: false, funded: 2, status: 'active', views: 2, sharers: 2,
+      author: 'badadib', permlink: 'my-post', title: 'My post', thumbnail: 'https://img/x.jpg', short: false, funded: 2, status: 'active', views: 2, sharers: 1,
     })]);
-    // 2 views at 0.02 = 0.04 paid, fee ~0.004: about 1.956 still up for grabs.
-    expect(r.body.bounties[0].estRemaining).toBeCloseTo(1.956, 3);
+    // 2 views at 0.005 = 0.01 paid, fee 0.001: 1.989 still up for grabs.
+    expect(r.body.bounties[0].estRemaining).toBeCloseTo(1.989, 3);
     isHiddenSync.mockReturnValue(true);
     expect((await request(app).get('/share-bounties').expect(200)).body.bounties).toHaveLength(1); // cached
     router._test.reset();
@@ -394,12 +392,12 @@ describe('routes', () => {
       { _id: 'p3', kind: 'refund', to: 'alice', amount: 9, status: 'paid', createdAt: new Date() },
     ]);
     const r = await request(app).get('/share-bounties/sharer/@Alice').expect(200);
-    expect(r.body.active).toEqual([expect.objectContaining({ permlink: 'my-post', myViews: 2, myEstimate: 0.04 })]);
+    expect(r.body.active).toEqual([expect.objectContaining({ permlink: 'my-post', myViews: 2, myEstimate: 0.01 })]);
     expect(r.body.paid).toEqual([
       expect.objectContaining({ author: 'badadib', permlink: 'old-one', title: 'Old', amount: 0.5, status: 'paid' }),
       expect.objectContaining({ amount: 0.1, status: 'pending', paidAt: null }),
     ]);
-    expect(r.body.totals).toEqual({ pending: 0.14, paid: 0.5 });
+    expect(r.body.totals).toEqual({ pending: 0.11, paid: 0.5 });
     const nobody = await request(app).get('/share-bounties/sharer/nobody').expect(200);
     expect(nobody.body).toMatchObject({ active: [], paid: [], totals: { pending: 0, paid: 0 } });
     await request(app).get('/share-bounties/sharer/x').expect(400);
