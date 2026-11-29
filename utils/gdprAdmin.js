@@ -51,6 +51,8 @@ const OWNED = [
   // request has to reach it and the opt-in row that authorised it.
   { coll: 'ad_viewer_prefs', field: '_id', scope: 'rewards' },
   { coll: 'ad_viewer_watch', field: 'viewer', scope: 'rewards' },
+  // Share & earn: the views counted for a sharer's links. No viewer is named in them.
+  { coll: 'share_views', field: 'sharer', scope: 'share_earn' },
   { coll: 'ad_listener_listen', field: 'listener', scope: 'rewards' },
   { coll: 'audio-listen-log', field: 'username', scope: 'rewards' },
   { coll: 'user-hidden-videos', field: 'username', scope: 'user-filters' },
@@ -170,6 +172,11 @@ const OWNED = [
 const EXPORT_ONLY = [
   // Payments, payouts, tips, boosts, promotions and advertiser contracts.
   { coll: 'ad_payouts', field: 'account', scope: 'payments' },
+  // Share & earn bounties a creator funded, the transfers that funded them and
+  // the rewards and refunds they paid out.
+  { coll: 'share_bounties', field: 'funder', scope: 'payments' },
+  { coll: 'share_bounty_fundings', field: 'from', scope: 'payments' },
+  { coll: 'share_bounty_payouts', field: 'to', scope: 'payments' },
   { coll: 'supports', field: 'tipper', scope: 'payments' },
   { coll: 'supports', field: 'author', scope: 'payments' },
   { coll: 'promotion_payments', field: 'from', scope: 'payments' },
