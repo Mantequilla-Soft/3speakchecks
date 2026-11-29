@@ -11,7 +11,8 @@
  * MagiApi: read(calls) -> [{ ok, ret, err? }], tx(txid) -> { status:
  * 'pending'|'ok'|'failed', error?, caller?, contract?, action?, payload? } | null,
  * call(user, signerKey, action, payload, rcLimit, contractId?) -> txid,
- * output?(txid) -> { ok, ret } | null.
+ * output?(txid) -> { ok, ret } | null, rc?(account) -> { amount, max } | null
+ * (the account's Magi resource credits: `amount` is what is left now).
  */
 const { PrivateKey } = require('@hiveio/dhive');
 const { env } = require('./config');
@@ -101,6 +102,10 @@ const FIND_TX = `query($ids: [String!]) {
   }
 }`;
 
+const ACCOUNT_RC = `query($account: String!) {
+  getAccountRC(account: $account) { amount max_rcs }
+}`;
+
 const magiGraphql = {
     async read(calls) {
         const out = [];
@@ -147,6 +152,14 @@ const magiGraphql = {
             if (i >= 0 && row.results?.[i]) return { ok: !!row.results[i].ok, ret: String(row.results[i].ret ?? '') };
         }
         return null;
+    },
+
+    async rc(account) {
+        const data = await graphql(ACCOUNT_RC, { account });
+        const r = data.getAccountRC;
+        const amount = Number(r?.amount);
+        const max = Number(r?.max_rcs);
+        return Number.isFinite(amount) && Number.isFinite(max) ? { amount, max } : null;
     },
 
     async call(user, signerKey, action, payload, rcLimit, contractId) {

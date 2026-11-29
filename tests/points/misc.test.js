@@ -55,6 +55,14 @@ describe('Magi over GraphQL', () => {
         expect(await magiMod.magiGraphql.tx('t1')).toBeNull();
     });
 
+    test("an account's RC: what is left and the most it can hold", async () => {
+        answers.push({ body: { data: { getAccountRC: { account: 'hive:threespeak-pro', amount: 1568, block_height: 1, max_rcs: 41539 } } } });
+        expect(await magiMod.magiGraphql.rc('hive:threespeak-pro')).toEqual({ amount: 1568, max: 41539 });
+        expect(JSON.parse(global.fetch.mock.calls[0][1].body).variables).toEqual({ account: 'hive:threespeak-pro' });
+        answers.push({ body: { data: { getAccountRC: null } } });
+        expect(await magiMod.magiGraphql.rc('hive:nobody')).toBeNull();
+    });
+
     test('contract outputs by position; errors from GraphQL and HTTP', async () => {
         answers.push({ body: { data: { findContractOutput: [{ inputs: ['a', 't1'], results: [{ ok: true, ret: 'x' }, { ok: true, ret: 7 }] }] } } });
         expect(await magiMod.magiGraphql.output('t1')).toEqual({ ok: true, ret: '7' });

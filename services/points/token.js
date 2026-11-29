@@ -92,6 +92,7 @@ function memoryTokenStore() {
         async markAirdropDone() { s.airdrop = true; },
         async openBatch() { return [...batches.values()].find((b) => b.status === 'new' || b.status === 'sent') ?? null; },
         async saveBatch(b) { batches.set(b.id, { ...b, rows: b.rows.map((r) => [...r]) }); },
+        async lastBatchAt() { return [...batches.values()].reduce((m, b) => Math.max(m, Number(b.createdAt) || 0), 0) || null; },
         async grantRequests() { return [...grants]; },
         async requestGrant(user) { grants.add(user); },
         async clearGrantRequests(users) { for (const u of users) grants.delete(u); },
@@ -190,6 +191,13 @@ const mongoTokenStore = {
         const c = await collections();
         if (!c) return fallback.saveBatch(b);
         await c.batches.replaceOne({ id: b.id }, b, { upsert: true });
+    },
+    /** When the newest batch was built (ms), or null. */
+    async lastBatchAt() {
+        const c = await collections();
+        if (!c) return fallback.lastBatchAt();
+        const b = await c.batches.findOne({}, { projection: { _id: 0, createdAt: 1 }, sort: { createdAt: -1 } });
+        return Number(b?.createdAt) || null;
     },
     async grantRequests() {
         const c = await collections();
@@ -514,6 +522,9 @@ async function advanceBatch(b, now) {
 }
 
 let lastBuild = 0;
+// lastBuild starts from the newest batch in the store, so a restart (every
+// deploy) does not mint at once: a mint costs the minter's RC.
+let lastBuildLoaded = false;
 /**
  * One step of the mint queue (every minute): follow the open batch, and when
  * none is open and POINTS_MINT_INTERVAL_MIN has passed (or someone waits for
@@ -523,6 +534,11 @@ async function mintTick(now = Date.now()) {
     if (!(await tokenLive(now))) return;
     const open = await store.openBatch();
     if (open && !(await advanceBatch(open, now))) return;
+    if (!lastBuildLoaded) {
+        const at = await store.lastBatchAt().catch(() => null);
+        if (at) lastBuild = Math.max(lastBuild, at);
+        lastBuildLoaded = true;
+    }
     const mintAsked = await store.mintRequests();
     const waiting = (await store.grantRequests()).length > 0 || mintAsked.length > 0;
     const due = now - lastBuild >= mintIntervalMin() * 60_000;
@@ -549,6 +565,58 @@ async function mintTick(now = Date.now()) {
     await store.saveBatch(b);
     await ledgerStore().setMint(b.ledgerIds, b.id, null);
     await sendBatch(b, now);
+}
+
+// ── the minter's resource credits ────────────────────────────────────────
+// Every mint batch spends the minter's Magi RC (up to mintRcLimit). A batch
+// without enough is refused by Magi and its rows wait for the next one, so
+// nothing is lost, but nothing is minted either: warn early.
+
+const rcWarnAt = () => envInt('POINTS_RC_WARN', 10_000, 0);
+// What a mint really costs per account in it (its earnings row, plus its
+// welcome grant on the first one). Measured 2026-11-29: a 104-row batch for 61
+// accounts used about 15,750 RC, although its rc_limit (21,800) was more than
+// the 17,300 left, so the limit is not what has to be there.
+const rcPerAccount = () => envInt('POINTS_RC_PER_ACCOUNT', 260, 1);
+const RC_CHECK_MS = 10 * 60_000;
+const RC_WARN_EVERY_MS = 60 * 60_000;
+let rcState = { last: null, warnedAt: 0, low: false };
+
+/** The last RC reading of the minter ({ amount, max, at }), or null. */
+function minterRc() { return rcState.last ? { ...rcState.last } : null; }
+
+/** Read the minter's RC and log when it runs low: at most once an hour while
+ *  low, once more when it is back. Returns the reading, or null. */
+async function rcTick(now = Date.now(), log = console.warn) {
+    if (!(await tokenLive(now))) return null;
+    const api = magi();
+    if (typeof api.rc !== 'function') return null;
+    let r;
+    try {
+        r = await api.rc(hiveAddress(minter()));
+    } catch (err) {
+        log(`[Points] could not read the minter's Magi RC: ${err instanceof Error ? err.message : err}`);
+        return null;
+    }
+    if (!r) return null;
+    rcState.last = { amount: r.amount, max: r.max, at: now };
+    const warnAt = rcWarnAt();
+    const users = new Set((await ledgerStore().unminted(5000).catch(() => [])).map((row) => row.user)).size;
+    const nextNeeds = users * rcPerAccount();
+    const low = r.amount < warnAt || (nextNeeds > 0 && r.amount < nextNeeds);
+    if (low) {
+        if (!rcState.low || now - rcState.warnedAt >= RC_WARN_EVERY_MS) {
+            log(`[Points] low RC: @${minter()} has ${r.amount} of ${r.max} Magi RC left (warns below ${warnAt}); `
+                + `the next mint (${users} account(s) waiting) needs about ${nextNeeds}. Top up HBD on its Magi account.`);
+            rcState.warnedAt = now;
+        }
+        rcState.low = true;
+    } else if (rcState.low) {
+        log(`[Points] RC ok again: @${minter()} has ${r.amount} of ${r.max} Magi RC`);
+        rcState.low = false;
+        rcState.warnedAt = 0;
+    }
+    return { ...rcState.last, low, nextNeeds };
 }
 
 // ── spending ──────────────────────────────────────────────────────────────
@@ -936,8 +1004,8 @@ async function spendTick(now = Date.now()) {
     await refundUnfinishedLive(now).catch(() => 0);
 }
 
-/** The mint queue every minute and the spend follower every 10 seconds, on the
- *  points writer only (timers.js). */
+/** The mint queue every minute, the spend follower every 10 seconds and the
+ *  minter's RC check every 10 minutes, on the points writer only (timers.js). */
 function startPointsToken(log = console.log) {
     if (tokenConfigured()) {
         if (!minterKey()) log('[Points] token on but no minter posting key: earnings wait in Mongo');
@@ -946,6 +1014,7 @@ function startPointsToken(log = console.log) {
     }
     registerPointsTimer('points-mint', () => mintTick(), 60_000);
     registerPointsTimer('points-spends', () => spendTick(), 10_000);
+    registerPointsTimer('points-rc', () => rcTick(), RC_CHECK_MS, { firstMs: 30_000 });
 }
 
 /** Tests. */
@@ -953,7 +1022,9 @@ function resetPointsToken() {
     granted.clear();
     knownAccounts.clear();
     lastBuild = 0;
+    lastBuildLoaded = false;
     liveCache = null;
+    rcState = { last: null, warnedAt: 0, low: false };
 }
 
 module.exports = {
@@ -961,5 +1032,5 @@ module.exports = {
     chainBalance, existingAccounts, mintBatchId, buildMintBatch, mintTick,
     PointsSpendError, registerSpendCompleter, burnOp, spendSignerKey, insufficient, checkSpend, spendOnChain, spendNow,
     spendStatus, refundSpend, completeLiveSpend, refundUnfinishedLive, settlePrediction, setLivePolls, setStakeLiveCheck, refundOrphanStakes, spendTick,
-    startPointsToken, resetPointsToken,
+    startPointsToken, resetPointsToken, rcTick, minterRc,
 };
