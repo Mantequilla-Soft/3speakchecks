@@ -38,7 +38,7 @@
  *   SHARE_BOUNTY_MIN_HBD            default 2
  *   SHARE_BOUNTY_DAYS               default 7
  *   SHARE_BOUNTY_FEE_PCT            default 10
- *   SHARE_BOUNTY_MIN_PAYOUT         default 0.010
+ *   SHARE_BOUNTY_MIN_PAYOUT         default 0.005 (one view pays)
  *   SHARE_BOUNTY_MAX_PER_VIEW       default 0.005 (HBD per view)
  *   SHARE_BOUNTIES_COLLECTION, SHARE_BOUNTY_FUNDINGS_COLLECTION, SHARE_BOUNTY_PAYOUTS_COLLECTION,
  *   SHARE_VIEWS_COLLECTION          collection names (a test setup can keep its rows apart)
@@ -61,7 +61,7 @@ const CONFIG = {
   minHbd: Math.max(0.001, num(process.env.SHARE_BOUNTY_MIN_HBD, 2)),
   days: Math.max(1, num(process.env.SHARE_BOUNTY_DAYS, 7)),
   feePct: Math.min(90, Math.max(0, num(process.env.SHARE_BOUNTY_FEE_PCT, 10))),
-  minPayout: Math.max(0.001, num(process.env.SHARE_BOUNTY_MIN_PAYOUT, 0.01)),
+  minPayout: Math.max(0.001, num(process.env.SHARE_BOUNTY_MIN_PAYOUT, 0.005)),
   maxPerView: Math.max(0.001, num(process.env.SHARE_BOUNTY_MAX_PER_VIEW, 0.005)),
   intervalMin: Math.max(1, num(process.env.SHARE_BOUNTY_INTERVAL_MIN, 3)),
 };

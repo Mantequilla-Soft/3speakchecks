@@ -221,6 +221,11 @@ describe('the split', () => {
     expect(p.rewards.map((r) => r.to)).toEqual(['bob']);
     expect(sb.plan(2, [])).toEqual({ rewards: [], paid: 0, fee: 0, refund: 2 });
   });
+
+  it('a single view (0.005 HBD) is enough to be paid', () => {
+    expect(sb.CONFIG.minPayout).toBe(0.005);
+    expect(sb.plan(2, [s('alice', 1)]).rewards).toEqual([{ to: 'alice', amount: 0.005, views: 1, weight: 1 }]);
+  });
 });
 
 describe('settling', () => {
@@ -247,16 +252,17 @@ describe('settling', () => {
     expect(await sb.settleDue(db(), { client, now: after(b) })).toBe(1);
     const rows = await db().collection(sb.PAYOUTS).find({}).sort({ _id: 1 }).toArray();
     expect(rows.map((r) => [r.kind, r.to, r.amount])).toEqual([
-      ['refund', 'badadib', 1.983],
-      ['reward', 'bob', 0.015], // alice's one view (0.005) is under the 0.010 minimum
+      ['refund', 'badadib', 1.978],
+      ['reward', 'alice', 0.005], // one view is enough to be paid
+      ['reward', 'bob', 0.015],
     ]);
     expect(rows[1].memo).toBe('3Speak Share & earn: your reward for sharing @badadib/my-post');
     const settled = await db().collection(sb.BOUNTIES).findOne({ _id: b._id });
-    expect(settled).toMatchObject({ status: 'settled', result: { views: 5, weight: 5, sharers: 1, paid: 0.015, fee: 0.002, refund: 1.983 } });
+    expect(settled).toMatchObject({ status: 'settled', result: { views: 5, weight: 5, sharers: 2, paid: 0.02, fee: 0.002, refund: 1.978 } });
     // Run again: nothing new is planned.
     await db().collection(sb.BOUNTIES).updateOne({ _id: b._id }, { $set: { status: 'settling' } });
     await sb.settleDue(db(), { client, now: after(b) });
-    expect(await db().collection(sb.PAYOUTS).countDocuments()).toBe(2);
+    expect(await db().collection(sb.PAYOUTS).countDocuments()).toBe(3);
   });
 
   it('the refund carries the fee off what was paid', async () => {
