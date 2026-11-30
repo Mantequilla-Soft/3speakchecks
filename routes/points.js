@@ -35,8 +35,8 @@ const {
 } = require('../utils/pointsAuth');
 const {
     BATTLE_POINTS, BOOST_POINTS_BASE, BOOST_POINTS_MAX, BOOST_POINTS_PER_HBD, CHAT_POINTS_PER_MIN_MAX, POINTS_BOOST_MIN,
-    POINTS_START, POINTS_TTL_DAYS, RAID_POINTS, STREAM_POINTS_PER_DAY, STREAM_POINTS_PER_MIN, WATCH_POINTS_PER_DAY,
-    WATCH_POINTS_PER_MIN, pointsAccount, pointsBalance, pointsDetails, pointsHistory, pointsStore,
+    POINTS_TTL_DAYS, RAID_POINTS, STREAM_POINTS_PER_DAY, STREAM_POINTS_PER_MIN, WATCH_POINTS_PER_DAY,
+    WATCH_POINTS_PER_MIN, accountStarts, pointsAccount, pointsBalance, pointsDetails, pointsHistory, pointsStore,
 } = require('../services/points/points');
 const { ledgerStore, newRow } = require('../services/points/ledger');
 const {
@@ -117,14 +117,15 @@ router.get('/points', pointsGate, pointsLimiter(30), requirePointsUser, async (r
 router.get('/users/:account/points', pointsGate, pointsLimiter(60), async (req, res) => {
     if (!ACCOUNT_PARAM_RE.test(req.params.account)) return bad(res, 'account must be a Hive account');
     const account = req.params.account.toLowerCase();
-    const { balance, expiresAt } = await pointsDetails(account);
+    const [{ balance, expiresAt }, starts] = await Promise.all([pointsDetails(account), accountStarts([account])]);
     const awards = awardNumbers();
     noStore(res);
     return res.json({
         account,
         balance,
         expiresAt: expiresAt ? new Date(expiresAt).toISOString() : null,
-        start: POINTS_START,
+        // Where this account started: 1000 from before 2026-11-30, 0 since.
+        start: starts.get(account) ?? 0,
         ttlDays: POINTS_TTL_DAYS,
         earn: {
             watchPerMin: WATCH_POINTS_PER_MIN,

@@ -5,8 +5,10 @@
  *   earning   unchanged: counted in Mongo first (points.js), then minted in
  *             batches by the minter (@threespeak-pro, posting key). A batch id
  *             is deterministic and accepted once on chain, so a retry never
- *             mints twice. An account's first batch carries its welcome grant
- *             (`g`, POINTS_START) unless the airdrop gave it one.
+ *             mints twice. An account from before 2026-11-30 gets its welcome
+ *             grant (`g`, the POINTS_START it started with) in its first batch
+ *             unless the airdrop gave it one; a newer account starts at 0 and
+ *             has no grant (points.js accountStarts).
  *   spending  burn first, then grant: a points boost, a prediction stake, a
  *             shop order... is the USER burning their own points (`burn` as
  *             hive:<user>), signed by @threespeak under the user's posting
@@ -28,7 +30,7 @@ const { env, envInt } = require('./config');
 const { hiveClient } = require('./hive');
 const { MISSING_AUTHORITY_RE, contractCallOp, hiveAddress, magi, tokenContract } = require('./magi');
 const { lazyCollections, ensureIndex, isDuplicate } = require('./db');
-const { POINTS_START, applyPointsNow, pointsStore, setPointsExpiryOff } = require('./points');
+const { accountStarts, applyPointsNow, pointsStore, setPointsExpiryOff } = require('./points');
 const { KIND_CODE, ledgerStore, newRow, setPointsLogStage } = require('./ledger');
 const { registerPointsTimer } = require('./timers');
 const { recordSupport } = require('./support');
@@ -442,8 +444,11 @@ async function buildMintBatch(caps, now = Date.now()) {
     }
     if (missing.length) await store.clearGrantRequests(missing);
     const hasGrant = await grantedOf([...byUser.keys()]);
-    // Grant requests already granted (by the airdrop or a batch) are done.
-    const doneRequests = requested.filter((u) => hasGrant.has(u));
+    // Only an account that started with points has a welcome grant to mint.
+    const starts = await accountStarts([...byUser.keys()]);
+    // Grant requests already granted (by the airdrop or a batch), or from an
+    // account with no grant to give, are done.
+    const doneRequests = requested.filter((u) => hasGrant.has(u) || !((starts.get(u) ?? 0) > 0));
     if (doneRequests.length) await store.clearGrantRequests(doneRequests);
 
     const rows = [];
@@ -453,7 +458,8 @@ async function buildMintBatch(caps, now = Date.now()) {
     // Oldest earnings first (the ledger order), grant requests after them.
     for (const [user, e] of byUser) {
         const add = [];
-        if (!hasGrant.has(user)) add.push([hiveAddress(user), String(POINTS_START), 'g']);
+        const start = starts.get(user) ?? 0;
+        if (!hasGrant.has(user) && start > 0) add.push([hiveAddress(user), String(start), 'g']);
         if (e.amount > 0) add.push([hiveAddress(user), String(e.amount), e.kinds.size === 1 ? [...e.kinds][0] : 'e']);
         if (add.length === 0) continue;
         const addTotal = add.reduce((n, r) => n + Number(r[1]), 0);
@@ -663,19 +669,21 @@ const signNeeded = (user, amount, purpose) => {
 
 async function insufficient(user, amount, onChain) {
     const unminted = await ledgerStore().unmintedTotal(user).catch(() => 0);
-    let grantPending = false;
+    let grantPending = 0;
     if (onChain < amount) {
-        // A new account's starting points are not on chain until its first
-        // batch: ask for that grant now.
+        // The starting points of an account from before 2026-11-30 are not on
+        // chain until its first batch: ask for that grant now. A newer account
+        // started at 0 and has no grant to wait for.
         try {
-            if (!(await grantedOf([user])).has(user)) { await store.requestGrant(user); grantPending = true; }
+            const start = (await accountStarts([user])).get(user) ?? 0;
+            if (start > 0 && !(await grantedOf([user])).has(user)) { await store.requestGrant(user); grantPending = start; }
         } catch { /* unknown: say nothing about it */ }
     }
     // Points earned but not minted yet: ask for a mint now (within ~2 minutes).
     if (onChain < amount && unminted > 0) {
         try { await store.requestMint(user); } catch { /* the daily mint brings them */ }
     }
-    const arriving = unminted + (grantPending ? POINTS_START : 0);
+    const arriving = unminted + grantPending;
     return new PointsSpendError(400, 'insufficient', arriving > 0
         ? `You have ${onChain.toLocaleString('en-US')} points ready to spend. ${arriving.toLocaleString('en-US')} more are on the way and arrive in a minute or two.`
         : 'You do not have that many points.', { onChain, unminted: arriving });

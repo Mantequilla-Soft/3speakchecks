@@ -39,6 +39,10 @@ Object.assign(process.env, {
   UPLOAD_SECRET_TOKEN: 'test-upload-token',
   // Anything that would talk to Hive goes to a closed local port and fails fast.
   HIVE_RPC_ENDPOINTS: 'http://127.0.0.1:9',
+  // The points tests were written when every account started with 1000 points
+  // and still cover an account that starts with some. The live default (new
+  // accounts start at 0, since 2026-11-30) is tests/points/newAccountStart.test.js.
+  POINTS_NEW_ACCOUNT_START: '1000',
 });
 
 // ── outbound network guard ────────────────────────────────────────────────────
