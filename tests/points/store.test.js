@@ -148,7 +148,10 @@ describe('the ledger and the Hive log', () => {
         expect(await expirePoints(Date.now() + 89 * day)).toBe(0);
         const later = Date.now() + 91 * day;
         expect(await expirePoints(later)).toBe(3);
-        expect(store.balances.size).toBe(0);
+        // Back where each started (the rows stay), and nothing due until they earn.
+        expect([...store.balances]).toEqual([['fan', POINTS_START], ['fan2', POINTS_START], ['fan3', POINTS_START]]);
+        expect((await store.details('fan')).expiresAt).toBeNull();
+        expect(await expirePoints(later + 91 * day)).toBe(0);
         expect(ledger.rows.map((r) => [r.user, r.delta, r.kind])).toEqual([['fan', -700, 'expire'], ['fan2', 300, 'expire']]);
         const sent = [];
         setPointsLogWriter(async (json) => { sent.push(json); return 'tx9'; });
@@ -305,12 +308,22 @@ describe('the Mongo stores', () => {
         expect((await db().collection('points').findOne({ user: 'carol' })).balance).toBe(POINTS_START);
     });
 
-    test('expiry removes only rows still untouched', async () => {
+    test('expiry resets only rows still untouched, each to its own start', async () => {
         const s = pts.pointsStore();
         await s.apply(new Map([['alice', 10], ['bob', 0]]));
+        // carol is an account from before 2026-11-30: a row without `start`.
+        await db().collection('points').insertOne({ user: 'carol', balance: 1500, expiresAt: new Date(Date.now() - 1000) });
         await db().collection('points').updateOne({ user: 'alice' }, { $set: { expiresAt: new Date(Date.now() - 1000) } });
-        expect(await s.expire(Date.now(), 10)).toEqual([{ user: 'alice', balance: POINTS_START + 10 }]);
-        expect(await db().collection('points').countDocuments()).toBe(1);
+        const gone = await s.expire(Date.now(), 10);
+        expect(gone.sort((a, b) => a.user.localeCompare(b.user))).toEqual([
+            { user: 'alice', balance: POINTS_START + 10, start: POINTS_START },
+            { user: 'carol', balance: 1500, start: POINTS_START },
+        ]);
+        const rows = await db().collection('points').find({}, { projection: { _id: 0, user: 1, balance: 1, start: 1, expiresAt: 1 } }).sort({ user: 1 }).toArray();
+        expect(rows.map((r) => [r.user, r.balance, r.start, r.expiresAt instanceof Date])).toEqual([
+            ['alice', POINTS_START, POINTS_START, false], ['bob', POINTS_START, POINTS_START, true], ['carol', POINTS_START, POINTS_START, false],
+        ]);
+        expect(await s.expire(Date.now(), 10)).toEqual([]);
     });
 
     test('the ledger: claim-first inserts, history, the mint queue and the bell groups', async () => {

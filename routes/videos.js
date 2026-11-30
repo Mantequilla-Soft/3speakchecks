@@ -882,6 +882,10 @@ router.get('/videodetails/:author/:permlink', async (req, res) => {
                 $or: [
                     { owner: author, permlink },
                     { hive_author: author, hive_permlink: permlink },
+                    // The Hive author with the asset id, what a short's link
+                    // (?v=author/asset) carries: it finds an upload whose
+                    // `owner` is not that author (some read the string "null").
+                    { hive_author: author, permlink },
                 ],
                 ...BANNED_FILTER,
             }

@@ -235,10 +235,10 @@ describe('polling (tick)', () => {
   test('at most two feeds of one host per tick; the rest wait for the next', async () => {
     for (let i = 0; i < 4; i += 1) {
       const f = await knownFeed(`https://anchor.example.com/s${i}`, { next_poll_at: new Date(Date.now() - (10 - i) * MINUTE) });
-      serve(f.url, rss(item(1, daysAgo(1))));
+      serve(f.url, rss(item(1, daysAgo(1)), { guid: `show-${i}` })); // separate shows, never merged
     }
     const other = await knownFeed('https://other.example.com/x');
-    serve(other.url, rss(item(1, daysAgo(1))));
+    serve(other.url, rss(item(1, daysAgo(1)), { guid: 'show-other' }));
 
     const r = await send({ type: 'tick' });
 
@@ -321,7 +321,10 @@ describe('polling (tick)', () => {
     const daily = await knownFeed('https://d.example.com/feed', { last_full_at: daysAgo(2) });
     for (const f of [routine, daily]) {
       await episodes().insertOne({ _id: episodeId(f._id.toHexString(), 'removed'), feed_id: f._id, title: 'gone' });
-      serve(f.url, rss(item(1, daysAgo(1))));
+      // Two different shows: with the same podcast:guid the second one polled
+      // would be merged into the first (findTwin), episodes and all, and which
+      // one that is depends on which host answers first.
+      serve(f.url, rss(item(1, daysAgo(1)), { guid: `show-${f.url}` }));
     }
 
     await send({ type: 'tick' });

@@ -117,6 +117,13 @@ describe('GET /videodetails/:author/:permlink', () => {
     expect((await request(app).get('/videodetails/em/hive-d2').expect(200)).body.permlink).toBe('d2');
   });
 
+  test('finds an embed video by its Hive author and asset permlink when the owner differs', async () => {
+    await embeds().insertOne(F.embedVideo({ owner: 'null', hive_author: 'dmann', hive_permlink: 'cauliflower', permlink: 'a7' }));
+    const res = await request(app).get('/videodetails/dmann/a7').expect(200);
+    expect(res.body).toMatchObject({ permlink: 'a7', hive_author: 'dmann' });
+    await request(app).get('/videodetails/someone/a7').expect(404);
+  });
+
   test('a banned video is not found', async () => {
     await videos().insertOne(F.legacyVideo({ owner: 'leg', permlink: 'banned', banned: true }));
     expect((await request(app).get('/videodetails/leg/banned').expect(404)).body).toEqual({ error: 'Video not found' });

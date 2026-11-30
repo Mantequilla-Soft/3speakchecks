@@ -5,9 +5,15 @@
  * sampling (watching, chat, raids, battles) stays in hangouts, which sends what
  * was earned to POST /points/internal/earn (services/points/live.js).
  *
- * A balance nobody touched for POINTS_TTL_DAYS (90, a quarter) starts again at
- * POINTS_START: the reset is a movement of its own (kind `expire`), in the
- * history and on the chain like any other.
+ * Where a balance starts: accounts that had points before 2026-11-30 started
+ * with POINTS_START (1000), and their rows carry no `start` field. A new account
+ * starts at POINTS_NEW_ACCOUNT_START (0, owner 2026-11-30) and its row records
+ * that as `start` the moment it is created. accountStarts() tells them apart;
+ * the mint gives the welcome grant only to an account that started above 0.
+ *
+ * A balance nobody touched for POINTS_TTL_DAYS (90, a quarter) goes back to
+ * where that account started: the reset is a movement of its own (kind
+ * `expire`), in the history and on the chain like any other.
  *
  * Every movement is also a ledger row and, batched, a custom_json on Hive
  * (ledger.js), so balances can be rebuilt from the chain.
@@ -24,7 +30,12 @@ const num = (name, fallback) => {
     return v === undefined ? fallback : Number(v);
 };
 
+/** The start of every account from before 2026-11-30 (and of the log replay). */
 const POINTS_START = Math.max(1, num('POINTS_START', 1000) || 1000);
+/** Where an account without a row starts (it was POINTS_START until 2026-11-30). */
+const POINTS_NEW_ACCOUNT_START = Math.max(0, Math.floor(num('POINTS_NEW_ACCOUNT_START', 0)) || 0);
+// A row without `start` is an account from before; a missing row is a new one.
+const rowStart = (doc) => (doc ? (typeof doc.start === 'number' ? doc.start : POINTS_START) : POINTS_NEW_ACCOUNT_START);
 const POINTS_TTL_DAYS = Math.max(1, num('POINTS_TTL_DAYS', 90) || 90);
 const POINTS_TTL_MS = POINTS_TTL_DAYS * 24 * 60 * 60 * 1000;
 
@@ -103,23 +114,36 @@ function pointsMultiplier(kind, at = Date.now()) {
 function memoryPointsStore() {
     const balances = new Map();
     const expires = new Map();
+    // Accounts created here record their start; a balance set straight into
+    // `balances` (tests) counts as an account from before, like a row without it.
+    const starts = new Map();
     const touch = (user) => expires.set(user, Date.now() + POINTS_TTL_MS);
+    const startOf = (user) => (starts.has(user) ? starts.get(user) : (balances.has(user) ? POINTS_START : POINTS_NEW_ACCOUNT_START));
+    const create = (user) => {
+        if (!balances.has(user) && !starts.has(user)) starts.set(user, POINTS_NEW_ACCOUNT_START);
+    };
+    const current = (user) => balances.get(user) ?? startOf(user);
     return {
         balances,
         expires,
-        async get(user) { return balances.get(user) ?? POINTS_START; },
+        starts,
+        async get(user) { return current(user); },
         async details(user) {
             const at = expires.get(user);
-            return { balance: balances.get(user) ?? POINTS_START, expiresAt: balances.has(user) && at ? new Date(at) : null };
+            return { balance: current(user), expiresAt: balances.has(user) && at ? new Date(at) : null };
         },
+        async startsOf(users) { return new Map(users.map((u) => [u, startOf(u)])); },
         async apply(deltas) {
             for (const [user, d] of deltas) {
-                balances.set(user, Math.max(0, (balances.get(user) ?? POINTS_START) + d));
+                const cur = current(user);
+                create(user);
+                balances.set(user, Math.max(0, cur + d));
                 touch(user);
             }
         },
         async spend(user, amount) {
-            const cur = balances.get(user) ?? POINTS_START;
+            const cur = current(user);
+            create(user);
             touch(user);
             if (cur < amount) return null;
             balances.set(user, cur - amount);
@@ -130,8 +154,11 @@ function memoryPointsStore() {
             for (const [user, at] of expires) {
                 if (out.length >= limit) break;
                 if (at > now || !balances.has(user)) continue;
-                out.push({ user, balance: balances.get(user) });
-                balances.delete(user);
+                const start = startOf(user);
+                out.push({ user, balance: balances.get(user), start });
+                // Back to its own start, and nothing due any more until it earns.
+                starts.set(user, start);
+                balances.set(user, start);
                 expires.delete(user);
             }
             return out;
@@ -148,18 +175,31 @@ const collection = lazyCollections(async (db) => {
     return c;
 });
 
+// In an update pipeline: is this the row's first write (an upsert creating it)?
+const IS_NEW_ROW = { $eq: [{ $type: '$balance' }, 'missing'] };
+// A new row records its start; an existing row keeps what it has (or nothing).
+const START_FIELD = { $cond: [IS_NEW_ROW, POINTS_NEW_ACCOUNT_START, { $ifNull: ['$start', '$$REMOVE'] }] };
+const CURRENT_BALANCE = { $ifNull: ['$balance', POINTS_NEW_ACCOUNT_START] };
+
 const mongoStore = {
     async get(user) {
         const c = await collection();
         if (!c) return fallback.get(user);
         const doc = await c.findOne({ user }, { projection: { balance: 1 } });
-        return doc ? doc.balance : POINTS_START;
+        return doc ? doc.balance : POINTS_NEW_ACCOUNT_START;
     },
     async details(user) {
         const c = await collection();
         if (!c) return fallback.details(user);
         const doc = await c.findOne({ user }, { projection: { balance: 1, expiresAt: 1 } });
-        return doc ? { balance: doc.balance, expiresAt: doc.expiresAt ?? null } : { balance: POINTS_START, expiresAt: null };
+        return doc ? { balance: doc.balance, expiresAt: doc.expiresAt ?? null } : { balance: POINTS_NEW_ACCOUNT_START, expiresAt: null };
+    },
+    async startsOf(users) {
+        const c = await collection();
+        if (!c) return fallback.startsOf(users);
+        const docs = await c.find({ user: { $in: users } }, { projection: { _id: 0, user: 1, start: 1 } }).toArray();
+        const byUser = new Map(docs.map((d) => [d.user, d]));
+        return new Map(users.map((u) => [u, rowStart(byUser.get(u))]));
     },
     async apply(deltas) {
         const c = await collection();
@@ -168,14 +208,16 @@ const mongoStore = {
         const now = new Date();
         const expiresAt = new Date(now.getTime() + POINTS_TTL_MS);
         // One bulk write. The pipeline update starts an account without a row at
-        // POINTS_START and never lets a balance go below zero.
+        // POINTS_NEW_ACCOUNT_START (and records that) and never lets a balance
+        // go below zero.
         await c.bulkWrite([...deltas].map(([user, delta]) => ({
             updateOne: {
                 filter: { user },
                 update: [{
                     $set: {
                         user, updatedAt: now, expiresAt,
-                        balance: { $max: [0, { $add: [{ $ifNull: ['$balance', POINTS_START] }, delta] }] },
+                        start: START_FIELD,
+                        balance: { $max: [0, { $add: [CURRENT_BALANCE, delta] }] },
                     },
                 }],
                 upsert: true,
@@ -191,15 +233,16 @@ const mongoStore = {
         const before = await c.findOneAndUpdate({ user }, [{
             $set: {
                 user, updatedAt: now, expiresAt: new Date(now.getTime() + POINTS_TTL_MS),
+                start: START_FIELD,
                 balance: {
                     $let: {
-                        vars: { cur: { $ifNull: ['$balance', POINTS_START] } },
+                        vars: { cur: CURRENT_BALANCE },
                         in: { $cond: [{ $gte: ['$$cur', amount] }, { $subtract: ['$$cur', amount] }, '$$cur'] },
                     },
                 },
             },
         }], { upsert: true, returnDocument: 'before', projection: { balance: 1 } });
-        const had = before?.balance ?? POINTS_START;
+        const had = before?.balance ?? POINTS_NEW_ACCOUNT_START;
         return had >= amount ? had - amount : null;
     },
     async expire(now, limit) {
@@ -210,8 +253,14 @@ const mongoStore = {
         const out = [];
         for (const { user } of due) {
             // Only if still untouched: an earning a moment ago moved its expiry on.
-            const gone = await c.findOneAndDelete({ user, expiresAt: { $lte: cutoff } }, { projection: { balance: 1 } });
-            if (gone) out.push({ user, balance: gone.balance });
+            // Back to where this account started (the row stays, so an account
+            // from before keeps its start), with nothing due until it earns again.
+            const gone = await c.findOneAndUpdate({ user, expiresAt: { $lte: cutoff } }, [
+                { $set: { start: { $ifNull: ['$start', POINTS_START] }, updatedAt: cutoff } },
+                { $set: { balance: '$start' } },
+                { $unset: 'expiresAt' },
+            ], { returnDocument: 'before', projection: { balance: 1, start: 1 } });
+            if (gone) out.push({ user, balance: gone.balance, start: rowStart(gone) });
         }
         return out;
     },
@@ -233,6 +282,12 @@ function pointsExpire() { return !expiryOff(); }
 async function pointsDetails(user) {
     const d = await store.details(String(user).toLowerCase());
     return expiryOff() ? { ...d, expiresAt: null } : d;
+}
+
+/** Where each of these accounts started: POINTS_START for one from before
+ *  2026-11-30, POINTS_NEW_ACCOUNT_START for a new one (token.js: the grant). */
+function accountStarts(users) {
+    return store.startsOf(users.map((u) => String(u).toLowerCase()));
 }
 
 function pointsBalance(user) {
@@ -266,15 +321,15 @@ async function applyPointsNow(deltas, kind, ref, at = Date.now()) {
 }
 
 /**
- * Reset the balances untouched for POINTS_TTL_DAYS to POINTS_START, each as an
- * `expire` movement (delta: what it takes to get back to the start), so the
- * wallet history and the chain both show it. A balance already at the start
- * just goes, with nothing to log.
+ * Reset the balances untouched for POINTS_TTL_DAYS to where each account
+ * started, each as an `expire` movement (delta: what it takes to get back to
+ * that start), so the wallet history and the chain both show it. A balance
+ * already at its start just stops expiring, with nothing to log.
  */
 async function expirePoints(now = Date.now(), limit = 500) {
     if (expiryOff()) return 0;
     const gone = await store.expire(now, limit);
-    const rows = gone.filter((g) => g.balance !== POINTS_START).map((g) => newRow(g.user, POINTS_START - g.balance, 'expire', now));
+    const rows = gone.filter((g) => g.balance !== g.start).map((g) => newRow(g.user, g.start - g.balance, 'expire', now));
     if (rows.length) await ledgerStore().insert(rows);
     return gone.length;
 }
@@ -357,13 +412,13 @@ function resetPointsEarning() {
 }
 
 module.exports = {
-    POINTS_START, POINTS_TTL_DAYS, WATCH_POINTS_PER_MIN, STREAM_POINTS_PER_MIN, WATCH_POINTS_PER_DAY, STREAM_POINTS_PER_DAY,
+    POINTS_START, POINTS_NEW_ACCOUNT_START, POINTS_TTL_DAYS, WATCH_POINTS_PER_MIN, STREAM_POINTS_PER_MIN, WATCH_POINTS_PER_DAY, STREAM_POINTS_PER_DAY,
     CHAT_POINTS_PER_MESSAGE_MAX, CHAT_POINTS_PER_MIN_MAX, RAID_POINTS, BATTLE_POINTS, PAIR_REWARD_GAP_MS, BOOST_POINTS_BASE,
     BOOST_POINTS_PER_HBD, BOOST_POINTS_MAX, POINTS_BOOST_MIN, POINTS_BOOST_MAX, POINTS_PER_HBD, POINTS_BATCH_MIN,
     pointsAccount, boostReward, chatWords,
     setPointsMultiplier, pointsMultiplier,
     memoryPointsStore, setPointsStore, pointsStore,
-    setPointsExpiryOff, pointsExpire, pointsDetails, pointsBalance, pointsHistory,
+    setPointsExpiryOff, pointsExpire, pointsDetails, pointsBalance, pointsHistory, accountStarts,
     spendPoints, applyPointsNow, expirePoints, flushPoints,
     liveAllowance, returnLiveAllowance, pairDue, pairForget, sweepPoints, resetPointsEarning,
 };
