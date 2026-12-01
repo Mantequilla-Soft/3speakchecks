@@ -259,7 +259,7 @@ describe('schedule', () => {
         const svc = require('../services/pointsAwards');
         const fast = svc.FAST_FINDERS.map(([l]) => l);
         const slow = svc.SLOW_FINDERS.map(([l]) => l);
-        expect(fast).toEqual(['remix', 'first', 'challenge', 'remixed', 'tip', 'tag', 'reply', 'community']);
+        expect(fast).toEqual(['remix', 'first', 'challenge', 'remixed', 'tip', 'upload', 'tag', 'reply', 'community']);
         expect(slow).toEqual(['rank', 'daily', 'finish', 'reach', 'playlist', 'premiere', 'storystreak', 'challengewin', 'followers']);
         expect([...fast, ...slow].sort()).toEqual(svc.FINDERS.map(([l]) => l).sort());
     });

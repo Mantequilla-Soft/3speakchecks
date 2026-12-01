@@ -261,6 +261,17 @@ describe('the checker kinds', () => {
         expect(rows().find((r) => r.kind === 'remixed').ref).toBe('alice/my-video');
     });
 
+    test('upload: 50 for a video, 25 for a Short, to its author only, the type from the id; ref = the post', async () => {
+        expect(await pay([
+            { id: 'upload:video:alice/my-video', user: 'alice', kind: 'upload', ref: 'alice/my-video' },
+            { id: 'upload:short:alice/my-short', user: 'alice', kind: 'upload', ref: 'alice/my-short' },
+            { id: 'upload:video:bob/his-video', user: 'alice', kind: 'upload' },
+            { id: 'upload:story:alice/a-story', user: 'alice', kind: 'upload' },
+        ])).toEqual(['ok:50', 'ok:25', 'invalid', 'invalid']);
+        expect(await pay([{ id: 'upload:video:alice/my-video', user: 'alice', kind: 'upload' }])).toEqual(['already']);
+        expect(rows().find((r) => r.kind === 'upload').ref).toBe('alice/my-video');
+    });
+
     test('challengewin: 100 to the week\'s winner, once per week id; ties by post; ref = the post', async () => {
         expect(await pay([
             { id: 'challengewin:2026-W48', user: 'alice', kind: 'challengewin', ref: 'alice/my-short' },
@@ -514,7 +525,8 @@ describe('the ledger rows', () => {
         expect(c.finish).toEqual({ amount: 5, perDay: 10 });
         expect(c.streak).toEqual({ amounts: { 7: 20, 30: 100 } });
         expect(c.followers).toEqual({ amounts: { 10: 100, 100: 500, 1000: 2000 } });
-        expect(Object.keys(c)).toHaveLength(33);
+        expect(c.upload).toEqual({ amounts: { video: 50, short: 25 }, perDay: 10 });
+        expect(Object.keys(c)).toHaveLength(34);
     });
 });
 

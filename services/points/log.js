@@ -15,7 +15,7 @@ const KIND_CODE = Object.freeze({
     streak: 'sk', week5: 'w5', anniv: 'an', first5: 'f5', vodtime: 'vt', finish: 'fi', listen: 'li', premiere: 'pr',
     playlist: 'pl', first: 'fs', reach: 'rc', storystreak: 'ss', challenge: 'ch', challengewin: 'cw', collab: 'co', premheld: 'ph', clip: 'cl',
     tag: 'tg', pollvote: 'pv', reply: 'rp', community: 'cm', tip: 'tp', remixed: 'rx', raided: 'rd', followers: 'fo',
-    peak10: 'pk', referral: 'rf', invited: 'iv', pwa: 'pw', party: 'pa', quest: 'qs', transfer: 'tr', payout: 'po',
+    peak10: 'pk', referral: 'rf', invited: 'iv', pwa: 'pw', party: 'pa', quest: 'qs', transfer: 'tr', payout: 'po', upload: 'up',
 });
 
 /** Every points kind (a ledger row's `kind`). */
