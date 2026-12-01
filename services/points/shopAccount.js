@@ -62,19 +62,25 @@ function setAccountShopStores(next) { stores = next; }
 // image); nobody had bought one.
 const COSMETIC_KINDS = ['color', 'badge', 'frame'];
 const COSMETIC_PRICE = {
-    color: ['COLOR', 2000], badge: ['BADGE', 3000], frame: ['FRAME', 5000],
+    color: ['COLOR', 2000], badge: ['BADGE', 3000], frame: ['FRAME', 4000],
 };
+// Animated frames wear in the same slot as the others but cost more (owner 2026-12-01).
+const ANIMATED_FRAME_PRICE = ['FRAME_ANIMATED', 5000];
+const ANIMATED_FRAMES = ['pulse', 'sonar', 'glow', 'heartbeat', 'disco', 'onair', 'flicker', 'beat'];
+const cosmeticPrice = (id, kind) => shopNumber(...(kind === 'frame' && id.startsWith('frame-anim-') ? ANIMATED_FRAME_PRICE : COSMETIC_PRICE[kind]));
 const ofKind = (kind, names) => Object.fromEntries(names.map((n) => [`${kind}-${n}`, kind]));
 /** What can be bought; how each looks is the client's (a colour, an emoji, a frame style). */
 const COSMETIC_IDS = {
     ...ofKind('color', ['gold', 'cyan', 'pink', 'green', 'violet']),
     ...ofKind('badge', ['flame', 'star', 'diamond', 'crown', 'rocket', 'alien', 'robot', 'unicorn',
-        'ghost', 'dragon', 'lightning', 'mic', 'clapper', 'headphones', 'pizza', 'octopus']),
+        'ghost', 'dragon', 'lightning', 'mic', 'clapper', 'headphones', 'pizza', 'octopus',
+        'cat', 'dog', 'fox', 'panda', 'penguin', 'frog', 'owl', 'sloth', 'koala', 'hamster',
+        'burger', 'fries', 'hotdog', 'taco', 'donut', 'popcorn']),
     ...ofKind('frame', ['gold', 'silver', 'ruby', 'emerald', 'neon', 'neonpink', 'rainbow', 'fire',
-        'ice', 'dashed', 'dotted', 'threespeak']),
+        'ice', 'dashed', 'dotted', 'threespeak', ...ANIMATED_FRAMES.map((n) => `anim-${n}`)]),
 };
 function cosmeticsCatalog() {
-    return Object.fromEntries(Object.entries(COSMETIC_IDS).map(([id, kind]) => [id, { kind, price: shopNumber(...COSMETIC_PRICE[kind]) }]));
+    return Object.fromEntries(Object.entries(COSMETIC_IDS).map(([id, kind]) => [id, { kind, price: cosmeticPrice(id, kind) }]));
 }
 
 /** What `user` owns (bought or given). */
@@ -125,7 +131,7 @@ registerShopItem({
         if ((await ownedCosmetics(to)).includes(id)) {
             throw new ShopError(409, 'owned', to === user ? 'You already have it.' : `@${to} already has it.`);
         }
-        return { price: shopNumber(...COSMETIC_PRICE[kind]), ref: shopRef('cosmetic', to === user ? id : `${id}:${to}`), target: to, data: { id, kind } };
+        return { price: cosmeticPrice(id, kind), ref: shopRef('cosmetic', to === user ? id : `${id}:${to}`), target: to, data: { id, kind } };
     },
     async fulfil(order) { return { id: order.data.id, to: order.target }; },
 });

@@ -77,6 +77,10 @@ describe('GET /points/shop', () => {
     expect(res.body.items.spotlight).toMatchObject({ enabled: true, min: 20000, step: 1000 });
     expect(res.body.items.adcredit).toBeUndefined();
     expect(res.body.cosmetics['color-gold']).toEqual({ kind: 'color', price: 2000 });
+    expect(res.body.cosmetics['badge-taco']).toEqual({ kind: 'badge', price: 3000 });
+    expect(res.body.cosmetics['frame-gold']).toEqual({ kind: 'frame', price: 4000 });
+    expect(res.body.cosmetics['frame-anim-disco']).toEqual({ kind: 'frame', price: 5000 });
+    expect(Object.keys(res.body.cosmetics).some((id) => id.startsWith('theme-'))).toBe(false);
     expect(res.body.stickers.fire).toBe('🔥');
     expect(res.body.supporterMin).toBe(10000);
   });
@@ -353,7 +357,7 @@ describe('account items', () => {
     core.state.hiveDown = true;
     expect((await shop('cosmetic', { id: 'frame-gold', to: 'carol' })).status).toBe(503);
     core.state.hiveDown = false;
-    expect(bal('fan')).toBe(100000 - 2000 - 5000);
+    expect(bal('fan')).toBe(100000 - 2000 - 4000);
 
     expect((await send('put', '/points/cosmetics', 'fan', { frame: 'frame-neon' })).status).toBe(400);
     const worn = await send('put', '/points/cosmetics', 'fan', { color: 'color-gold' });
@@ -363,6 +367,10 @@ describe('account items', () => {
     expect(pub.headers['cache-control']).toBe('public, max-age=60');
     const off = await send('put', '/points/cosmetics', 'fan', { color: null });
     expect(off.body.equipped).toEqual({});
+    // An animated frame costs more than a plain one, and wears in the same slot.
+    expect((await shop('cosmetic', { id: 'frame-anim-pulse' })).status).toBe(201);
+    expect(bal('fan')).toBe(100000 - 2000 - 4000 - 5000);
+    expect((await send('put', '/points/cosmetics', 'fan', { frame: 'frame-anim-pulse' })).body.equipped).toEqual({ frame: 'frame-anim-pulse' });
     expect((await get('/users/A!/cosmetics')).status).toBe(400);
   });
 
