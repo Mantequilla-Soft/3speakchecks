@@ -35,7 +35,7 @@
  *   SHARE_BOUNTY_ACCOUNT            default AD_PAYOUT_SOURCE, then AD_PAYMENT_ACCOUNT
  *   SHARE_BOUNTY_ACTIVE_KEY         default AD_PAYOUT_ACTIVE_KEY when the account is
  *                                   the ad payout account
- *   SHARE_BOUNTY_MIN_HBD            default 2
+ *   SHARE_BOUNTY_MIN_HBD            default 1
  *   SHARE_BOUNTY_DAYS               default 7
  *   SHARE_BOUNTY_FEE_PCT            default 10
  *   SHARE_BOUNTY_MIN_PAYOUT         default 0.005 (one view pays)
@@ -58,7 +58,7 @@ const ACTIVE_KEY = (process.env.SHARE_BOUNTY_ACTIVE_KEY
 const CONFIG = {
   enabled: String(process.env.SHARE_BOUNTIES_ENABLED || '').toLowerCase() === 'true',
   account: ACCOUNT,
-  minHbd: Math.max(0.001, num(process.env.SHARE_BOUNTY_MIN_HBD, 2)),
+  minHbd: Math.max(0.001, num(process.env.SHARE_BOUNTY_MIN_HBD, 1)),
   days: Math.max(1, num(process.env.SHARE_BOUNTY_DAYS, 7)),
   feePct: Math.min(90, Math.max(0, num(process.env.SHARE_BOUNTY_FEE_PCT, 10))),
   minPayout: Math.max(0.001, num(process.env.SHARE_BOUNTY_MIN_PAYOUT, 0.005)),

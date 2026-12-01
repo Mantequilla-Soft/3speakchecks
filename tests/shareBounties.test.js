@@ -115,7 +115,7 @@ describe('funding', () => {
       [transfer({ amount: '5.000 HIVE' }), 'only_hbd', 'HIVE'],
       [transfer({ from: 'mallory' }), 'not_the_creator', 'HBD'],
       [transfer({ memo: 'share-bounty @badadib/nothing-here' }), 'no_such_video', 'HBD'],
-      [transfer({ amount: '1.000 HBD' }), 'below_the_minimum', 'HBD'],
+      [transfer({ amount: '0.500 HBD' }), 'below_the_minimum', 'HBD'],
     ];
     for (const [t, reason, symbol] of cases) {
       expect(await sb.creditTransfer(db(), t)).toBe('returned');
@@ -365,7 +365,7 @@ describe('routes', () => {
     await liveBounty();
     await db().collection(sb.VIEWS).insertMany([shareView({ at: new Date() }), shareView({ at: new Date(), signed: true })]);
     const r = await request(app).get('/share-bounties').expect(200);
-    expect(r.body).toMatchObject({ success: true, enabled: true, account: 'threespeakfund', minHbd: 2, days: 7, feePct: 10 });
+    expect(r.body).toMatchObject({ success: true, enabled: true, account: 'threespeakfund', minHbd: 1, days: 7, feePct: 10 });
     expect(r.body.bounties).toEqual([expect.objectContaining({
       author: 'badadib', permlink: 'my-post', title: 'My post', thumbnail: 'https://img/x.jpg', short: false, funded: 2, status: 'active', views: 2, sharers: 1,
     })]);
@@ -379,7 +379,7 @@ describe('routes', () => {
 
   it('one video: the memo to fund it, and its bounty with the top sharers', async () => {
     let r = await request(app).get('/share-bounties/video/badadib/my-post').expect(200);
-    expect(r.body).toMatchObject({ memo: 'share-bounty @badadib/my-post', bounty: null, minHbd: 2 });
+    expect(r.body).toMatchObject({ memo: 'share-bounty @badadib/my-post', bounty: null, minHbd: 1 });
     await liveBounty();
     await db().collection(sb.VIEWS).insertOne(shareView({ at: new Date() }));
     r = await request(app).get('/share-bounties/video/BadAdib/My-Post').expect(200);
