@@ -18,7 +18,7 @@
  *   GET  /points/stream-extra               { extraMs } bought for today's streams
  *   GET  /points/audio-grants               { grants } your longer audio uploads
  *   GET  /users/:account/cosmetics          { owned, equipped, stickers } (public, cached 60 s)
- *   PUT  /points/cosmetics                  { color?, badge?, frame?, theme? } (user + ban, 30/min)
+ *   PUT  /points/cosmetics                  { color?, badge?, frame? } (user + ban, 30/min)
  *   GET  /channels/:owner/supporters        ?month=YYYY-MM (public, cached 60 s)
  *   GET  /points/supporters                 ?month=YYYY-MM (public, cached 300 s)
  *   GET  /points/requests                   ?role=from|creator

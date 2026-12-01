@@ -1,7 +1,7 @@
 /**
  * The points shop's account items (ported from hangouts lib/shopAccount.ts;
  * services/points/shop.js buys them):
- *   cosmetic      a chat name colour, a badge, an avatar frame or a profile theme,
+ *   cosmetic      a chat name colour, a badge or an avatar frame,
  *                 for yourself or as a gift
  *   proday        a day of 3Speak Pro, for yourself or as a gift
  *   audiolong     one audio upload 20 minutes past the free cap
@@ -58,16 +58,20 @@ function setAccountShopStores(next) { stores = next; }
 
 // ── cosmetics ─────────────────────────────────────────────────────────────
 
-const COSMETIC_KINDS = ['color', 'badge', 'frame', 'theme'];
+// Profile themes were dropped (owner 2026-12-01: the profile has the banner
+// image); nobody had bought one.
+const COSMETIC_KINDS = ['color', 'badge', 'frame'];
 const COSMETIC_PRICE = {
-    color: ['COLOR', 2000], badge: ['BADGE', 3000], frame: ['FRAME', 5000], theme: ['THEME', 10000],
+    color: ['COLOR', 2000], badge: ['BADGE', 3000], frame: ['FRAME', 5000],
 };
+const ofKind = (kind, names) => Object.fromEntries(names.map((n) => [`${kind}-${n}`, kind]));
 /** What can be bought; how each looks is the client's (a colour, an emoji, a frame style). */
 const COSMETIC_IDS = {
-    'color-gold': 'color', 'color-cyan': 'color', 'color-pink': 'color', 'color-green': 'color', 'color-violet': 'color',
-    'badge-flame': 'badge', 'badge-star': 'badge', 'badge-diamond': 'badge', 'badge-crown': 'badge',
-    'frame-gold': 'frame', 'frame-neon': 'frame', 'frame-rainbow': 'frame',
-    'theme-midnight': 'theme', 'theme-sunset': 'theme', 'theme-forest': 'theme',
+    ...ofKind('color', ['gold', 'cyan', 'pink', 'green', 'violet']),
+    ...ofKind('badge', ['flame', 'star', 'diamond', 'crown', 'rocket', 'alien', 'robot', 'unicorn',
+        'ghost', 'dragon', 'lightning', 'mic', 'clapper', 'headphones', 'pizza', 'octopus']),
+    ...ofKind('frame', ['gold', 'silver', 'ruby', 'emerald', 'neon', 'neonpink', 'rainbow', 'fire',
+        'ice', 'dashed', 'dotted', 'threespeak']),
 };
 function cosmeticsCatalog() {
     return Object.fromEntries(Object.entries(COSMETIC_IDS).map(([id, kind]) => [id, { kind, price: shopNumber(...COSMETIC_PRICE[kind]) }]));
