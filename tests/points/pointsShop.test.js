@@ -369,8 +369,14 @@ describe('account items', () => {
     // A gift is owned, never worn for them: the receiver picks it.
     expect(pub.body.equipped).toEqual({});
     expect(pub.headers['cache-control']).toBe('public, max-age=60');
+    // The whole site's roster lists what each one wears, at once after a change.
+    const roster = await get('/points/cosmetics/worn').expect(200);
+    expect(roster.body.worn.fan).toEqual({ color: 'color-gold' });
+    expect(roster.body.worn.bob).toBeUndefined();
+    expect(roster.headers['cache-control']).toBe('public, max-age=60');
     const off = await send('put', '/points/cosmetics', 'fan', { color: null });
     expect(off.body.equipped).toEqual({});
+    expect((await get('/points/cosmetics/worn')).body.worn.fan).toBeUndefined();
     // An animated frame costs more than a plain one, and wears in the same slot.
     expect((await shop('cosmetic', { id: 'frame-anim-pulse' })).status).toBe(201);
     expect(bal('fan')).toBe(100000 - 2000 - 4000 - 5000);

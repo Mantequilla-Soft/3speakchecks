@@ -102,6 +102,41 @@ async function cosmeticsOf(user) {
     return { owned, equipped, stickers };
 }
 
+/**
+ * Public: everyone who wears something (GET /points/cosmetics/worn), as
+ * { <user>: { color?, badge?, frame? } }, only what each one owns. One read for
+ * the whole site (the badge on every avatar, like the Pro roster), kept a minute.
+ */
+let wornCache = null;
+const WORN_TTL_MS = 60 * 1000;
+async function wornRoster(now = Date.now()) {
+    if (wornCache && now - wornCache.at < WORN_TTL_MS) return wornCache.worn;
+    const [docs, orders] = await Promise.all([
+        accountShopStores().equipped.find({}, { limit: 20000 }),
+        shopStores().orders.find({ item: 'cosmetic', status: 'done' }, { limit: 50000 }),
+    ]);
+    const owned = new Map();
+    for (const o of orders) {
+        const u = String(o.target || '').toLowerCase();
+        if (!owned.has(u)) owned.set(u, new Set());
+        owned.get(u).add(String(o.data && o.data.id));
+    }
+    const worn = {};
+    for (const d of docs) {
+        const has = owned.get(String(d.user));
+        if (!has) continue;
+        const look = {};
+        for (const [k, id] of Object.entries(d.equipped || {})) {
+            if (COSMETIC_KINDS.includes(k) && COSMETIC_IDS[id] === k && has.has(id)) look[k] = id;
+        }
+        if (Object.keys(look).length) worn[d.user] = look;
+    }
+    wornCache = { at: now, worn };
+    return worn;
+}
+/** Forget the roster (a wear just changed it). */
+function forgetWornRoster() { wornCache = null; }
+
 /** Wear (or take off, null) one per kind; only what the user owns. */
 async function equipCosmetics(user, input) {
     const u = String(user).toLowerCase();
@@ -119,6 +154,7 @@ async function equipCosmetics(user, input) {
     await accountShopStores().equipped.update({ user: u }, {
         $set: { ...set, updatedAt: Date.now() }, ...(Object.keys(unset).length ? { $unset: unset } : {}),
     }, { upsert: true });
+    forgetWornRoster();
     return cosmeticsOf(u);
 }
 
@@ -417,7 +453,7 @@ registerShopItem({
 });
 
 module.exports = {
-    COSMETIC_IDS, cosmeticsCatalog, ownedCosmetics, cosmeticsOf, equipCosmetics,
+    COSMETIC_IDS, cosmeticsCatalog, ownedCosmetics, cosmeticsOf, equipCosmetics, wornRoster, forgetWornRoster,
     memoryAccountShopStores, accountShopStores, setAccountShopStores,
     PRO_PASS_HOURS, AUDIO_EXTRA_SECONDS, AUDIO_GRANT_DAYS, AUDIO_GRANTS_OPEN_MAX, audioGrants,
     FREEZE_LOOKBACK_DAYS, FREEZES_PER_MONTH, frozenLoginDays, freezesThisMonth, missedDays,
