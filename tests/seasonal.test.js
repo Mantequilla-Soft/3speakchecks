@@ -223,13 +223,27 @@ describe('query helpers', () => {
     expect(inSeasonKeys(D('2026-12-12'))).toContain('christmas');
   });
 
-  test('seasonalMatch produces a spreadable $nin fragment', () => {
-    const m = seasonalMatch();
-    // Uses $nin (not $ne) because most pool entries have no `seasonal` field at
-    // all and every one of them must still match.
-    if (Object.keys(m).length) {
-      expect(m.seasonal.$nin).toEqual(expect.arrayContaining(['christmas']));
-    }
+  // seasonalMatch() reads "today", so these pin it with SEASONAL_NOW. Unpinned, the
+  // July expectation broke the suite every December (found 2026-12-01).
+  describe('seasonalMatch', () => {
+    const saved = process.env.SEASONAL_NOW;
+    afterEach(() => {
+      if (saved === undefined) delete process.env.SEASONAL_NOW;
+      else process.env.SEASONAL_NOW = saved;
+    });
+
+    test('produces a spreadable $nin fragment', () => {
+      process.env.SEASONAL_NOW = '2026-07-20T12:00:00Z';
+      const m = seasonalMatch();
+      // Uses $nin (not $ne) because most pool entries have no `seasonal` field at
+      // all and every one of them must still match.
+      expect(m.seasonal.$nin).toEqual(expect.arrayContaining(['christmas', 'halloween']));
+    });
+
+    test('leaves a holiday in season out of the $nin list', () => {
+      process.env.SEASONAL_NOW = '2026-12-12T12:00:00Z';
+      expect(seasonalMatch().seasonal.$nin).not.toContain('christmas');
+    });
   });
 
   test('isOutOfSeason withholds a Christmas video in July, keeps it in December', () => {
