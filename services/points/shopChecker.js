@@ -113,7 +113,8 @@ function checkerItem(spec) {
 
 checkerItem({
     id: 'publishslot',
-    price: () => shopNumber('PUBLISHSLOT', 25000),
+    // Cheaper than a Pro day pass (20,000), which publishes more (owner 2026-12-01).
+    price: () => shopNumber('PUBLISHSLOT', 10000),
     fields(_user, input) {
         const kind = input.kind === 'short' ? 'short' : input.kind === 'video' ? 'video' : '';
         if (!kind) throw new ShopError(400, 'invalid', 'A video or a Short?');

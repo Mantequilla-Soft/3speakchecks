@@ -73,7 +73,7 @@ describe('GET /points/shop', () => {
     expect(res.headers['cache-control']).toBe('public, max-age=300');
     expect(res.body.items.highlight).toMatchObject({ enabled: true, price: 500 });
     expect(res.body.items.proday).toMatchObject({ enabled: true, price: 20000 });
-    expect(res.body.items.publishslot).toMatchObject({ enabled: true, price: 25000 });
+    expect(res.body.items.publishslot).toMatchObject({ enabled: true, price: 10000 });
     expect(res.body.items.spotlight).toMatchObject({ enabled: true, min: 20000, step: 1000 });
     expect(res.body.items.adcredit).toBeUndefined();
     expect(res.body.cosmetics['color-gold']).toEqual({ kind: 'color', price: 2000 });
@@ -524,7 +524,7 @@ describe('checker items (in process)', () => {
     expect(res.body.order).toMatchObject({ status: 'done', result: { ok: true, kind: 'short' } });
     const grant = await db().collection('publish_slot_grants').findOne();
     expect(grant).toMatchObject({ owner: 'fan', kind: 'short', spendId: res.body.order.id });
-    expect(bal('fan')).toBe(75000);
+    expect(bal('fan')).toBe(90000);
     expect((await shop('publishslot', { kind: 'reel' })).status).toBe(400);
   });
 
