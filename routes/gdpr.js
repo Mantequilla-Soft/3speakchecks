@@ -48,6 +48,7 @@ const DATA_SCOPE = [
   { key: 'viewer-tags', label: 'Viewer tags', detail: 'Topic labels you applied to videos when voting.', onChain: true },
   { key: 'watch_history', label: 'Watch history', detail: 'Which videos you watched and where you stopped, if you left watch history enabled, and the short-lived playback sessions while you were signed in.', onChain: false },
   { key: 'rewards', label: 'Viewer and listener rewards', detail: 'Whether you turned on viewer or listener rewards, and the watching and listening tied to your name because you did.', onChain: false },
+  { key: 'share_earn', label: 'Share & earn', detail: 'The views counted for the share links you sent out. Who watched is never stored with them.', onChain: false },
   { key: 'user-filters', label: 'Feed preferences', detail: 'Creators, videos and Snaps you hid, and your selected interests.', onChain: false },
   { key: 'recommendations', label: 'Recommendation profile', detail: 'The topics and creators your feeds learned you like from what you watched.', onChain: false },
   { key: 'announcement_replies', label: 'Announcement replies', detail: 'What you wrote back to an announcement popup on 3Speak.', onChain: false },
@@ -66,7 +67,7 @@ const DATA_SCOPE = [
   { key: 'memberships', label: 'Channel memberships', detail: 'Channels you are a member of and since when, and paid playlists and single videos you bought. For your own channel: your membership settings, paid playlists and one-time video prices. The payments themselves are public on Magi.', onChain: true },
   { key: 'points', label: '3Speak Points', detail: 'Your points balance and history, what you bought with points (shop orders, gifts you were given, memberships, playlists and videos paid with points, and what creators earned from their members), the cosmetics you wear, your monthly support totals and streak freezes, bounties you started, points earned in a live stream or a live boost or stake still on its way (kept a few days at most), and the watching and listening counted for points if you turned rewards on. The balance, its history, purchases and payments are kept as records of value, and are included in your export.', onChain: false },
   { key: 'subscriptions', label: 'Pro and account standing', detail: 'Your 3Speak Pro status, upload limits and account standing. Kept after a deletion request so a limited account cannot simply start over, and included in your export. Pro payments themselves are on Hive.', onChain: true },
-  { key: 'payments', label: 'Payments and payouts', detail: 'Payouts we sent you, tips, boosts and promotions you paid for, and advertiser records. Kept as accounting records, and included in your export.', onChain: true },
+  { key: 'payments', label: 'Payments and payouts', detail: 'Payouts we sent you, tips, boosts, promotions and share bounties you paid for, and advertiser records. Kept as accounting records, and included in your export.', onChain: true },
 ];
 
 // GET /gdpr-request/scope — what we hold. Drives the explainer in the settings UI.

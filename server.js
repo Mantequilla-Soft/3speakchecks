@@ -156,6 +156,7 @@ app.use('/', require('./routes/derived'));    // "Made from this": clips, audiog
 app.use('/', require('./routes/creatorEarnings')); // creator earnings per day and source; same ordering rule
 app.use('/', require('./routes/curation'));    // GET /curation/:user, the curator page; same ordering rule
 app.use('/', require('./routes/boosts'));      // GET /boosts/:author/:permlink, a post's boost wall; same ordering rule
+app.use('/', require('./routes/shareBounties')); // Share & earn: funded videos, sharer stats, funding claim; same ordering rule
 app.use('/', require('./routes/shortsChallenges')); // weekly Shorts challenge + team review (admin); same ordering rule
 app.use('/', require('./routes/publishQuota')); // GET /publish-quota/:owner, the daily publish limit; same ordering rule
 app.use('/', require('./routes/pointsGrant')); // PUT /points/grant (+ /check), the points shop items; same ordering rule
@@ -557,6 +558,10 @@ async function startServer() {
     } else {
         console.log('Ad inventory forecast disabled (AD_INVENTORY_ENABLED=false)');
     }
+
+    // Share & earn: funding scan, settlement after each bounty's window, payouts.
+    // Moves money, so background-jobs instance only. Self-gated on SHARE_BOUNTIES_ENABLED.
+    require('./services/shareBounties').schedule();
 
     // Ad payments: credit unpaid bookings whose transfer has landed, without waiting
     // for the advertiser to press "I have sent it". Main thread on purpose: claims

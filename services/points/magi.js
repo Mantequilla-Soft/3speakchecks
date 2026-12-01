@@ -18,7 +18,7 @@ const { PrivateKey } = require('@hiveio/dhive');
 const { env } = require('./config');
 const { hiveClient } = require('./hive');
 
-const DEFAULT_GRAPHQL = 'https://vsc.techcoderx.com/api/v1/graphql,https://vsc.atexoras.com:2087/api/v1/graphql';
+const DEFAULT_GRAPHQL = 'https://magi.milohpr.com/api/v1/graphql,https://vsc.atexoras.com:2087/api/v1/graphql';
 
 const MISSING_AUTHORITY_RE = /missing required posting authority/i;
 
