@@ -80,6 +80,8 @@ describe('GET /points/shop', () => {
     expect(res.body.cosmetics['badge-taco']).toEqual({ kind: 'badge', price: 3000 });
     expect(res.body.cosmetics['frame-gold']).toEqual({ kind: 'frame', price: 4000 });
     expect(res.body.cosmetics['frame-anim-disco']).toEqual({ kind: 'frame', price: 5000 });
+    expect(res.body.cosmetics['frame-anim-tvoff']).toEqual({ kind: 'frame', price: 5000 });
+    expect(res.body.cosmetics['frame-anim-onair']).toBeUndefined();
     expect(Object.keys(res.body.cosmetics).some((id) => id.startsWith('theme-'))).toBe(false);
     expect(res.body.stickers.fire).toBe('🔥');
     expect(res.body.supporterMin).toBe(10000);
@@ -364,6 +366,8 @@ describe('account items', () => {
     expect(worn.body).toMatchObject({ owned: ['color-gold'], equipped: { color: 'color-gold' } });
     const pub = await get('/users/bob/cosmetics').expect(200);
     expect(pub.body.owned).toEqual(['frame-neon']);
+    // A gift is owned, never worn for them: the receiver picks it.
+    expect(pub.body.equipped).toEqual({});
     expect(pub.headers['cache-control']).toBe('public, max-age=60');
     const off = await send('put', '/points/cosmetics', 'fan', { color: null });
     expect(off.body.equipped).toEqual({});

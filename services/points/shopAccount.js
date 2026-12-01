@@ -66,7 +66,9 @@ const COSMETIC_PRICE = {
 };
 // Animated frames wear in the same slot as the others but cost more (owner 2026-12-01).
 const ANIMATED_FRAME_PRICE = ['FRAME_ANIMATED', 5000];
-const ANIMATED_FRAMES = ['pulse', 'sonar', 'glow', 'heartbeat', 'disco', 'onair', 'flicker', 'beat'];
+// The last five take over the picture for a moment (the site draws them).
+const ANIMATED_FRAMES = ['pulse', 'sonar', 'glow', 'heartbeat', 'disco', 'flicker', 'beat',
+    'flames', 'glitch', 'scanlines', 'static', 'tvoff'];
 const cosmeticPrice = (id, kind) => shopNumber(...(kind === 'frame' && id.startsWith('frame-anim-') ? ANIMATED_FRAME_PRICE : COSMETIC_PRICE[kind]));
 const ofKind = (kind, names) => Object.fromEntries(names.map((n) => [`${kind}-${n}`, kind]));
 /** What can be bought; how each looks is the client's (a colour, an emoji, a frame style). */
