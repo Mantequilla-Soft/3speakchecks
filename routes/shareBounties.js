@@ -5,16 +5,27 @@
  *   GET  /share-bounties/video/:author/:permlink one video: its running bounty and the memo that funds it
  *   GET  /share-bounties/sharer/:name            what one sharer has running and has been paid
  *   POST /share-bounties/claim { author, permlink }  look for a funding transfer now
+ *   GET  /share-bounties/prefs/:account          the creator's setting: { acceptOthers }
+ *   POST /share-bounties/prefs { user, signature, timestamp, acceptOthers }
+ *   POST /share-bounties/end   { user, signature, timestamp, permlink }
+ *        the creator ends a pool someone else funded on their video (settles as usual)
  *
- * Everything here is read-only except the claim, which only runs the same on-chain
- * scan the timer runs: it can find a transfer sooner, never invent one. Figures for
- * a running bounty are estimates from the views counted so far; the settlement
- * after the window closes uses the same split.
+ * The two POSTs that change something take the session vouch (utils/progressVouch.js,
+ * the same proof a collab invite answer takes): they only ever act on the signed-in
+ * account's own videos and never move money anywhere the rules would not send it.
+ * The claim only runs the same on-chain scan the timer runs: it can find a transfer
+ * sooner, never invent one. Figures for a running bounty are estimates from the
+ * views counted so far; the settlement after the window closes uses the same split.
+ *
+ * Every bounty carries `funders`: [{ name, amount }], biggest first. Funders are
+ * public (their transfers are on chain anyway) and earn nothing from their pool.
+ * The creator is told in the bell when someone else funds their video (fundingSource).
  */
 const express = require('express');
 const rateLimit = require('express-rate-limit');
 const { getDb } = require('../utils/db');
 const { isHiddenSync } = require('../utils/hiddenCreators');
+const { proveProgressUser } = require('../utils/progressVouch');
 const sb = require('../services/shareBounties');
 
 const router = express.Router();
@@ -39,6 +50,15 @@ const claimLimiter = rateLimit({
   message: { success: false, error: 'Too many requests' },
 });
 
+// The creator's own switches (setting, end a pool): a person clicking, never a loop.
+const writeLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 30,
+  standardHeaders: false,
+  legacyHeaders: false,
+  message: { success: false, error: 'Too many requests' },
+});
+
 const terms = () => ({
   enabled: sb.CONFIG.enabled,
   account: sb.CONFIG.account,
@@ -48,7 +68,9 @@ const terms = () => ({
 });
 
 /** A running bounty as the app shows it, with the estimate from views so far. */
-async function view(db, b, { sharer } = {}) {
+async function view(db, b, { sharer, funders } = {}) {
+  const list = funders || (await sb.contributions(db, [b._id])).get(String(b._id))
+    || sb.fundersOf(b).map((name) => ({ name, amount: null }));
   const t = await sb.tally(db, b);
   const p = sb.plan(b.funded, t.sharers);
   const out = {
@@ -59,6 +81,8 @@ async function view(db, b, { sharer } = {}) {
     thumbnail: b.thumbnail || '',
     short: !!b.short,
     funded: b.funded,
+    funders: list,
+    endedEarly: !!b.endedEarly,
     startsAt: b.startsAt,
     endsAt: b.endsAt,
     status: b.status,
@@ -88,8 +112,9 @@ router.get('/share-bounties', limiter, async (req, res) => {
         .find({ status: 'active', endsAt: { $gt: new Date() } })
         .sort({ funded: -1 }).limit(200).toArray();
       const visible = rows.filter((b) => !isHiddenSync(b.author));
+      const funders = await sb.contributions(db, visible.map((b) => b._id));
       const bounties = [];
-      for (const b of visible) bounties.push((await view(db, b)).out);
+      for (const b of visible) bounties.push((await view(db, b, { funders: funders.get(String(b._id)) })).out);
       bounties.sort((a, b) => b.estRemaining - a.estRemaining || new Date(a.endsAt) - new Date(b.endsAt));
       listCache = { at: Date.now(), body: bounties };
     }
@@ -106,8 +131,14 @@ router.get('/share-bounties/video/:author/:permlink', limiter, async (req, res) 
   if (!ACCOUNT_RE.test(author) || !PERMLINK_RE.test(permlink)) return res.status(400).json({ success: false, error: 'Invalid author/permlink' });
   try {
     const base = { success: true, ...terms(), memo: sb.memoFor(author, permlink) };
-    if (!sb.CONFIG.enabled) return res.json({ ...base, bounty: null });
+    if (!sb.CONFIG.enabled) return res.json({ ...base, acceptsOthers: false, bounty: null });
     const db = getDb();
+    // Whether someone other than the creator may fund it (their setting, and nobody
+    // funds a creator or post that may not earn). The app hides the button when not.
+    const video = await sb.resolveVideo(db, author, permlink);
+    const refused = video ? await sb.othersRefusedFor(db, author, video) : 'no_such_video';
+    base.acceptsOthers = !refused;
+    if (refused) base.othersRefused = refused;
     const b = await db.collection(sb.BOUNTIES).findOne({ author, permlink, status: 'active' });
     if (!b || isHiddenSync(author)) return res.json({ ...base, bounty: null });
     const { out, tally } = await view(db, b);
@@ -189,6 +220,84 @@ router.post('/share-bounties/claim', claimLimiter, async (req, res) => {
   }
 });
 
+router.get('/share-bounties/prefs/:account', limiter, async (req, res) => {
+  const account = String(req.params.account || '').toLowerCase().replace(/^@/, '');
+  if (!ACCOUNT_RE.test(account)) return res.status(400).json({ success: false, error: 'Invalid account' });
+  try {
+    return res.json({ success: true, account, ...(await sb.getPrefs(getDb(), account)) });
+  } catch (err) {
+    console.error('GET /share-bounties/prefs error:', err.message);
+    return res.status(500).json({ success: false, error: 'internal' });
+  }
+});
+
+router.post('/share-bounties/prefs', writeLimiter, async (req, res) => {
+  const b = req.body || {};
+  const user = await proveProgressUser(b);
+  if (!user) return res.status(401).json({ success: false, error: 'Invalid signature' });
+  if (typeof b.acceptOthers !== 'boolean') return res.status(400).json({ success: false, error: 'acceptOthers must be true or false' });
+  try {
+    const prefs = await sb.setPrefs(getDb(), user, { acceptOthers: b.acceptOthers });
+    return res.json({ success: true, account: user, ...prefs });
+  } catch (err) {
+    console.error('POST /share-bounties/prefs error:', err.message);
+    return res.status(500).json({ success: false, error: 'internal' });
+  }
+});
+
+router.post('/share-bounties/end', writeLimiter, async (req, res) => {
+  const b = req.body || {};
+  const user = await proveProgressUser(b);
+  if (!user) return res.status(401).json({ success: false, error: 'Invalid signature' });
+  const permlink = String(b.permlink || '').toLowerCase();
+  if (!PERMLINK_RE.test(permlink)) return res.status(400).json({ success: false, error: 'Invalid permlink' });
+  if (!sb.CONFIG.enabled) return res.status(503).json({ success: false, error: 'Share & earn is not open yet' });
+  try {
+    const db = getDb();
+    const r = await sb.endEarly(db, { author: user, permlink, by: user });
+    if (!r.ok) return res.status(r.error === 'no_running_pool' ? 404 : 409).json({ success: false, error: r.error });
+    listCache = { at: 0, body: null };
+    return res.json({ success: true, bounty: (await view(db, r.bounty)).out });
+  } catch (err) {
+    console.error('POST /share-bounties/end error:', err.message);
+    return res.status(500).json({ success: false, error: 'internal' });
+  }
+});
+
+/**
+ * The bell: someone else funded a pool on one of your videos (14 days back). Read
+ * from the credited funding rows, so there is nothing extra to store or expire.
+ */
+const FUNDED_FEED_DAYS = 14;
+async function fundingSource({ user, now = Date.now() }) {
+  if (!sb.CONFIG.enabled) return [];
+  const db = getDb();
+  const rows = await db.collection(sb.FUNDINGS).find({
+    author: user, status: 'credited', from: { $ne: user }, at: { $gte: new Date(now - FUNDED_FEED_DAYS * 86400000) },
+  }).sort({ at: -1 }).limit(20).toArray();
+  if (!rows.length) return [];
+  const meta = new Map((await db.collection(sb.BOUNTIES).find(
+    { _id: { $in: rows.map((r) => r.bountyId) } }, { projection: { title: 1, thumbnail: 1 } },
+  ).toArray()).map((x) => [String(x._id), x]));
+  return rows.map((r) => {
+    const m = meta.get(String(r.bountyId)) || {};
+    return {
+      id: `share-funded:${r._id}`,
+      type: 'share_funded',
+      actor: r.from,
+      title: m.title || r.permlink,
+      url: `/watch?v=${r.author}/${r.permlink}`,
+      thumbnail: m.thumbnail || null,
+      at: new Date(r.at).toISOString(),
+      author: r.author,
+      permlink: r.permlink,
+      amount: r.amount,
+    };
+  });
+}
+require('./notify').addSource(fundingSource);
+
 router._test = { reset() { listCache = { at: 0, body: null }; lastClaimAt = 0; } };
 
 module.exports = router;
+module.exports.fundingSource = fundingSource;

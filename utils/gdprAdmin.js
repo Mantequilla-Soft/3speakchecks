@@ -105,6 +105,8 @@ const OWNED = [
   { coll: 'stream_clip_notices', field: 'user', scope: 'streams' },
   // Channel settings: ad choices, donation addresses, API keys, page layouts.
   { coll: 'ad_creator_prefs', field: '_id', scope: 'creator_settings' },
+  // Share & earn: whether other people may fund pools on your videos.
+  { coll: 'share_bounty_prefs', field: '_id', scope: 'creator_settings' },
   { coll: 'ad_video_optouts', field: 'owner', scope: 'creator_settings' },
   { coll: 'ad_audio_choices', field: 'owner', scope: 'creator_settings' },
   { coll: 'donations', field: 'username', scope: 'creator_settings' },
@@ -172,9 +174,11 @@ const OWNED = [
 const EXPORT_ONLY = [
   // Payments, payouts, tips, boosts, promotions and advertiser contracts.
   { coll: 'ad_payouts', field: 'account', scope: 'payments' },
-  // Share & earn bounties a creator funded, the transfers that funded them and
-  // the rewards and refunds they paid out.
+  // Share & earn pools someone opened or put money into, the transfers that funded
+  // them and the rewards and refunds they paid out.
   { coll: 'share_bounties', field: 'funder', scope: 'payments' },
+  // Every account that put money into a pool (anyone may fund any video).
+  { coll: 'share_bounties', field: 'funders', scope: 'payments' },
   { coll: 'share_bounty_fundings', field: 'from', scope: 'payments' },
   { coll: 'share_bounty_payouts', field: 'to', scope: 'payments' },
   { coll: 'supports', field: 'tipper', scope: 'payments' },

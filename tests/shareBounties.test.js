@@ -8,12 +8,18 @@ process.env.SHARE_BOUNTY_ACCOUNT = 'threespeakfund';
 
 jest.mock('../utils/hive', () => ({ transfersSince: jest.fn(async () => []), hiveRpcBatch: jest.fn(), historySince: jest.fn() }));
 jest.mock('../utils/hiddenCreators', () => ({ isHiddenSync: jest.fn(() => false), hiddenListSync: jest.fn(() => []) }));
+jest.mock('../utils/rewardRefusal', () => ({ creatorRewardBlocked: jest.fn(async () => false), contentDeclinesRewards: jest.fn(async () => false) }));
+jest.mock('../utils/webPush', () => ({ sendToUser: jest.fn(async () => ({ sent: 1, gone: 0 })) }));
+// The session vouch: 'ok' proves `user`, anything else proves nobody.
+jest.mock('../utils/progressVouch', () => ({ proveProgressUser: jest.fn(async (b) => (b && b.signature === 'ok' ? b.user : null)) }));
 
 const request = require('supertest');
 const testDb = require('./helpers/db');
 const { buildApp } = require('./helpers/app');
 const { transfersSince } = require('../utils/hive');
 const { isHiddenSync } = require('../utils/hiddenCreators');
+const { creatorRewardBlocked, contentDeclinesRewards } = require('../utils/rewardRefusal');
+const push = require('../utils/webPush');
 const sb = require('../services/shareBounties');
 const router = require('../routes/shareBounties');
 
@@ -57,6 +63,9 @@ beforeEach(async () => {
   router._test.reset();
   transfersSince.mockReset().mockResolvedValue([]);
   isHiddenSync.mockReset().mockReturnValue(false);
+  creatorRewardBlocked.mockReset().mockResolvedValue(false);
+  contentDeclinesRewards.mockReset().mockResolvedValue(false);
+  push.sendToUser.mockClear();
   jest.spyOn(console, 'log').mockImplementation(() => {});
   jest.spyOn(console, 'warn').mockImplementation(() => {});
   jest.spyOn(console, 'error').mockImplementation(() => {});
@@ -113,7 +122,6 @@ describe('funding', () => {
   it('what cannot fund anything is sent back, in what was sent', async () => {
     const cases = [
       [transfer({ amount: '5.000 HIVE' }), 'only_hbd', 'HIVE'],
-      [transfer({ from: 'mallory' }), 'not_the_creator', 'HBD'],
       [transfer({ memo: 'share-bounty @badadib/nothing-here' }), 'no_such_video', 'HBD'],
       [transfer({ amount: '0.500 HBD' }), 'below_the_minimum', 'HBD'],
     ];
@@ -149,6 +157,55 @@ describe('funding', () => {
   });
 });
 
+describe('funding by anyone', () => {
+  it('anyone may open or top up a pool on any video; every funder is listed; the creator is told about others', async () => {
+    expect(await sb.creditTransfer(db(), transfer({ from: 'mallory' }))).toBe('opened');
+    expect(push.sendToUser).toHaveBeenCalledTimes(1);
+    const [to, payload] = push.sendToUser.mock.calls[0];
+    expect(to).toBe('badadib');
+    expect(payload).toMatchObject({ title: '@mallory funded Share & earn on your video', url: '/watch?v=badadib/my-post' });
+    expect(payload.body).toBe('2.000 HBD for the people who share "My post"');
+    expect(await sb.creditTransfer(db(), transfer({ amount: '0.500 HBD' }))).toBe('topped_up'); // the creator's own: no buzz
+    expect(await sb.creditTransfer(db(), transfer({ from: 'carol', amount: '1.250 HBD' }))).toBe('topped_up');
+    expect(push.sendToUser).toHaveBeenCalledTimes(2);
+    const b = await db().collection(sb.BOUNTIES).findOne({});
+    expect(b).toMatchObject({ funder: 'mallory', funders: ['mallory', 'badadib', 'carol'], funded: 3.75, fundings: 3 });
+    expect((await sb.contributions(db(), [b._id])).get(String(b._id))).toEqual([
+      { name: 'mallory', amount: 2 }, { name: 'carol', amount: 1.25 }, { name: 'badadib', amount: 0.5 },
+    ]);
+  });
+
+  it('a failing push never undoes the funding', async () => {
+    push.sendToUser.mockRejectedValueOnce(new Error('push down'));
+    expect(await sb.creditTransfer(db(), transfer({ from: 'mallory' }))).toBe('opened');
+    expect(await db().collection(sb.FUNDINGS).findOne({ from: 'mallory' })).toMatchObject({ status: 'credited' });
+  });
+
+  it('the creator can refuse pools from others; blocked, declined or hidden creators get none; their own money always works', async () => {
+    const refusedWith = async (reason) => {
+      const t = transfer({ from: 'mallory' });
+      expect(await sb.creditTransfer(db(), t)).toBe('returned');
+      expect(await db().collection(sb.FUNDINGS).findOne({ _id: t[1].trx_id })).toMatchObject({ status: 'returned', reason });
+      expect((await db().collection(sb.PAYOUTS).findOne({ _id: `return:${t[1].trx_id}` })).memo).toContain(reason.replace(/_/g, ' '));
+    };
+    expect(await sb.getPrefs(db(), 'badadib')).toEqual({ acceptOthers: true });
+    expect(await sb.setPrefs(db(), 'badadib', { acceptOthers: false })).toEqual({ acceptOthers: false });
+    await refusedWith('creator_declined');
+    expect(await sb.creditTransfer(db(), transfer())).toBe('opened');            // the creator's own
+    await refusedWith('creator_declined');                                        // a top-up from others too
+    await sb.setPrefs(db(), 'badadib', { acceptOthers: true });
+    creatorRewardBlocked.mockResolvedValueOnce(true);
+    await refusedWith('not_open_to_pools');
+    contentDeclinesRewards.mockResolvedValueOnce(true);
+    await refusedWith('not_open_to_pools');
+    expect(contentDeclinesRewards).toHaveBeenLastCalledWith({ kind: 'video', owner: 'badadib', permlink: 'asset1' });
+    isHiddenSync.mockReturnValueOnce(true);
+    await refusedWith('not_open_to_pools');
+    expect(await sb.creditTransfer(db(), transfer({ from: 'mallory' }))).toBe('topped_up');
+    expect(push.sendToUser).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('counting views', () => {
   it('each viewer once per video per day, the first sharer keeps them; crawlers and the creator\'s own link do not count', async () => {
     const b = await openBounty();
@@ -174,6 +231,24 @@ describe('counting views', () => {
       { sharer: 'bob', views: 2, signedViews: 1, weight: 2 },
       { sharer: 'alice', views: 1, signedViews: 0, weight: 1 },
     ]);
+  });
+
+  it('nobody who put money into the pool earns from it, even after topping up late', async () => {
+    expect(await sb.creditTransfer(db(), transfer({ from: 'mallory' }))).toBe('opened');
+    const at = (i) => new Date(T0.getTime() + DAY + i);
+    await db().collection(sb.VIEWS).insertMany([
+      shareView({ sharer: 'mallory', at: at(1) }), shareView({ sharer: 'badadib', at: at(2) }),
+      shareView({ sharer: 'alice', at: at(3) }), shareView({ sharer: 'bob', at: at(4) }),
+    ]);
+    const until = new Date(T0.getTime() + 30 * DAY);
+    let b = await db().collection(sb.BOUNTIES).findOne({});
+    expect((await sb.tally(db(), b, { until })).sharers.map((s) => s.sharer)).toEqual(['alice', 'bob']);
+    expect(await sb.creditTransfer(db(), transfer({ from: 'alice', amount: '0.100 HBD' }))).toBe('topped_up');
+    b = await db().collection(sb.BOUNTIES).findOne({});
+    expect((await sb.tally(db(), b, { until })).sharers.map((s) => s.sharer)).toEqual(['bob']);
+    // A pool from before `funders` existed: the opener is the funder.
+    expect(sb.fundersOf({ funder: 'zed' })).toEqual(['zed']);
+    expect(sb.fundersOf({})).toEqual([]);
   });
 
   it('there is no cap on how many viewers one sharer brings', async () => {
@@ -222,6 +297,18 @@ describe('the split', () => {
     expect(sb.plan(2, [])).toEqual({ rewards: [], paid: 0, fee: 0, refund: 2 });
   });
 
+  it('the refund is split by what each funder put in, and the parts add up exactly', () => {
+    expect(sb.splitRefund(1, [{ name: 'a', amount: 2 }, { name: 'b', amount: 1 }])).toEqual([{ to: 'a', amount: 0.667 }, { to: 'b', amount: 0.333 }]);
+    const parts = [{ name: 'x', amount: 1 }, { name: 'y', amount: 1 }, { name: 'z', amount: 1 }, { name: 'x', amount: 0.5 }];
+    const out = sb.splitRefund(2.983, parts);
+    expect(out.map((r) => r.to)).toEqual(['x', 'y', 'z']);
+    expect(Math.round(out.reduce((n, r) => n + r.amount, 0) * 1000)).toBe(2983);
+    expect(sb.splitRefund(0, parts)).toEqual([]);
+    expect(sb.splitRefund(1, [])).toEqual([]);
+    // A share that rounds to nothing is not sent; its crumb went to the biggest funder.
+    expect(sb.splitRefund(0.002, [{ name: 'big', amount: 100 }, { name: 'tiny', amount: 0.1 }])).toEqual([{ to: 'big', amount: 0.002 }]);
+  });
+
   it('a single view (0.005 HBD) is enough to be paid', () => {
     expect(sb.CONFIG.minPayout).toBe(0.005);
     expect(sb.plan(2, [s('alice', 1)]).rewards).toEqual([{ to: 'alice', amount: 0.005, views: 1, weight: 1 }]);
@@ -229,6 +316,7 @@ describe('the split', () => {
 });
 
 describe('settling', () => {
+  const round = (n) => Math.round(n * 1000) / 1000;
   const fakeClient = (accounts = ['bob', 'alice']) => ({
     database: { getAccounts: jest.fn(async (names) => names.filter((n) => accounts.includes(n)).map((name) => ({ name }))) },
     broadcast: { sendOperations: jest.fn(async () => ({ id: 'tx' })) },
@@ -289,6 +377,56 @@ describe('settling', () => {
     await sb.settleDue(db(), { client: fakeClient(), now: after(b) });
     const rows = await db().collection(sb.PAYOUTS).find({}).toArray();
     expect(rows.map((r) => [r.kind, r.to, r.amount])).toEqual([['refund', 'badadib', 3]]);
+  });
+
+  it('with several funders the refund goes back to each by what they put in, once', async () => {
+    expect(await sb.creditTransfer(db(), transfer({ from: 'mallory' }))).toBe('opened');
+    expect(await sb.creditTransfer(db(), transfer({ from: 'carol', amount: '1.000 HBD' }))).toBe('topped_up');
+    const b = await db().collection(sb.BOUNTIES).findOne({});
+    await db().collection(sb.VIEWS).insertMany(Array.from({ length: 3 }, (_, i) => shareView({ sharer: 'bob', at: new Date(T0.getTime() + DAY + i) })));
+    await sb.settleDue(db(), { client: fakeClient(), now: after(b) });
+    const rows = await db().collection(sb.PAYOUTS).find({}).sort({ _id: 1 }).toArray();
+    expect(rows.map((r) => [r._id.split(':').slice(1).join(':'), r.amount])).toEqual([
+      ['refund:carol', 0.994], ['refund:mallory', 1.989], ['reward:bob', 0.015],
+    ]);
+    expect(rows[1].memo).toBe('3Speak Share & earn: the unused part of what you put into the pool for @badadib/my-post');
+    const { result } = await db().collection(sb.BOUNTIES).findOne({ _id: b._id });
+    expect(result).toMatchObject({ paid: 0.015, fee: 0.002, refund: 2.983, refunds: 2 });
+    expect(round(0.994 + 1.989)).toBe(result.refund);
+    await db().collection(sb.BOUNTIES).updateOne({ _id: b._id }, { $set: { status: 'settling' } });
+    await sb.settleDue(db(), { client: fakeClient(), now: after(b) });
+    expect(await db().collection(sb.PAYOUTS).countDocuments()).toBe(3);
+  });
+
+  it('a pool without funding rows (older data) refunds its opener', async () => {
+    const b = await openBounty('3.000 HBD');
+    await db().collection(sb.FUNDINGS).deleteMany({});
+    await sb.settleDue(db(), { client: fakeClient(), now: after(b) });
+    expect((await db().collection(sb.PAYOUTS).find({}).toArray()).map((r) => [r.to, r.amount])).toEqual([['badadib', 3]]);
+  });
+
+  it('the creator can end a pool someone else funded: it settles like any other, from that moment', async () => {
+    expect(await sb.creditTransfer(db(), transfer({ from: 'mallory' }))).toBe('opened');
+    const endAt = new Date(T0.getTime() + 2 * DAY);
+    await db().collection(sb.VIEWS).insertMany([
+      shareView({ sharer: 'bob', at: new Date(T0.getTime() + DAY) }),
+      shareView({ sharer: 'bob', at: new Date(T0.getTime() + 3 * DAY) }), // after the end: not counted
+    ]);
+    expect(await sb.endEarly(db(), { author: 'badadib', permlink: 'my-post', by: 'carol', now: endAt })).toEqual({ ok: false, error: 'not_the_creator' });
+    expect(await sb.endEarly(db(), { author: 'badadib', permlink: 'nothing', by: 'badadib', now: endAt })).toEqual({ ok: false, error: 'no_running_pool' });
+    const r = await sb.endEarly(db(), { author: 'badadib', permlink: 'my-post', by: 'badadib', now: endAt });
+    expect(r.ok).toBe(true);
+    expect(r.bounty).toMatchObject({ endedEarly: true, endedBy: 'badadib', status: 'active' });
+    expect(r.bounty.endsAt.toISOString()).toBe(endAt.toISOString());
+    expect(await sb.settleDue(db(), { client: fakeClient(), now: new Date(endAt.getTime() + 5 * 60 * 1000) })).toBe(0); // grace
+    expect(await sb.settleDue(db(), { client: fakeClient(), now: new Date(endAt.getTime() + 20 * 60 * 1000) })).toBe(1);
+    const rows = await db().collection(sb.PAYOUTS).find({}).sort({ _id: 1 }).toArray();
+    expect(rows.map((x) => [x.kind, x.to, x.amount])).toEqual([['refund', 'mallory', 1.994], ['reward', 'bob', 0.005]]);
+  });
+
+  it('a pool only the creator funded is theirs to let run', async () => {
+    await openBounty();
+    expect(await sb.endEarly(db(), { author: 'badadib', permlink: 'my-post', by: 'badadib' })).toEqual({ ok: false, error: 'own_pool' });
   });
 
   it('a new funding after the window opens a new bounty', async () => {
@@ -409,6 +547,64 @@ describe('routes', () => {
     await request(app).get('/share-bounties/sharer/x').expect(400);
   });
 
+  it('a pool lists everyone who funded it, biggest first', async () => {
+    const now = new Date();
+    expect(await sb.creditTransfer(db(), transfer({ from: 'mallory', at: new Date(now.getTime() - DAY) }))).toBe('opened');
+    expect(await sb.creditTransfer(db(), transfer({ from: 'carol', amount: '3.000 HBD', at: new Date(now.getTime() - DAY) }))).toBe('topped_up');
+    const list = await request(app).get('/share-bounties').expect(200);
+    expect(list.body.bounties[0]).toMatchObject({ funded: 5, endedEarly: false, funders: [{ name: 'carol', amount: 3 }, { name: 'mallory', amount: 2 }] });
+    const one = await request(app).get('/share-bounties/video/badadib/my-post').expect(200);
+    expect(one.body.bounty.funders.map((f) => f.name)).toEqual(['carol', 'mallory']);
+  });
+
+  it('one video says whether others may fund it', async () => {
+    let r = await request(app).get('/share-bounties/video/badadib/my-post').expect(200);
+    expect(r.body).toMatchObject({ acceptsOthers: true });
+    expect(r.body.othersRefused).toBeUndefined();
+    await sb.setPrefs(db(), 'badadib', { acceptOthers: false });
+    r = await request(app).get('/share-bounties/video/badadib/my-post').expect(200);
+    expect(r.body).toMatchObject({ acceptsOthers: false, othersRefused: 'creator_declined' });
+    r = await request(app).get('/share-bounties/video/badadib/nothing-here').expect(200);
+    expect(r.body).toMatchObject({ acceptsOthers: false, othersRefused: 'no_such_video' });
+  });
+
+  it('the creator setting: read by anyone, changed only by the signed-in creator', async () => {
+    expect((await request(app).get('/share-bounties/prefs/BadAdib').expect(200)).body).toEqual({ success: true, account: 'badadib', acceptOthers: true });
+    await request(app).get('/share-bounties/prefs/x').expect(400);
+    await request(app).post('/share-bounties/prefs').send({ user: 'badadib', signature: 'forged', acceptOthers: false }).expect(401);
+    await request(app).post('/share-bounties/prefs').send({ user: 'badadib', signature: 'ok', acceptOthers: 'no' }).expect(400);
+    const r = await request(app).post('/share-bounties/prefs').send({ user: 'badadib', signature: 'ok', acceptOthers: false }).expect(200);
+    expect(r.body).toEqual({ success: true, account: 'badadib', acceptOthers: false });
+    expect((await request(app).get('/share-bounties/prefs/badadib').expect(200)).body.acceptOthers).toBe(false);
+  });
+
+  it('the creator ends a pool someone else funded on their own video', async () => {
+    await request(app).post('/share-bounties/end').send({ user: 'badadib', signature: 'forged', permlink: 'my-post' }).expect(401);
+    await request(app).post('/share-bounties/end').send({ user: 'badadib', signature: 'ok', permlink: 'bad link' }).expect(400);
+    await request(app).post('/share-bounties/end').send({ user: 'badadib', signature: 'ok', permlink: 'my-post' }).expect(404);
+    await liveBounty();
+    expect((await request(app).post('/share-bounties/end').send({ user: 'badadib', signature: 'ok', permlink: 'my-post' }).expect(409)).body.error).toBe('own_pool');
+    expect(await sb.creditTransfer(db(), transfer({ from: 'mallory', at: new Date() }))).toBe('topped_up');
+    // Someone else cannot end it: the vouch names them, and it is not their video.
+    await request(app).post('/share-bounties/end').send({ user: 'mallory', signature: 'ok', permlink: 'my-post' }).expect(404);
+    const r = await request(app).post('/share-bounties/end').send({ user: 'badadib', signature: 'ok', permlink: 'my-post' }).expect(200);
+    expect(r.body.bounty).toMatchObject({ endedEarly: true, permlink: 'my-post' });
+  });
+
+  it('the bell: someone else funded your video (your own fundings are not news)', async () => {
+    const now = new Date();
+    expect(await sb.creditTransfer(db(), transfer({ at: new Date(now.getTime() - 2 * DAY) }))).toBe('opened');
+    expect(await sb.creditTransfer(db(), transfer({ from: 'mallory', amount: '1.500 HBD', at: new Date(now.getTime() - DAY), txid: 'tx-m' }))).toBe('topped_up');
+    const items = await router.fundingSource({ user: 'badadib', now: now.getTime() });
+    expect(items).toEqual([{
+      id: 'share-funded:tx-m', type: 'share_funded', actor: 'mallory', title: 'My post', url: '/watch?v=badadib/my-post',
+      thumbnail: 'https://img/x.jpg', at: new Date(now.getTime() - DAY).toISOString().slice(0, 19) + '.000Z',
+      author: 'badadib', permlink: 'my-post', amount: 1.5,
+    }]);
+    expect(await router.fundingSource({ user: 'mallory', now: now.getTime() })).toEqual([]);
+    expect(await router.fundingSource({ user: 'badadib', now: now.getTime() + 30 * DAY })).toEqual([]);
+  });
+
   it('a claim scans the chain now, at most once per 15 s, and answers with the bounty', async () => {
     transfersSince.mockResolvedValue([transfer({ at: new Date(Date.now() - 60000) })]);
     let r = await request(app).post('/share-bounties/claim').send({ author: 'badadib', permlink: 'my-post' }).expect(200);
@@ -451,6 +647,9 @@ describe('switched off', () => {
     expect((await request(offApp).get('/share-bounties/video/badadib/my-post').expect(200)).body).toMatchObject({ enabled: false, bounty: null, memo: 'share-bounty @badadib/my-post' });
     expect((await request(offApp).get('/share-bounties/sharer/alice').expect(200)).body).toMatchObject({ active: [], paid: [] });
     await request(offApp).post('/share-bounties/claim').send({ author: 'badadib', permlink: 'my-post' }).expect(503);
+    await request(offApp).post('/share-bounties/end').send({ user: 'badadib', signature: 'ok', permlink: 'my-post' }).expect(503);
+    expect((await request(offApp).get('/share-bounties/video/badadib/my-post').expect(200)).body.acceptsOthers).toBe(false);
+    expect(await offRouter.fundingSource({ user: 'badadib' })).toEqual([]);
     expect(off.schedule()).toBeNull();
     await off.runOnce();
     expect(transfersSince).not.toHaveBeenCalled();

@@ -1,14 +1,19 @@
 /**
- * Share bounties ("Share & earn"): a creator funds a video, the people who share
- * it are paid for the viewers they bring.
+ * Share bounties ("Share & earn"): anyone funds a video, the people who share it
+ * are paid for the viewers they bring.
  *
- *   1. FUNDING. The creator sends HBD to the bounty account with the memo
- *      `share-bounty @author/permlink`. Found by the scan here (every few minutes,
- *      and at once from POST /share-bounties/claim), verified on chain, never taken
- *      from a client. The first funding (at least SHARE_BOUNTY_MIN_HBD) opens a
- *      bounty for SHARE_BOUNTY_DAYS; later ones while it runs top it up. A transfer
- *      that cannot fund anything (not HBD, not from the video's creator, no such
- *      video, below the minimum) is sent back.
+ *   1. FUNDING. Anyone sends HBD to the bounty account with the memo
+ *      `share-bounty @author/permlink`: the creator for their own video, or anybody
+ *      else for any video (owner, 2026-12-01). Found by the scan here (every few
+ *      minutes, and at once from POST /share-bounties/claim), verified on chain,
+ *      never taken from a client. The first funding (at least SHARE_BOUNTY_MIN_HBD)
+ *      opens a bounty for SHARE_BOUNTY_DAYS; later ones while it runs top it up,
+ *      from anyone. A transfer that cannot fund anything (not HBD, no such video,
+ *      below the minimum) is sent back, and so is money from someone else when the
+ *      creator refuses pools from others (their setting, default: accept) or the
+ *      creator or post may not earn at all (reward-blocked, payout declined, hidden).
+ *      The creator is told when someone else funds their video (bell + push).
+ *      Every account that funded a pool is listed with it and earns nothing from it.
  *   2. VIEWS. A share link (`?v=author/permlink&s=alice`) is passed into the player's
  *      watch session, and the PLAYER writes a `share_views` row once that session's
  *      own measured on-screen time passes 30 s (snapievideoplayer shareViews.js). A
@@ -24,8 +29,13 @@
  *      worth at most SHARE_BOUNTY_MAX_PER_VIEW HBD (so one viewer cannot take a
  *      whole pool), from the pool less the fee share. 3Speak keeps SHARE_BOUNTY_FEE_PCT
  *      of what is SPENT (paid out plus fee), not of the pool: a bounty nobody earned
- *      costs the creator nothing. Payouts below SHARE_BOUNTY_MIN_PAYOUT, sharers who
- *      are not real Hive accounts and everything unearned go back to the creator.
+ *      costs its funders nothing. Payouts below SHARE_BOUNTY_MIN_PAYOUT, sharers who
+ *      are not real Hive accounts and everything unearned go back to the funders,
+ *      split by what each put in.
+ *   4. ENDING EARLY. The creator can end a pool that holds someone else's money on
+ *      their video (endEarly): the window closes now and it settles like any other,
+ *      so sharers keep what they earned so far, the fee is still only on that, and
+ *      the rest goes back to the funders.
  *
  * DRY RUN unless an active key for the bounty account is set: the plan is written
  * and logged, nothing moves. Off entirely unless SHARE_BOUNTIES_ENABLED=true.
@@ -41,7 +51,8 @@
  *   SHARE_BOUNTY_MIN_PAYOUT         default 0.005 (one view pays)
  *   SHARE_BOUNTY_MAX_PER_VIEW       default 0.005 (HBD per view)
  *   SHARE_BOUNTIES_COLLECTION, SHARE_BOUNTY_FUNDINGS_COLLECTION, SHARE_BOUNTY_PAYOUTS_COLLECTION,
- *   SHARE_VIEWS_COLLECTION          collection names (a test setup can keep its rows apart)
+ *   SHARE_VIEWS_COLLECTION, SHARE_BOUNTY_PREFS_COLLECTION
+ *                                   collection names (a test setup can keep its rows apart)
  *   SHARE_BOUNTY_INTERVAL_MIN       default 3
  */
 const { Client, PrivateKey } = require('@hiveio/dhive');
@@ -49,6 +60,8 @@ const { getDb } = require('../utils/db');
 const { transfersSince } = require('../utils/hive');
 const { HIVE_RPC_ENDPOINTS, AD_PAYMENT_ACCOUNT } = require('../utils/config');
 const { isCrawlerUa } = require('../utils/crawlerUa');
+const { isHiddenSync } = require('../utils/hiddenCreators');
+const { creatorRewardBlocked, contentDeclinesRewards } = require('../utils/rewardRefusal');
 
 const num = (v, d) => (Number.isFinite(parseFloat(v)) ? parseFloat(v) : d);
 const AD_SOURCE = (process.env.AD_PAYOUT_SOURCE || AD_PAYMENT_ACCOUNT || '').trim();
@@ -70,6 +83,8 @@ const BOUNTIES = process.env.SHARE_BOUNTIES_COLLECTION || 'share_bounties';
 const FUNDINGS = process.env.SHARE_BOUNTY_FUNDINGS_COLLECTION || 'share_bounty_fundings';
 const PAYOUTS = process.env.SHARE_BOUNTY_PAYOUTS_COLLECTION || 'share_bounty_payouts';
 const VIEWS = process.env.SHARE_VIEWS_COLLECTION || 'share_views';
+// The creator's choice about pools from other people: { _id: account, acceptOthers }.
+const PREFS = process.env.SHARE_BOUNTY_PREFS_COLLECTION || 'share_bounty_prefs';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 // The last beats of a session that started before the window closed still land a
@@ -119,6 +134,7 @@ async function ensureIndexes(db) {
     await db.collection(BOUNTIES).createIndex({ status: 1, endsAt: 1 });
     await db.collection(BOUNTIES).createIndex({ author: 1, createdAt: -1 });
     await db.collection(FUNDINGS).createIndex({ bountyId: 1 });
+    await db.collection(FUNDINGS).createIndex({ author: 1, at: -1 });
     await db.collection(PAYOUTS).createIndex({ status: 1 });
     await db.collection(PAYOUTS).createIndex({ to: 1, kind: 1, paidAt: -1 });
   } catch (err) {
@@ -154,6 +170,63 @@ async function resolveVideo(db, author, permlink) {
     };
   }
   return null;
+}
+
+/** The creator's Share & earn settings. Default: pools from others are welcome. */
+async function getPrefs(db, account) {
+  const doc = await db.collection(PREFS).findOne({ _id: account }, { projection: { acceptOthers: 1 } });
+  return { acceptOthers: !doc || doc.acceptOthers !== false };
+}
+
+async function setPrefs(db, account, { acceptOthers }) {
+  await db.collection(PREFS).updateOne(
+    { _id: account },
+    { $set: { acceptOthers: acceptOthers !== false, updatedAt: new Date() }, $setOnInsert: { createdAt: new Date() } },
+    { upsert: true },
+  );
+  return getPrefs(db, account);
+}
+
+/**
+ * May someone other than the creator fund this video? Null when yes, else why not:
+ *   creator_declined   the creator's setting refuses pools from others
+ *   not_open_to_pools  nobody may earn from this creator or post (reward-blocked by
+ *                      an admin, the post declines payouts, or the creator is hidden)
+ * `video` is resolveVideo's answer (its player keys find a declined post).
+ */
+async function othersRefusedFor(db, author, video, deps = {}) {
+  if ((deps.isHidden || isHiddenSync)(author)) return 'not_open_to_pools';
+  const blocked = deps.rewardBlocked || creatorRewardBlocked;
+  const declines = deps.declinesRewards || contentDeclinesRewards;
+  const [prefs, isBlocked, isDeclined] = await Promise.all([
+    getPrefs(db, author),
+    blocked(author),
+    video ? declines({ kind: 'video', owner: video.playerOwner, permlink: video.playerPermlink }) : false,
+  ]);
+  if (isBlocked || isDeclined) return 'not_open_to_pools';
+  if (!prefs.acceptOthers) return 'creator_declined';
+  return null;
+}
+
+/**
+ * Tell the creator that someone else put money on their video: one push to their
+ * browsers. The bell reads the funding rows themselves (fundingSource). Never
+ * throws: a missed buzz must not undo a credited transfer.
+ */
+async function notifyCreator(f, video) {
+  try {
+    // Loaded here so the service does not need web push configured to run.
+    // eslint-disable-next-line global-require
+    const push = require('../utils/webPush');
+    await push.sendToUser(f.author, {
+      title: `@${f.from} funded Share & earn on your video`,
+      body: `${fmt3(f.amount)} HBD for the people who share "${(video && video.title) || f.permlink}"`,
+      url: `/watch?v=${f.author}/${f.permlink}`,
+      tag: `share-funded:${f._id}`,
+    });
+  } catch (err) {
+    console.warn(`[share-bounty] could not notify @${f.author}: ${err && err.message}`);
+  }
 }
 
 /** Queue a transfer back to its sender. Idempotent on the txid. */
@@ -203,9 +276,18 @@ async function creditTransfer(db, entry, deps = {}) {
   }
 
   if (asset.symbol !== 'HBD' || !(f.amount > 0)) { await queueReturn(db, f, 'only_hbd'); return 'returned'; }
-  if (f.from !== target.author) { await queueReturn(db, f, 'not_the_creator'); return 'returned'; }
   const video = await (deps.resolveVideo || resolveVideo)(db, target.author, target.permlink);
   if (!video) { await queueReturn(db, f, 'no_such_video'); return 'returned'; }
+  const fromOther = f.from !== target.author;
+  if (fromOther) {
+    const refused = await othersRefusedFor(db, target.author, video, deps);
+    if (refused) { await queueReturn(db, f, refused); return 'returned'; }
+  }
+  const credited = async (bountyId, how) => {
+    await db.collection(FUNDINGS).updateOne({ _id: f._id }, { $set: { status: 'credited', bountyId } });
+    if (fromOther) await (deps.notifyCreator || notifyCreator)(f, video);
+    return how;
+  };
 
   const bounties = db.collection(BOUNTIES);
   // Twice at most: a top-up, or an open that loses a race to another open and
@@ -213,25 +295,21 @@ async function creditTransfer(db, entry, deps = {}) {
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const topped = await bounties.findOneAndUpdate(
       { author: target.author, permlink: target.permlink, status: 'active' },
-      { $inc: { funded: f.amount, fundings: 1 }, $set: { updatedAt: new Date() } },
+      { $inc: { funded: f.amount, fundings: 1 }, $addToSet: { funders: f.from }, $set: { updatedAt: new Date() } },
       { returnDocument: 'after' },
     );
     const doc = topped && (topped.value !== undefined ? topped.value : topped);
-    if (doc && doc._id) {
-      await db.collection(FUNDINGS).updateOne({ _id: f._id }, { $set: { status: 'credited', bountyId: doc._id } });
-      return 'topped_up';
-    }
+    if (doc && doc._id) return credited(doc._id, 'topped_up');
     if (f.amount < CONFIG.minHbd) { await queueReturn(db, f, 'below_the_minimum'); return 'returned'; }
     const startsAt = at;
     const bounty = {
-      author: target.author, permlink: target.permlink, funder: f.from, ...video,
+      author: target.author, permlink: target.permlink, funder: f.from, funders: [f.from], ...video,
       funded: f.amount, fundings: 1, startsAt, endsAt: new Date(startsAt.getTime() + CONFIG.days * DAY_MS),
       feePct: CONFIG.feePct, status: 'active', createdAt: new Date(), updatedAt: new Date(),
     };
     try {
       const res = await bounties.insertOne(bounty);
-      await db.collection(FUNDINGS).updateOne({ _id: f._id }, { $set: { status: 'credited', bountyId: res.insertedId } });
-      return 'opened';
+      return credited(res.insertedId, 'opened');
     } catch (err) {
       if (!(err && err.code === 11000)) throw err;
     }
@@ -268,6 +346,50 @@ async function scanFundings(db = getDb(), deps = {}) {
   }
 }
 
+/** Everyone who funded a bounty. Pools opened before `funders` existed have the opener only. */
+function fundersOf(bounty) {
+  if (Array.isArray(bounty.funders) && bounty.funders.length) return bounty.funders;
+  return bounty.funder ? [bounty.funder] : [];
+}
+
+/**
+ * What each account put into each bounty, from the credited funding rows:
+ * Map(String(bountyId) -> [{ name, amount }], biggest first). One read for a list.
+ */
+async function contributions(db, bountyIds) {
+  const out = new Map();
+  if (!bountyIds.length) return out;
+  const rows = await db.collection(FUNDINGS).aggregate([
+    { $match: { bountyId: { $in: bountyIds }, status: 'credited' } },
+    { $group: { _id: { b: '$bountyId', from: '$from' }, amount: { $sum: '$amount' } } },
+  ]).toArray();
+  for (const r of rows) {
+    const k = String(r._id.b);
+    if (!out.has(k)) out.set(k, []);
+    out.get(k).push({ name: r._id.from, amount: round3(r.amount) });
+  }
+  for (const list of out.values()) list.sort((a, b) => b.amount - a.amount || a.name.localeCompare(b.name));
+  return out;
+}
+
+/**
+ * The refund split by what each funder put in. Pure. Each share is rounded down to
+ * 0.001 and the remainder goes to the biggest funder, so the parts add up to the
+ * refund exactly. `parts` is [{ name, amount }]; nothing to split = [].
+ */
+function splitRefund(refund, parts) {
+  const total = parts.reduce((n, p) => n + p.amount, 0);
+  if (!(refund >= 0.001) || !(total > 0)) return [];
+  const byName = new Map();
+  for (const p of parts) byName.set(p.name, (byName.get(p.name) || 0) + p.amount);
+  const list = [...byName.entries()].map(([name, amount]) => ({ name, amount }))
+    .sort((a, b) => b.amount - a.amount || a.name.localeCompare(b.name));
+  const shares = list.map((p) => ({ to: p.name, amount: floor3((refund * p.amount) / total) }));
+  const rest = round3(refund - shares.reduce((n, s) => n + s.amount, 0));
+  shares[0].amount = round3(shares[0].amount + rest);
+  return shares.filter((s) => s.amount >= 0.001);
+}
+
 /**
  * Counted views for one bounty, by sharer. `until` caps the window (default: now,
  * or the bounty's end).
@@ -279,13 +401,15 @@ async function tally(db, bounty, { until } = {}) {
     { projection: { sharer: 1, key: 1, signed: 1, day: 1, userAgent: 1, at: 1 } },
   ).sort({ at: 1 }).toArray();
 
+  // Neither the creator nor anyone who put money in earns from the pool.
+  const excluded = new Set([bounty.author, ...fundersOf(bounty)]);
   const seen = new Set();
   const sharers = new Map();
   let views = 0;
   let weight = 0;
   for (const r of rows) {
     const sharer = String(r.sharer || '').toLowerCase();
-    if (!NAME_RE.test(sharer) || sharer === bounty.author) continue;
+    if (!NAME_RE.test(sharer) || excluded.has(sharer)) continue;
     if (!r.key || isCrawlerUa(r.userAgent)) continue;
     const day = r.day || new Date(r.at).toISOString().slice(0, 10);
     const viewer = `${day}:${r.key}`;
@@ -387,14 +511,17 @@ async function settleDue(db = getDb(), deps = {}) {
         upsert: true,
       },
     }));
-    if (p.refund >= 0.001) {
+    // What nobody earned goes back to everyone who put money in, by what each put in.
+    const parts = (await contributions(db, [b._id])).get(String(b._id)) || [{ name: b.funder, amount: b.funded }];
+    const refunds = splitRefund(p.refund, parts);
+    for (const r of refunds) {
       ops.push({
         updateOne: {
-          filter: { _id: `${b._id}:refund` },
+          filter: { _id: `${b._id}:refund:${r.to}` },
           update: {
             $setOnInsert: {
-              kind: 'refund', bountyId: b._id, to: b.funder, amount: p.refund, symbol: 'HBD',
-              memo: `3Speak Share & earn: the unused part of your share bounty for @${b.author}/${b.permlink}`,
+              kind: 'refund', bountyId: b._id, to: r.to, amount: r.amount, symbol: 'HBD',
+              memo: `3Speak Share & earn: the unused part of what you put into the pool for @${b.author}/${b.permlink}`,
               status: 'pending', attempts: 0, createdAt: new Date(),
             },
           },
@@ -406,13 +533,39 @@ async function settleDue(db = getDb(), deps = {}) {
     await bounties.updateOne({ _id: b._id }, {
       $set: {
         status: 'settled', settledAt: new Date(), updatedAt: new Date(),
-        result: { views: t.views, weight: t.weight, sharers: p.rewards.length, paid: p.paid, fee: p.fee, refund: p.refund },
+        result: { views: t.views, weight: t.weight, sharers: p.rewards.length, paid: p.paid, fee: p.fee, refund: p.refund, refunds: refunds.length },
       },
     });
-    console.log(`[share-bounty] settled ${b.author}/${b.permlink}: ${t.views} views, ${fmt3(p.paid)} HBD to ${p.rewards.length} sharer(s), fee ${fmt3(p.fee)}, ${fmt3(p.refund)} back to @${b.funder}`);
+    console.log(`[share-bounty] settled ${b.author}/${b.permlink}: ${t.views} views, ${fmt3(p.paid)} HBD to ${p.rewards.length} sharer(s), fee ${fmt3(p.fee)}, ${fmt3(p.refund)} back to ${refunds.map((r) => `@${r.to}`).join(', ') || 'nobody'}`);
     settled += 1;
   }
   return settled;
+}
+
+/**
+ * The creator ends a pool that holds someone else's money on their video. The
+ * window closes now; settleDue takes it after the usual grace, so it is paid
+ * exactly like a pool that ran its course: sharers keep what they earned, the fee
+ * is only on that, the rest goes back to the funders. A pool only the creator
+ * funded is theirs to let run: ending it early is refused (`own_pool`).
+ *
+ * @returns {Promise<{ ok: boolean, error?: string, bounty?: object }>}
+ */
+async function endEarly(db, { author, permlink, by, now = new Date() }) {
+  if (by !== author) return { ok: false, error: 'not_the_creator' };
+  const b = await db.collection(BOUNTIES).findOne({ author, permlink, status: 'active' });
+  if (!b) return { ok: false, error: 'no_running_pool' };
+  if (!fundersOf(b).some((n) => n !== author)) return { ok: false, error: 'own_pool' };
+  const endsAt = new Date(Math.min(now.getTime(), new Date(b.endsAt).getTime()));
+  const res = await db.collection(BOUNTIES).findOneAndUpdate(
+    { _id: b._id, status: 'active' },
+    { $set: { endsAt, endedEarly: true, endedBy: by, updatedAt: new Date() } },
+    { returnDocument: 'after' },
+  );
+  const doc = res && (res.value !== undefined ? res.value : res);
+  if (!doc || !doc._id) return { ok: false, error: 'no_running_pool' };
+  console.log(`[share-bounty] @${by} ended the pool on @${author}/${permlink} early`);
+  return { ok: true, bounty: doc };
 }
 
 /** Send what is pending. Claim-then-send per row, like the ad payouts. */
@@ -487,8 +640,9 @@ function schedule() {
 }
 
 module.exports = {
-  CONFIG, BOUNTIES, FUNDINGS, PAYOUTS, VIEWS,
+  CONFIG, BOUNTIES, FUNDINGS, PAYOUTS, VIEWS, PREFS,
   memoFor, parseMemo, resolveVideo, creditTransfer, scanFundings, tally, plan, settleDue, payPending,
   runOnce, schedule, ensureIndexes,
+  getPrefs, setPrefs, othersRefusedFor, fundersOf, contributions, splitRefund, endEarly, notifyCreator,
   _test: { reset() { coveredUntilMs = 0; scanning = null; running = false; indexesEnsured = false; } },
 };
