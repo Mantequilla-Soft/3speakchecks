@@ -41,4 +41,9 @@ async function grant(db, { spendId, user, owner, permlink }, now) {
     return { owner, permlink };
 }
 
-module.exports = { parse, check, grant };
+/** A fast spend that failed on chain: the front-row seat goes again. */
+async function revoke(db, { spendId }) {
+    await db.collection(premieres.FRONT_ROW_COLLECTION).deleteOne({ spendId });
+}
+
+module.exports = { parse, check, grant, revoke };

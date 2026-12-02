@@ -49,4 +49,9 @@ async function grant(db, { spendId, user, kind }, now) {
     return { kind, endsAt: endsAt.toISOString() };
 }
 
-module.exports = { parse, check, grant, SLOT_MS };
+/** A fast spend that failed on chain: the slot goes again. */
+async function revoke(db, { spendId }) {
+    await db.collection(SLOT_GRANTS).deleteOne({ spendId });
+}
+
+module.exports = { parse, check, grant, revoke, SLOT_MS };

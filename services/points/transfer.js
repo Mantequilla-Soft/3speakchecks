@@ -5,9 +5,10 @@
  *
  *   token on   a Magi `transfer` as the sender, signed by @threespeak under
  *              their posting authority (or by their own wallet after a 428),
- *              through the same spend flow as a burn (spendOnChain). Once Magi
- *              confirms it both Mongo balances follow, with `chain` rows that
- *              are never minted or burned again.
+ *              through the same spend flow as a burn (spendOnChain), fast: as
+ *              soon as it is out on Hive both Mongo balances follow, with
+ *              `chain` rows that are never minted or burned again. Should Magi
+ *              refuse it after all, both move back (token.js reverseFast).
  *   token off  the Mongo balances move at once.
  *
  * Either way both accounts get a `transfer` row: the sender's ref is the
@@ -16,8 +17,8 @@
  */
 const { pointsStore } = require('./points');
 const { ledgerStore, newRow } = require('./ledger');
-const { PointsSpendError, existingAccounts, registerSpendCompleter, spendOnChain, tokenLive } = require('./token');
-const { recordSupport, setRecordSupport } = require('./support');
+const { PointsSpendError, existingAccounts, registerSpendCompleter, registerSpendUndo, spendOnChain, tokenLive } = require('./token');
+const { recordSupport, setRecordSupport, takeBackSupport } = require('./support');
 
 const TRANSFER_MAX = 10_000_000;
 
@@ -36,7 +37,7 @@ async function transferPoints(input) {
     const ref = input.post || to;
 
     if (await tokenLive()) {
-        const res = await spendOnChain(from, amount, { type: 'transfer', room: ref, to }, { burnTx: input.burnTx });
+        const res = await spendOnChain(from, amount, { type: 'transfer', room: ref, to }, { burnTx: input.burnTx, fast: true });
         if (res.state === 'pending') return { pending: true, spendId: res.spend.id };
         return { balance: res.balance, to, amount };
     }
@@ -55,6 +56,12 @@ async function transferPoints(input) {
 registerSpendCompleter('transfer', async (spend) => {
     if (spend.purpose.type === 'transfer') await recordSupport(spend.user, spend.purpose.to, spend.amount);
     return null;
+});
+
+// A fast transfer that failed on chain: token.js moved both balances back; the
+// support it counted goes too.
+registerSpendUndo('transfer', async (spend) => {
+    if (spend.purpose.type === 'transfer') await takeBackSupport(spend.user, spend.purpose.to, spend.amount, spend.createdAt);
 });
 
 module.exports = { TRANSFER_MAX, transferPoints, setRecordSupport };

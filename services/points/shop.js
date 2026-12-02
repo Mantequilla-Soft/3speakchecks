@@ -26,7 +26,7 @@ const crypto = require('crypto');
 const { mongoCol, memoryCol } = require('./shopDb');
 const { discounted, memberDiscountPct } = require('./memberships');
 const { applyPointsNow, spendPoints } = require('./points');
-const { PointsSpendError, registerSpendCompleter, spendOnChain, tokenLive } = require('./token');
+const { PointsSpendError, registerSpendCompleter, registerSpendUndo, spendOnChain, tokenLive } = require('./token');
 
 class ShopError extends Error {
     constructor(status, code, message, extra = {}) {
@@ -89,6 +89,17 @@ async function recordSupport(user, channel, points, at = Date.now()) {
     ).catch(() => undefined);
 }
 
+/** A support record taken back (a fast spend that failed on chain), in the month it was counted. */
+async function takeBackSupport(user, channel, points, at = Date.now()) {
+    const u = String(user || '').toLowerCase();
+    const c = channel ? String(channel).toLowerCase() : '';
+    if (!c || c === u || !(points > 0)) return;
+    await shopStores().support.update(
+        { channel: c, user: u, month: monthOf(at) },
+        { $inc: { points: -Math.floor(points) } },
+    ).catch(() => undefined);
+}
+
 // ── buying ────────────────────────────────────────────────────────────────
 
 const shopRef = (item, what) => `shop:${item}:${what}`;
@@ -125,7 +136,9 @@ async function buy(user, itemId, input = {}) {
         const purpose = { type: 'shop', room: p.ref, item: item.id, order: order.id };
         let res;
         try {
-            res = await spendOnChain(u, price, purpose, { burnTx: input.burnTx });
+            // Granted as soon as the burn is out (fast); a held order (a request,
+            // a reward...) still waits for Magi, as it can be refunded later.
+            res = await spendOnChain(u, price, purpose, { burnTx: input.burnTx, fast: !p.hold });
         } catch (err) {
             // Not paid (or paid and refunded by the completer): no order stays open.
             await shopStores().orders.update({ id: order.id, status: 'paying' }, { $set: { status: 'refunded', reason: 'not paid', doneAt: Date.now() } });
@@ -183,6 +196,18 @@ registerSpendCompleter('shop', async (spend) => {
     if (!order) throw new Error('That order is gone.');
     const done = await fulfilOrder({ ...order, spendId: spend.id });
     return { order: done };
+});
+
+// A fast order whose burn failed on chain (token.js reverseFast): the order is
+// 'reversed' (cosmetics and stickers, read from done orders, go with it), the
+// item's own undo takes back the rest, and the support it counted goes.
+registerSpendUndo('shop', async (spend, why) => {
+    const p = spend.purpose;
+    const order = await shopStores().orders.update({ id: p.order, status: 'done' }, { $set: { status: 'reversed', reason: why, doneAt: Date.now() } });
+    if (!order) return;
+    const item = items.get(order.item);
+    if (item && typeof item.undo === 'function') await item.undo(order);
+    await takeBackSupport(order.user, order.channel, order.price, order.createdAt);
 });
 
 /**
@@ -244,5 +269,5 @@ function checkerShopEnabled() { return true; }
 module.exports = {
     ShopError, registerShopItem, shopItem, shopNumber,
     memoryShopStores, shopStores, setShopStores,
-    monthOf, recordSupport, shopRef, buy, resolveOrder, sweepShop, shopCatalog, orderFor, checkerShopEnabled,
+    monthOf, recordSupport, takeBackSupport, shopRef, buy, resolveOrder, sweepShop, shopCatalog, orderFor, checkerShopEnabled,
 };

@@ -91,4 +91,9 @@ async function frozenDays(db, sinceMs, users = null) {
     return out;
 }
 
-module.exports = { parse, check, grant, frozenDays, FREEZE_LOOKBACK_DAYS, FREEZES_PER_MONTH };
+/** A fast spend that failed on chain: the day is not frozen after all. */
+async function revoke(db, { spendId }) {
+    await db.collection(COLL).deleteOne({ spendId });
+}
+
+module.exports = { parse, check, grant, revoke, frozenDays, FREEZE_LOOKBACK_DAYS, FREEZES_PER_MONTH };

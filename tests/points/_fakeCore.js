@@ -16,6 +16,7 @@ const state = {
     ledger: [],
     spends: new Map(),
     completers: new Map(),
+    undoers: new Map(),
     timers: new Map(),
     accounts: new Set(['fan', 'alice', 'bob', 'carol']),
     banned: new Set(),
@@ -95,6 +96,16 @@ class PointsSpendError extends Error {
 }
 
 const registerSpendCompleter = (type, fn) => { state.completers.set(type, fn); };
+const registerSpendUndo = (type, fn) => { state.undoers.set(type, fn); };
+
+/** A fast spend whose burn failed on chain after all: the points come back, the type's undo runs. */
+async function reverseSpend(id, why = 'Insufficient balance') {
+    const spend = state.spends.get(id);
+    spend.status = 'reversed';
+    state.balances.set(spend.user, bal(spend.user) + spend.amount);
+    const undo = state.undoers.get(spend.purpose.type);
+    if (undo) await undo({ ...spend }, why);
+}
 
 /** A burn is confirmed: the balance and ledger follow, then the completer (a throw refunds). */
 async function confirmSpend(id) {
@@ -117,7 +128,7 @@ async function confirmSpend(id) {
 async function spendOnChain(user, amount, purpose, opts = {}) {
     if (state.chainBalance < amount) throw new PointsSpendError(400, 'insufficient', 'You do not have that many points.', { onChain: state.chainBalance });
     state.n += 1;
-    const spend = { id: `sp-${state.n}`, user, amount, purpose, tx: opts.burnTx || `tx${state.n}`, status: 'sent', createdAt: Date.now() };
+    const spend = { id: `sp-${state.n}`, user, amount, purpose, tx: opts.burnTx || `tx${state.n}`, status: 'sent', createdAt: Date.now(), ...(opts.fast ? { fast: true } : {}) };
     state.spends.set(spend.id, spend);
     if (state.pending) return { state: 'pending', spend };
     const s = await confirmSpend(spend.id);
@@ -211,11 +222,11 @@ const checkPointsBan = (req, res, next) => (state.banned.has(req.pointsUser) ? r
 const pointsLimiter = () => (_req, _res, next) => next();
 
 module.exports = {
-    state, reset, bal, confirmSpend,
+    state, reset, bal, confirmSpend, reverseSpend,
     points: { pointsStore, spendPoints, applyPointsNow, pointsBalance },
     ledger: { newRow, ledgerStore },
     token: {
-        PointsSpendError, registerSpendCompleter, spendOnChain, tokenLive, tokenConfigured, spendSignerKey,
+        PointsSpendError, registerSpendCompleter, registerSpendUndo, spendOnChain, tokenLive, tokenConfigured, spendSignerKey,
         chainBalance, insufficient, existingAccounts, SPEND_WAIT_MS: 0,
     },
     magi: { MISSING_AUTHORITY_RE, tokenContract, hiveAddress, contractCallOp, magi },

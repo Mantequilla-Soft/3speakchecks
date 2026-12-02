@@ -20,7 +20,7 @@ const { ENABLE_MONGO_WRITES } = require('../../utils/config');
 const { promotionEligibility } = require('../../utils/promoted');
 const promoteCredit = require('../../utils/promoteCredit');
 const { applyPointsNow, spendPoints } = require('./points');
-const { PointsSpendError, registerSpendCompleter, spendOnChain, tokenLive } = require('./token');
+const { PointsSpendError, registerSpendCompleter, registerSpendUndo, spendOnChain, tokenLive } = require('./token');
 
 const PROMOTE_MAX_DAYS = 7;
 
@@ -139,7 +139,7 @@ async function promoteWithPoints(input) {
     // The token: burn first, booked by the 'promote' completer once confirmed.
     if (await tokenLive()) {
         const purpose = { type: 'promote', room: ref, author, permlink, days };
-        const res = await spendOnChain(user, amount, purpose, { burnTx: input.burnTx });
+        const res = await spendOnChain(user, amount, purpose, { burnTx: input.burnTx, fast: true });
         if (res.state === 'pending') return { pending: true, spendId: res.spend.id };
         return { promotedUntil: (res.result && res.result.promotedUntil) || null, balance: res.balance };
     }
@@ -165,6 +165,13 @@ registerSpendCompleter('promote', async (spend) => {
     const p = spend.purpose;
     if (p.type !== 'promote') throw new Error('Not a promotion.');
     return creditPromotion({ spendId: spend.id, user: spend.user, author: p.author, permlink: p.permlink, days: p.days, points: spend.amount });
+});
+
+// A fast promotion whose burn failed on chain: the days it added go again.
+registerSpendUndo('promote', async (spend) => {
+    const db = dbModule.getDb();
+    if (!db) throw new Error('no database');
+    await promoteCredit.unbookPointsPromotion(db, { spendId: spend.id });
 });
 
 module.exports = {

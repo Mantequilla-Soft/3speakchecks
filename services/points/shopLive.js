@@ -437,6 +437,10 @@ registerShopItem({
         if (liveEnabled()) await effect([{ do: 'extra', user: order.user, extraMs }]);
         return { extraMs };
     },
+    // The day's extra time goes; a stream that already got it keeps running.
+    async undo(order) {
+        await liveShopStores().extra.update({ user: order.user, day: String(order.data.day) }, { $inc: { ms: -EXTRA_MINUTES_MS, buys: -1 } });
+    },
 });
 
 /** Held live orders of rooms that ended come back (hangouts sends the live room names). */

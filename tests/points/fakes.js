@@ -69,15 +69,26 @@ function fakeMagi(contract = 'vsc1test') {
     return { api, balances, grants, txs, calls, state, apply };
 }
 
-/** Hive accounts that exist (get_accounts), or `down` to fail. */
+/** Hive accounts that exist (get_accounts), or `down` to fail; `txs`: the
+ *  transactions account_history_api.get_transaction finds (by id). */
 function fakeAccounts(names) {
-    const hive = { accounts: new Set(names), down: false };
+    const hive = { accounts: new Set(names), down: false, txs: new Map(), txAsks: 0 };
     setHiveClient({
         database: {
             getAccounts: async (list) => {
                 if (hive.down) throw new Error('node down');
                 return list.filter((n) => hive.accounts.has(n)).map((name) => ({ name }));
             },
+        },
+        async call(api, method, params) {
+            if (hive.down) throw new Error('node down');
+            if (api === 'account_history_api' && method === 'get_transaction') {
+                hive.txAsks += 1;
+                const t = hive.txs.get(params.id);
+                if (!t) throw new Error('Unknown Transaction');
+                return t;
+            }
+            throw new Error(`fake hive: ${api}.${method}`);
         },
     });
     return hive;

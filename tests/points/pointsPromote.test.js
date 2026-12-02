@@ -226,6 +226,28 @@ describe('POST /points/promote with the token', () => {
     expect(core.bal('fan')).toBe(19000);
   });
 
+  test('fast: booked at once; a burn that fails on chain after all takes its days back, never into the past', async () => {
+    await db().collection('embed-video').updateOne({}, { $set: { promotedUntil: new Date(NOW.getTime() + DAY) } });
+    const res = await promote();
+    expect(res.status).toBe(201);
+    const [spend] = [...core.state.spends.values()];
+    expect(spend.fast).toBe(true);
+    expect(new Date(await until()).getTime()).toBe(NOW.getTime() + 3 * DAY);
+    await core.reverseSpend(spend.id);
+    expect(await payments().countDocuments()).toBe(0);
+    expect(new Date(await until()).getTime()).toBe(NOW.getTime() + DAY);
+    // Nothing booked under that spend any more: a second take-back changes nothing.
+    await core.state.undoers.get('promote')(spend);
+    expect(new Date(await until()).getTime()).toBe(NOW.getTime() + DAY);
+
+    core.state.balances.set('fan', 19000);
+    await db().collection('embed-video').updateOne({}, { $unset: { promotedUntil: '' } });
+    const two = await promote();
+    expect(two.status).toBe(201);
+    await core.reverseSpend([...core.state.spends.values()][1].id);
+    expect(new Date(await until()).getTime()).toBe(NOW.getTime());
+  });
+
   test('the completer refuses what is not a promotion', async () => {
     await expect(core.state.completers.get('promote')({ purpose: { type: 'shop' } })).rejects.toThrow('Not a promotion.');
   });

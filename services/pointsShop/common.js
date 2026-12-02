@@ -6,6 +6,8 @@
  *                                query, or throws badRequest(message)
  *   check(db, user, fields, now) null when it can be granted, else a refusal
  *                                { error: '<code>', message }
+ *   revoke?(db, { spendId, user }) takes a grant back (a fast spend that failed
+ *                                on chain); items without it keep what they gave
  *   grant(db, { spendId, user, ...fields }, now)
  *                                { ...extra } granted, { already: true } for a
  *                                spendId seen before, or a refusal
