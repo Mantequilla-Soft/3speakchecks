@@ -73,10 +73,16 @@ describe('GET /points/shop', () => {
     expect(res.headers['cache-control']).toBe('public, max-age=300');
     expect(res.body.items.highlight).toMatchObject({ enabled: true, price: 500 });
     expect(res.body.items.proday).toMatchObject({ enabled: true, price: 20000 });
-    expect(res.body.items.publishslot).toMatchObject({ enabled: true, price: 25000 });
+    expect(res.body.items.publishslot).toMatchObject({ enabled: true, price: 10000 });
     expect(res.body.items.spotlight).toMatchObject({ enabled: true, min: 20000, step: 1000 });
     expect(res.body.items.adcredit).toBeUndefined();
     expect(res.body.cosmetics['color-gold']).toEqual({ kind: 'color', price: 2000 });
+    expect(res.body.cosmetics['badge-taco']).toEqual({ kind: 'badge', price: 3000 });
+    expect(res.body.cosmetics['frame-gold']).toEqual({ kind: 'frame', price: 4000 });
+    expect(res.body.cosmetics['frame-anim-disco']).toEqual({ kind: 'frame', price: 5000 });
+    expect(res.body.cosmetics['frame-anim-tvoff']).toEqual({ kind: 'frame', price: 5000 });
+    expect(res.body.cosmetics['frame-anim-onair']).toBeUndefined();
+    expect(Object.keys(res.body.cosmetics).some((id) => id.startsWith('theme-'))).toBe(false);
     expect(res.body.stickers.fire).toBe('🔥');
     expect(res.body.supporterMin).toBe(10000);
   });
@@ -353,16 +359,28 @@ describe('account items', () => {
     core.state.hiveDown = true;
     expect((await shop('cosmetic', { id: 'frame-gold', to: 'carol' })).status).toBe(503);
     core.state.hiveDown = false;
-    expect(bal('fan')).toBe(100000 - 2000 - 5000);
+    expect(bal('fan')).toBe(100000 - 2000 - 4000);
 
     expect((await send('put', '/points/cosmetics', 'fan', { frame: 'frame-neon' })).status).toBe(400);
     const worn = await send('put', '/points/cosmetics', 'fan', { color: 'color-gold' });
     expect(worn.body).toMatchObject({ owned: ['color-gold'], equipped: { color: 'color-gold' } });
     const pub = await get('/users/bob/cosmetics').expect(200);
     expect(pub.body.owned).toEqual(['frame-neon']);
+    // A gift is owned, never worn for them: the receiver picks it.
+    expect(pub.body.equipped).toEqual({});
     expect(pub.headers['cache-control']).toBe('public, max-age=60');
+    // The whole site's roster lists what each one wears, at once after a change.
+    const roster = await get('/points/cosmetics/worn').expect(200);
+    expect(roster.body.worn.fan).toEqual({ color: 'color-gold' });
+    expect(roster.body.worn.bob).toBeUndefined();
+    expect(roster.headers['cache-control']).toBe('public, max-age=60');
     const off = await send('put', '/points/cosmetics', 'fan', { color: null });
     expect(off.body.equipped).toEqual({});
+    expect((await get('/points/cosmetics/worn')).body.worn.fan).toBeUndefined();
+    // An animated frame costs more than a plain one, and wears in the same slot.
+    expect((await shop('cosmetic', { id: 'frame-anim-pulse' })).status).toBe(201);
+    expect(bal('fan')).toBe(100000 - 2000 - 4000 - 5000);
+    expect((await send('put', '/points/cosmetics', 'fan', { frame: 'frame-anim-pulse' })).body.equipped).toEqual({ frame: 'frame-anim-pulse' });
     expect((await get('/users/A!/cosmetics')).status).toBe(400);
   });
 
@@ -516,7 +534,7 @@ describe('checker items (in process)', () => {
     expect(res.body.order).toMatchObject({ status: 'done', result: { ok: true, kind: 'short' } });
     const grant = await db().collection('publish_slot_grants').findOne();
     expect(grant).toMatchObject({ owner: 'fan', kind: 'short', spendId: res.body.order.id });
-    expect(bal('fan')).toBe(75000);
+    expect(bal('fan')).toBe(90000);
     expect((await shop('publishslot', { kind: 'reel' })).status).toBe(400);
   });
 

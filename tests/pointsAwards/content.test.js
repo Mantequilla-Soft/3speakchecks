@@ -166,6 +166,24 @@ describe('remixedAwards', () => {
     });
 });
 
+describe('uploadAwards', () => {
+    test('every published video and Short in the window, never a story, a draft or an old one', async () => {
+        await db().collection('embed-video').insertMany([
+            { owner: 'maker', hive_permlink: 'v1', status: 'published', createdAt: hoursAgo(2) },
+            { owner: 'maker', hive_permlink: 's1', short: true, status: 'published', createdAt: hoursAgo(2) },
+            { owner: 'maker', hive_permlink: 'st1', short: true, story_posted_at: hoursAgo(2), status: 'published', createdAt: hoursAgo(2) },
+            { owner: 'maker', hive_permlink: 'd1', status: 'draft', createdAt: hoursAgo(2) },
+            { owner: 'maker', status: 'published', createdAt: hoursAgo(2) },
+            { owner: 'maker', hive_permlink: 'old', status: 'published', createdAt: hoursAgo(100) },
+        ]);
+        const got = await c.uploadAwards(ctx());
+        expect(got.sort((a, b) => a.id.localeCompare(b.id))).toEqual([
+            { id: 'upload:short:maker/s1', user: 'maker', kind: 'upload', ref: 'maker/s1' },
+            { id: 'upload:video:maker/v1', user: 'maker', kind: 'upload', ref: 'maker/v1' },
+        ]);
+    });
+});
+
 describe('tipAwards', () => {
     const tip = (over) => ({ trx_id: `t${Math.random()}`, tipper: 'fan', author: 'maker', tippedAt: hoursAgo(1), ...over });
 

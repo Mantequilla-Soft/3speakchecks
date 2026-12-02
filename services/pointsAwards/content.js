@@ -16,6 +16,8 @@
  *   remixed      a remix or reaction of your post by someone else, to you
  *   tip          a tip sent from 3Speak (`supports`: Hive and Lightning), to the
  *                tipper, units = its value in milli-HBD
+ *   upload       every published video (50) or Short (25), to its author; stories
+ *                are left out (they have their own streak)
  */
 
 const { referralsFor, PAID_SOURCES } = require('../adReferrals');
@@ -189,7 +191,20 @@ async function tipAwards({ db, now, launch }) {
     return out;
 }
 
+/** Published uploads in the window (same rows and window as the firsts), one award per post. */
+async function uploadAwards({ db, now, launch }) {
+    const rows = await db.collection('embed-video')
+        .find({ createdAt: { $gte: windowStart(now, launch) }, status: 'published', hive_permlink: { $type: 'string' }, story_posted_at: null },
+            { projection: { _id: 0, owner: 1, short: 1, hive_permlink: 1 } })
+        .limit(5000)
+        .toArray();
+    return rows.map((v) => {
+        const post = v.owner && postKey(v.owner, v.hive_permlink);
+        return post && { id: `upload:${v.short ? 'short' : 'video'}:${post}`, user: v.owner, kind: 'upload', ref: post };
+    }).filter(Boolean);
+}
+
 module.exports = {
-    newFirsts, firstAwards, storyStreakAwards, challengeAwards, remixedAwards, tipAwards, tipMilliHbd,
+    newFirsts, firstAwards, storyStreakAwards, challengeAwards, remixedAwards, tipAwards, tipMilliHbd, uploadAwards,
     SATS_PER_HBD, TIP_MIN_MILLI_HBD,
 };

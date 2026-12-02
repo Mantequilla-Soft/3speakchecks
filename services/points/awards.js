@@ -84,6 +84,7 @@ function perMinute(c, per, max) {
  *   oncePerRef once per ref per account (a remix: once per source post)
  *   tiers      amounts by milestone (the ref), instead of `points`
  */
+const UPLOAD_POINTS = { video: 50, short: 25 };
 const KINDS = {
     // 1 point, the first sign-in of a UTC day (POST /points/daily).
     login: { from: 'hangouts', id: re(`login:(${U}):(${DAY})`), points: LOGIN_POINTS, check: (c) => (mine(c, c.m[1]) ? {} : 'invalid') },
@@ -136,6 +137,14 @@ const KINDS = {
     first: {
         from: 'both', id: re(`first:(${U}):(video|short|story|podcast|stream)`), points: 500,
         check: (c) => (mine(c, c.m[1]) ? { ref: c.m[2] } : 'invalid'),
+    },
+    // A published upload, to its author (owner 2026-12-01): 50 for a video, 25
+    // for a Short (stories are not uploads here). The type is in the id, so the
+    // amount never comes from the sender; ref = the post. The daily publish
+    // limit already bounds it; perDay is a second fence.
+    upload: {
+        from: 'checker', id: re(`upload:(video|short):((${U})/${PERMLINK})`), points: 50, perDay: 10, tiers: UPLOAD_POINTS,
+        check: (c) => (mine(c, c.m[3]) ? { ref: c.m[2], amount: UPLOAD_POINTS[c.m[1]] } : 'invalid'),
     },
     // A video with REACH_MIN_VIEWERS unique signed-in watchers in 7 days; to its author.
     reach: { from: 'checker', id: re(`reach:((${U})/${PERMLINK})`), points: 100, check: (c) => (mine(c, c.m[2]) ? { ref: c.m[1] } : 'invalid') },

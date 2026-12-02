@@ -15,7 +15,7 @@
  *     services/pointsAwards/watching.js  first5, vodtime, listen, finish, reach,
  *                                        playlist, premiere, premheld
  *     services/pointsAwards/content.js   first, referral + invited, storystreak,
- *                                        challenge, remixed, tip
+ *                                        challenge, remixed, tip, upload
  *     services/pointsAwards/hive.js      tag, reply, community, followers
  *     services/pointsAwards/challengeWin.js  challengewin (the weekly Shorts
  *                                        challenge winner, most unique watch time)
@@ -62,7 +62,7 @@ const INTERVAL_MIN = Math.max(5, parseFloat(process.env.POINTS_AWARD_INTERVAL_MI
 // points show right after it; the heavy ones (boards, followers, watching) stay
 // on INTERVAL_MIN. Nothing here touches Magi: minting has its own queue.
 const FAST_INTERVAL_MIN = Math.max(1, parseFloat(process.env.POINTS_AWARD_FAST_INTERVAL_MIN || '1'));
-const FAST_KINDS = new Set(['remix', 'first', 'challenge', 'remixed', 'tip', 'tag', 'reply', 'community']);
+const FAST_KINDS = new Set(['remix', 'first', 'challenge', 'remixed', 'tip', 'tag', 'reply', 'community', 'upload']);
 const FIRST_RUN_MS = Math.max(0, parseFloat(process.env.POINTS_AWARD_FIRST_RUN_MIN || '9')) * 60 * 1000;
 const REMIX_WINDOW_HOURS = 72;
 const LOG = 'points-award-log';
@@ -183,6 +183,7 @@ const FINDERS = [
     ['challengewin', challengeWinAwards],
     ['remixed', content.remixedAwards],
     ['tip', content.tipAwards],
+    ['upload', content.uploadAwards],
     ['tag', hive.tagAwards],
     ['reply', hive.replyAwards],
     ['community', hive.communityAwards],

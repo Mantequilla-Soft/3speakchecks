@@ -1,7 +1,7 @@
 /**
  * The points shop's account items (ported from hangouts lib/shopAccount.ts;
  * services/points/shop.js buys them):
- *   cosmetic      a chat name colour, a badge, an avatar frame or a profile theme,
+ *   cosmetic      a chat name colour, a badge or an avatar frame,
  *                 for yourself or as a gift
  *   proday        a day of 3Speak Pro, for yourself or as a gift
  *   audiolong     one audio upload 20 minutes past the free cap
@@ -58,19 +58,31 @@ function setAccountShopStores(next) { stores = next; }
 
 // ── cosmetics ─────────────────────────────────────────────────────────────
 
-const COSMETIC_KINDS = ['color', 'badge', 'frame', 'theme'];
+// Profile themes were dropped (owner 2026-12-01: the profile has the banner
+// image); nobody had bought one.
+const COSMETIC_KINDS = ['color', 'badge', 'frame'];
 const COSMETIC_PRICE = {
-    color: ['COLOR', 2000], badge: ['BADGE', 3000], frame: ['FRAME', 5000], theme: ['THEME', 10000],
+    color: ['COLOR', 2000], badge: ['BADGE', 3000], frame: ['FRAME', 4000],
 };
+// Animated frames wear in the same slot as the others but cost more (owner 2026-12-01).
+const ANIMATED_FRAME_PRICE = ['FRAME_ANIMATED', 5000];
+// The last five take over the picture for a moment (the site draws them).
+const ANIMATED_FRAMES = ['pulse', 'sonar', 'glow', 'heartbeat', 'disco', 'flicker', 'beat',
+    'flames', 'glitch', 'scanlines', 'static', 'tvoff'];
+const cosmeticPrice = (id, kind) => shopNumber(...(kind === 'frame' && id.startsWith('frame-anim-') ? ANIMATED_FRAME_PRICE : COSMETIC_PRICE[kind]));
+const ofKind = (kind, names) => Object.fromEntries(names.map((n) => [`${kind}-${n}`, kind]));
 /** What can be bought; how each looks is the client's (a colour, an emoji, a frame style). */
 const COSMETIC_IDS = {
-    'color-gold': 'color', 'color-cyan': 'color', 'color-pink': 'color', 'color-green': 'color', 'color-violet': 'color',
-    'badge-flame': 'badge', 'badge-star': 'badge', 'badge-diamond': 'badge', 'badge-crown': 'badge',
-    'frame-gold': 'frame', 'frame-neon': 'frame', 'frame-rainbow': 'frame',
-    'theme-midnight': 'theme', 'theme-sunset': 'theme', 'theme-forest': 'theme',
+    ...ofKind('color', ['gold', 'cyan', 'pink', 'green', 'violet']),
+    ...ofKind('badge', ['flame', 'star', 'diamond', 'crown', 'rocket', 'alien', 'robot', 'unicorn',
+        'ghost', 'dragon', 'lightning', 'mic', 'clapper', 'headphones', 'pizza', 'octopus',
+        'cat', 'dog', 'fox', 'panda', 'penguin', 'frog', 'owl', 'sloth', 'koala', 'hamster',
+        'burger', 'fries', 'hotdog', 'taco', 'donut', 'popcorn']),
+    ...ofKind('frame', ['gold', 'silver', 'ruby', 'emerald', 'neon', 'neonpink', 'rainbow', 'fire',
+        'ice', 'dashed', 'dotted', 'threespeak', ...ANIMATED_FRAMES.map((n) => `anim-${n}`)]),
 };
 function cosmeticsCatalog() {
-    return Object.fromEntries(Object.entries(COSMETIC_IDS).map(([id, kind]) => [id, { kind, price: shopNumber(...COSMETIC_PRICE[kind]) }]));
+    return Object.fromEntries(Object.entries(COSMETIC_IDS).map(([id, kind]) => [id, { kind, price: cosmeticPrice(id, kind) }]));
 }
 
 /** What `user` owns (bought or given). */
@@ -90,6 +102,41 @@ async function cosmeticsOf(user) {
     return { owned, equipped, stickers };
 }
 
+/**
+ * Public: everyone who wears something (GET /points/cosmetics/worn), as
+ * { <user>: { color?, badge?, frame? } }, only what each one owns. One read for
+ * the whole site (the badge on every avatar, like the Pro roster), kept a minute.
+ */
+let wornCache = null;
+const WORN_TTL_MS = 60 * 1000;
+async function wornRoster(now = Date.now()) {
+    if (wornCache && now - wornCache.at < WORN_TTL_MS) return wornCache.worn;
+    const [docs, orders] = await Promise.all([
+        accountShopStores().equipped.find({}, { limit: 20000 }),
+        shopStores().orders.find({ item: 'cosmetic', status: 'done' }, { limit: 50000 }),
+    ]);
+    const owned = new Map();
+    for (const o of orders) {
+        const u = String(o.target || '').toLowerCase();
+        if (!owned.has(u)) owned.set(u, new Set());
+        owned.get(u).add(String(o.data && o.data.id));
+    }
+    const worn = {};
+    for (const d of docs) {
+        const has = owned.get(String(d.user));
+        if (!has) continue;
+        const look = {};
+        for (const [k, id] of Object.entries(d.equipped || {})) {
+            if (COSMETIC_KINDS.includes(k) && COSMETIC_IDS[id] === k && has.has(id)) look[k] = id;
+        }
+        if (Object.keys(look).length) worn[d.user] = look;
+    }
+    wornCache = { at: now, worn };
+    return worn;
+}
+/** Forget the roster (a wear just changed it). */
+function forgetWornRoster() { wornCache = null; }
+
 /** Wear (or take off, null) one per kind; only what the user owns. */
 async function equipCosmetics(user, input) {
     const u = String(user).toLowerCase();
@@ -107,6 +154,7 @@ async function equipCosmetics(user, input) {
     await accountShopStores().equipped.update({ user: u }, {
         $set: { ...set, updatedAt: Date.now() }, ...(Object.keys(unset).length ? { $unset: unset } : {}),
     }, { upsert: true });
+    forgetWornRoster();
     return cosmeticsOf(u);
 }
 
@@ -121,7 +169,7 @@ registerShopItem({
         if ((await ownedCosmetics(to)).includes(id)) {
             throw new ShopError(409, 'owned', to === user ? 'You already have it.' : `@${to} already has it.`);
         }
-        return { price: shopNumber(...COSMETIC_PRICE[kind]), ref: shopRef('cosmetic', to === user ? id : `${id}:${to}`), target: to, data: { id, kind } };
+        return { price: cosmeticPrice(id, kind), ref: shopRef('cosmetic', to === user ? id : `${id}:${to}`), target: to, data: { id, kind } };
     },
     async fulfil(order) { return { id: order.data.id, to: order.target }; },
 });
@@ -405,7 +453,7 @@ registerShopItem({
 });
 
 module.exports = {
-    COSMETIC_IDS, cosmeticsCatalog, ownedCosmetics, cosmeticsOf, equipCosmetics,
+    COSMETIC_IDS, cosmeticsCatalog, ownedCosmetics, cosmeticsOf, equipCosmetics, wornRoster, forgetWornRoster,
     memoryAccountShopStores, accountShopStores, setAccountShopStores,
     PRO_PASS_HOURS, AUDIO_EXTRA_SECONDS, AUDIO_GRANT_DAYS, AUDIO_GRANTS_OPEN_MAX, audioGrants,
     FREEZE_LOOKBACK_DAYS, FREEZES_PER_MONTH, frozenLoginDays, freezesThisMonth, missedDays,

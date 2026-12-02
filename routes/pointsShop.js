@@ -18,7 +18,8 @@
  *   GET  /points/stream-extra               { extraMs } bought for today's streams
  *   GET  /points/audio-grants               { grants } your longer audio uploads
  *   GET  /users/:account/cosmetics          { owned, equipped, stickers } (public, cached 60 s)
- *   PUT  /points/cosmetics                  { color?, badge?, frame?, theme? } (user + ban, 30/min)
+ *   GET  /points/cosmetics/worn             { worn: { <user>: { color?, badge?, frame? } } } (public, cached 60 s)
+ *   PUT  /points/cosmetics                  { color?, badge?, frame? } (user + ban, 30/min)
  *   GET  /channels/:owner/supporters        ?month=YYYY-MM (public, cached 60 s)
  *   GET  /points/supporters                 ?month=YYYY-MM (public, cached 300 s)
  *   GET  /points/requests                   ?role=from|creator
@@ -35,7 +36,7 @@ const { PointsSpendError } = require('../services/points/token');
 const { buy, monthOf, orderFor, shopCatalog, shopStores, ShopError } = require('../services/points/shopItems');
 const { STICKERS, channelRewards, saveChannelRewards, streamExtraMs } = require('../services/points/shopLive');
 const {
-    actOnRequest, audioGrants, channelSupporters, cosmeticsCatalog, cosmeticsOf, equipCosmetics,
+    actOnRequest, audioGrants, channelSupporters, cosmeticsCatalog, cosmeticsOf, equipCosmetics, wornRoster,
     listRequests, spotlightState, supporterBadges, topSupporters, SUPPORTER_MIN,
 } = require('../services/points/shopAccount');
 require('../services/points/commerce'); // the writer's timers
@@ -138,6 +139,15 @@ router.get('/points/audio-grants', pointsGate, requirePointsUser, async (req, re
 router.get('/users/:account/cosmetics', pointsGate, accountParam('account'), async (req, res) => {
     res.set('Cache-Control', 'public, max-age=60');
     return res.json(await cosmeticsOf(req.params.account));
+});
+
+// Everyone who wears something, in one read: the site shows the badge on
+// every avatar from it (like the Pro roster) instead of asking per account.
+router.get('/points/cosmetics/worn', pointsGate, async (_req, res) => {
+    try {
+        res.set('Cache-Control', 'public, max-age=60');
+        return res.json({ worn: await wornRoster() });
+    } catch (err) { return fail(res, err); }
 });
 
 router.put('/points/cosmetics', pointsGate, pointsLimiter(30), requirePointsUser, checkPointsBan, async (req, res) => {
