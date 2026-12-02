@@ -116,6 +116,8 @@ const collection = lazyCollections(async (db) => {
     await ensureIndex(c, { tx: 1, at: 1 });
     // The mint queue: earnings not on Magi yet, oldest first.
     await ensureIndex(c, { mint: 1, at: 1 }, { partialFilterExpression: { delta: { $gt: 0 } } });
+    // The "Points earned" leaderboard: earnings inside a window, every account.
+    await ensureIndex(c, { at: -1 }, { partialFilterExpression: { delta: { $gt: 0 } } });
     // The chain keeps them for good; the wallet's history needs about a year.
     await ensureIndex(c, { expiresAt: 1 }, { expireAfterSeconds: 0 });
     return c;
