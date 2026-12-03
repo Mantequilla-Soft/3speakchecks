@@ -47,6 +47,13 @@ const SPEND_GIVE_UP_MS = 60 * 60 * 1000;
 /** How long a request waits for its burn before answering "pending". */
 const SPEND_WAIT_MS = Math.max(0, Number(process.env.POINTS_SPEND_WAIT_MS ?? 30_000) || 0);
 const SPEND_POLL_MS = 1500;
+/** A fast spend (opts.fast) with a burn the wallet signed: how long to look for
+ *  it on Hive before falling back to waiting for Magi. */
+const FAST_HIVE_WAIT_MS = Math.max(0, Number(process.env.POINTS_FAST_HIVE_WAIT_MS ?? 10_000) || 0);
+const FAST_HIVE_POLL_MS = 1000;
+/** A server-signed spend is reserved before its broadcast; a reservation this
+ *  old without a broadcast never went out (it stops counting, the follower fails it). */
+const RESERVE_MAX_MS = 2 * 60 * 1000;
 /** The running predictions hangouts reports (POST /points/internal/polls-live):
  *  a report older than this says nothing, and then only stakes older than
  *  ORPHAN_STAKE_MAX_AGE_MS count as orphaned. */
@@ -65,13 +72,18 @@ const mintIntervalMin = () => envInt('POINTS_MINT_INTERVAL_MIN', 1440, 1);
  *   status: 'new'|'sent'|'ok'|'failed', tx?, sentAt?, tries, error?, createdAt, users: [names] }
  * (`users` is new in the checker, for the GDPR export.)
  *
- * A spend: { id, user, amount, purpose, tx (unique: one burn pays for one thing),
- *   signedBy: 'server'|'user', status: 'sent'|'ok'|'failed'|'refunded'|'unknown', error?,
+ * A spend: { id, user, amount, purpose, tx (unique: one burn pays for one thing;
+ *   `reserve:<id>` until the server broadcast it),
+ *   signedBy: 'server'|'user', status: 'reserved'|'sent'|'ok'|'failed'|'refunded'|'unknown'|'reversed', error?,
  *   result? (what the completer returned), settled? (stakes: paid out or refunded),
  *   createdAt, doneAt?, offchain? (true: a Mongo spend while the token is off, tx `mongo:<id>`),
  *   live? (true: hangouts plays the room effect and completes it, POST /points/internal/complete),
  *   clientId? (hangouts' own id for the spend: a repeat returns the same spend), channel? (supporters),
- *   completedAt? }
+ *   completedAt?,
+ *   fast? + chain? (a fast spend, opts.fast: granted as soon as its burn was sent;
+ *   chain 'sent' until Magi confirms it ('ok'), or 'failed' and the spend 'reversed':
+ *   the points came back and what it bought was taken back where that can be done),
+ *   chainError?, chainDoneAt? }
  * purpose: { type: 'boost', room, message, displayName?, recipient, minUsd }
  *        | { type: 'stake', room, poll, option }
  *        | { type: 'promote', room: 'promote:<author>/<permlink>', author, permlink, days }
@@ -123,6 +135,27 @@ function memoryTokenStore() {
                 .slice(0, limit).map((d) => ({ ...d }));
         },
         async pendingSpends(limit) { return [...spends.values()].filter((d) => d.status === 'sent').slice(0, limit).map((d) => ({ ...d })); },
+        async updateChain(id, from, patch) {
+            const cur = spends.get(id);
+            if (!cur || cur.chain !== from) return null;
+            const next = { ...cur, ...patch };
+            spends.set(id, next);
+            return { ...next };
+        },
+        async unconfirmedTotal(user, upTo, now = Date.now()) {
+            return [...spends.values()]
+                .filter((d) => d.user === user && (d.status === 'sent' || d.chain === 'sent' || (d.status === 'reserved' && d.createdAt > now - RESERVE_MAX_MS)))
+                .filter((d) => !upTo || d.createdAt < upTo.createdAt || (d.createdAt === upTo.createdAt && d.id <= upTo.id))
+                .reduce((n, d) => n + d.amount, 0);
+        },
+        async unconfirmedFast(limit) { return [...spends.values()].filter((d) => d.chain === 'sent').slice(0, limit).map((d) => ({ ...d })); },
+        async expireReserved(before) {
+            let n = 0;
+            for (const d of spends.values()) {
+                if (d.status === 'reserved' && d.createdAt < before) { Object.assign(d, { status: 'failed', error: 'not sent', doneAt: Date.now() }); n += 1; }
+            }
+            return n;
+        },
         async unsettledStakes(limit) {
             return [...spends.values()].filter((d) => d.purpose.type === 'stake' && d.status === 'ok' && !d.settled).slice(0, limit).map((d) => ({ ...d }));
         },
@@ -168,6 +201,7 @@ const collections = lazyCollections(async (db) => {
     await ensureIndex(spends, { user: 1, createdAt: -1 });
     await ensureIndex(spends, { clientId: 1 }, { unique: true, partialFilterExpression: { clientId: { $type: 'string' } } });
     await ensureIndex(spends, { live: 1, status: 1, doneAt: 1 }, { partialFilterExpression: { live: true } });
+    await ensureIndex(spends, { chain: 1, createdAt: 1 }, { partialFilterExpression: { chain: 'sent' } });
     return { state, batches, spends };
 });
 
@@ -262,6 +296,35 @@ const mongoTokenStore = {
         const c = await collections();
         if (!c) return fallback.pendingSpends(limit);
         return c.spends.find({ status: 'sent' }, noId).sort({ createdAt: 1 }).limit(limit).toArray();
+    },
+    /** Move a fast spend's chain side on, from `from` only: null when another caller did. */
+    async updateChain(id, from, patch) {
+        const c = await collections();
+        if (!c) return fallback.updateChain(id, from, patch);
+        return c.spends.findOneAndUpdate({ id, chain: from }, { $set: patch }, { ...noId, returnDocument: 'after' });
+    },
+    /** The points of `user` still on their way out on chain (reserved, sent, fast and
+     *  unconfirmed); with `upTo` (a spend) only the ones before it and itself. */
+    async unconfirmedTotal(user, upTo, now = Date.now()) {
+        const c = await collections();
+        if (!c) return fallback.unconfirmedTotal(user, upTo, now);
+        const before = upTo ? [{ $or: [{ createdAt: { $lt: upTo.createdAt } }, { createdAt: upTo.createdAt, id: { $lte: upTo.id } }] }] : [];
+        const [r] = await c.spends.aggregate([
+            { $match: { user, $and: [{ $or: [{ status: 'sent' }, { chain: 'sent' }, { status: 'reserved', createdAt: { $gt: now - RESERVE_MAX_MS } }] }, ...before] } },
+            { $group: { _id: null, n: { $sum: '$amount' } } },
+        ]).toArray();
+        return r ? r.n : 0;
+    },
+    async unconfirmedFast(limit) {
+        const c = await collections();
+        if (!c) return fallback.unconfirmedFast(limit);
+        return c.spends.find({ chain: 'sent' }, noId).sort({ createdAt: 1 }).limit(limit).toArray();
+    },
+    async expireReserved(before) {
+        const c = await collections();
+        if (!c) return fallback.expireReserved(before);
+        const r = await c.spends.updateMany({ status: 'reserved', createdAt: { $lt: before } }, { $set: { status: 'failed', error: 'not sent', doneAt: Date.now() } });
+        return r.modifiedCount || 0;
     },
     async unsettledStakes(limit) {
         const c = await collections();
@@ -644,6 +707,13 @@ function registerSpendCompleter(type, fn) {
     completers.set(type, fn);
 }
 
+const undoers = new Map();
+/** How to take back what a fast spend gave when its burn fails on chain after
+ *  all (best effort: a live effect that played stays played). */
+function registerSpendUndo(type, fn) {
+    undoers.set(type, fn);
+}
+
 /** The custom_json the user signs when the server may not sign for them. */
 function burnOp(user, amount) {
     return contractCallOp(user, 'burn', { amount: String(amount) }, BURN_RC_LIMIT);
@@ -741,6 +811,12 @@ async function checkSpend(spend, now = Date.now()) {
     // Confirmed: exactly one caller gets past this.
     const won = await store.updateSpend(spend.id, ['sent'], { status: 'ok', doneAt: now });
     if (!won) return (await store.getSpend(spend.id))?.status ?? 'ok';
+    await applySpend(spend, now);
+    return complete(won);
+}
+
+/** A spend's move on chain, now in Mongo too (confirmed, or fast). */
+async function applySpend(spend, now) {
     if (spend.purpose.type === 'transfer') {
         // Moved on Magi already: both sides follow in Mongo, and neither row is
         // minted or burned again (`chain`).
@@ -754,14 +830,149 @@ async function checkSpend(spend, now = Date.now()) {
         await pointsStore().apply(new Map([[spend.user, -spend.amount]]));
         await ledgerStore().insert([newRow(spend.user, -spend.amount, 'spend', now, spend.purpose.room, 'burn')]).catch(() => undefined);
     }
-    return complete(won);
+}
+
+// ── fast spends ───────────────────────────────────────────────────────────
+//
+// A shop order, a promotion or points sent (opts.fast) does not wait the
+// 30-60 s Magi takes: once the burn (or transfer) is out on Hive and the chain
+// balance covers it next to every other spend still on its way, the spend is
+// granted at once (Mongo, ledger, completer) and the follower (spendTick) only
+// checks Magi agrees. If it does not (failed, not this spend, or no answer
+// within the hour) the spend is REVERSED: the points come back without a mint
+// (`void:<id>` rows) and the type's undo takes back what can be taken back.
+// A completer that throws at once refunds with a held row (`hold:<id>`): minted
+// once the burn is confirmed, voided when it fails, so Mongo always ends at
+// what is on chain plus the earnings not minted yet.
+
+const heldRefundRowId = (spendId) => `rf-${spendId}`;
+
+/** The held refund of a fast spend follows its chain side: minted once
+ *  confirmed, never when the burn failed. Idempotent, safe in any order. */
+async function settleHeldRefund(spend) {
+    if (!spend || spend.status !== 'refunded') return;
+    const id = heldRefundRowId(spend.id);
+    if (spend.chain === 'ok') await ledgerStore().setMint([id], null, `hold:${spend.id}`);
+    else if (spend.chain === 'failed') await ledgerStore().setMint([id], `void:${spend.id}`, `hold:${spend.id}`);
+}
+
+/** Granted at once: null when the follower settled it first (then wait as usual). */
+async function fastAccept(spend) {
+    const now = Date.now();
+    const won = await store.updateSpend(spend.id, ['sent'], { status: 'ok', doneAt: now, fast: true, chain: 'sent' });
+    if (!won) return null;
+    await applySpend(won, now);
+    const state = await complete(won);
+    const cur = (await store.getSpend(spend.id)) ?? won;
+    if (state === 'refunded') throw new PointsSpendError(409, 'failed', `${cur.error ?? 'It could not happen any more.'} Your points are back.`);
+    return { state: 'done', spend: cur, result: cur.result, balance: await pointsStore().get(spend.user) };
+}
+
+/** A fast spend whose chain side failed: the points come back, what it bought goes. Once. */
+async function reverseFast(spend, why, now = Date.now()) {
+    const flipped = await store.updateChain(spend.id, 'sent', { chain: 'failed', chainError: why, chainDoneAt: now });
+    if (!flipped) return false;
+    // Exactly one of the completer's refund and this gives the points back.
+    const claimed = await store.updateSpend(spend.id, ['ok'], { status: 'reversed', error: why });
+    if (!claimed) {
+        await settleHeldRefund(flipped);
+        console.warn(`[Points] fast spend ${spend.id} (${spend.tx}) failed on chain (${why}); it was refunded already, nothing to mint`);
+        return true;
+    }
+    const room = spend.purpose.room;
+    const tag = `void:${spend.id}`;
+    if (spend.purpose.type === 'transfer') {
+        const to = spend.purpose.to;
+        await pointsStore().apply(new Map([[spend.user, spend.amount], [to, -spend.amount]]));
+        await ledgerStore().insert([
+            newRow(spend.user, spend.amount, 'transfer', now, room, tag),
+            newRow(to, -spend.amount, 'transfer', now, spend.user, tag),
+        ]).catch(() => undefined);
+    } else {
+        await pointsStore().apply(new Map([[spend.user, spend.amount]]));
+        await ledgerStore().insert([newRow(spend.user, spend.amount, 'refund', now, room, tag)]).catch(() => undefined);
+    }
+    const undo = undoers.get(spend.purpose.type);
+    let took = 'nothing to take back';
+    if (undo) {
+        try {
+            await undo(claimed, why);
+            took = `${spend.purpose.type} taken back`;
+        } catch (err) {
+            took = `could not take back the ${spend.purpose.type}: ${err instanceof Error ? err.message : String(err)}`;
+        }
+    }
+    console.warn(`[Points] fast spend ${spend.id} (${spend.tx}) of ${spend.user} failed on chain (${why}): ${spend.amount} points back, ${took}`);
+    return true;
+}
+
+/** The follower for a fast spend: 'pending', 'confirmed', 'reversed' or 'done' (settled before). */
+async function checkFast(spend, now = Date.now()) {
+    let t;
+    try { t = await magi().tx(spend.tx); } catch { t = undefined; }
+    if (!t || t.status === 'pending') {
+        if (now - spend.createdAt <= SPEND_GIVE_UP_MS) return 'pending';
+        return (await reverseFast(spend, 'Unconfirmed after an hour.', now)) ? 'reversed' : 'done';
+    }
+    if (t.status === 'failed' || !burnMatches(t, spend.user, spend.amount, spend.purpose)) {
+        const why = t.status === 'failed' ? (t.error ?? 'failed') : 'That transaction is not this spend.';
+        return (await reverseFast(spend, why, now)) ? 'reversed' : 'done';
+    }
+    const won = await store.updateChain(spend.id, 'sent', { chain: 'ok', chainDoneAt: now });
+    if (!won) return 'done';
+    await settleHeldRefund(won);
+    return 'confirmed';
+}
+
+/** The ops of a Hive transaction from either API shape. */
+function hiveOps(tx) {
+    return (tx?.operations ?? []).map((o) => (Array.isArray(o) ? { type: o[0], value: o[1] } : o));
+}
+const sameList = (a, b) => JSON.stringify([...(a ?? [])].sort()) === JSON.stringify([...(b ?? [])].sort());
+
+/** A wallet-signed burn is on Hive and is exactly this spend's contract call. */
+async function walletBurnOnHive(txid, user, amount, purpose) {
+    const { action, payload } = spendCall(purpose, amount);
+    const want = contractCallOp(user, action, payload, BURN_RC_LIMIT);
+    const deadline = Date.now() + FAST_HIVE_WAIT_MS;
+    for (;;) {
+        let tx = null;
+        try { tx = await hiveClient().call('account_history_api', 'get_transaction', { id: txid, include_reversible: true }); } catch { tx = null; }
+        if (tx) {
+            const ops = hiveOps(tx);
+            if (ops.length !== 1) return false;
+            const { type, value: op } = ops[0];
+            if (!/^custom_json(_operation)?$/.test(String(type))) return false;
+            return op.id === want.id && op.json === want.json
+                && sameList(op.required_auths, want.required_auths) && sameList(op.required_posting_auths, want.required_posting_auths);
+        }
+        if (Date.now() >= deadline) return false;
+        await sleep(FAST_HIVE_POLL_MS);
+    }
+}
+
+/** The chain balance covers this spend next to the ones on their way before it. */
+async function coveredOnChain(spend) {
+    let onChain;
+    try { onChain = await chainBalance(spend.user); } catch { return false; }
+    return (await store.unconfirmedTotal(spend.user, spend)) <= onChain;
 }
 
 /** Settle a spend once and give its points back. `uncompleted`: only while
  *  hangouts has not completed it (its room effect has not played). */
 async function refund(spend, reason, { uncompleted = false } = {}) {
     if (!(await store.settleSpend(spend.id, { uncompleted }))) return false;
-    await store.updateSpend(spend.id, ['ok'], { status: 'refunded', error: reason });
+    const now = await store.updateSpend(spend.id, ['ok'], { status: 'refunded', error: reason });
+    // A fast spend reversed meanwhile gave the points back already.
+    if (!now && spend.fast) return false;
+    if (spend.fast && now && now.chain !== 'ok') {
+        // Its burn is not confirmed yet: the refund is minted only once it is.
+        const at = Date.now();
+        await pointsStore().apply(new Map([[spend.user, spend.amount]]));
+        await ledgerStore().insert([{ ...newRow(spend.user, spend.amount, 'refund', at, spend.purpose.room, `hold:${spend.id}`), id: heldRefundRowId(spend.id) }]).catch(() => undefined);
+        await settleHeldRefund(await store.getSpend(spend.id));
+        return true;
+    }
     await applyPointsNow(new Map([[spend.user, spend.amount]]), 'refund', spend.purpose.room);
     return true;
 }
@@ -803,6 +1014,10 @@ function docExtras(doc) {
 }
 
 const newSpendId = () => `sp-${Date.now().toString(36)}-${crypto.randomBytes(5).toString('hex')}`;
+/** createdAt of a new spend, never twice the same here: of two spends the
+ *  earlier one counts first against the chain balance (unconfirmedTotal). */
+let lastSpendAt = 0;
+const spendCreatedAt = () => { lastSpendAt = Math.max(Date.now(), lastSpendAt + 1); return lastSpendAt; };
 
 /**
  * Spend `amount` of the user's points on `purpose`, burn first.
@@ -812,40 +1027,69 @@ const newSpendId = () => `sp-${Date.now().toString(36)}-${crypto.randomBytes(5).
  * wallet to sign, and the client sends the same request again with the txid
  * as `burnTx`. Waits up to `waitMs` for Magi; after that the spend finishes
  * in the background (spendTick) and the caller answers "pending".
+ *
+ * A server-signed spend is reserved before it is broadcast, so two at once
+ * cannot both count on the same points (the chain balance has to cover every
+ * spend still on its way). `opts.fast` (not for live spends): grant it as soon
+ * as the burn is out on Hive instead of waiting for Magi (see "fast spends").
  */
 async function spendOnChain(user, amount, purpose, opts = {}) {
     const u = String(user).toLowerCase();
     const amt = Math.floor(amount);
-    let tx;
-    let signedBy;
+    const fast = !!opts.fast && !opts.doc?.live;
+    const unavailable = () => new PointsSpendError(503, 'unavailable', 'Points cannot be spent right now. Try again in a minute.');
+    let spend;
     if (opts.burnTx) {
         const id = String(opts.burnTx).trim().toLowerCase();
         if (!/^[0-9a-f]{40}$/.test(id)) throw new PointsSpendError(400, 'invalid', 'That is not a transaction id.');
         const t = await magi().tx(id).catch(() => null);
         // Not seen yet is fine (checked again when it is); a different call is not.
         if (t && !burnMatches(t, u, amt, purpose)) throw new PointsSpendError(400, 'invalid', 'That transaction is not this spend.');
-        tx = id;
-        signedBy = 'user';
+        spend = {
+            id: newSpendId(), user: u, amount: amt, purpose, tx: id, signedBy: 'user', status: 'sent', createdAt: spendCreatedAt(), ...docExtras(opts.doc),
+        };
+        if (!(await store.insertSpend(spend))) throw new PointsSpendError(409, 'used', 'That transaction already paid for something.');
+        // Magi has not settled it yet: fast when Hive has exactly this call and the balance covers it.
+        if (fast && (!t || t.status === 'pending') && await walletBurnOnHive(id, u, amt, purpose) && await coveredOnChain(spend)) {
+            const done = await fastAccept(spend);
+            if (done) return done;
+        }
     } else {
         let onChain;
-        try { onChain = await chainBalance(u); } catch { throw new PointsSpendError(503, 'unavailable', 'Points cannot be spent right now. Try again in a minute.'); }
+        try { onChain = await chainBalance(u); } catch { throw unavailable(); }
         if (onChain < amt) throw await insufficient(u, amt, onChain);
         const key = spendSignerKey();
         if (!key) throw signNeeded(u, amt, purpose);
+        const id = newSpendId();
+        spend = {
+            id, user: u, amount: amt, purpose, tx: `reserve:${id}`, signedBy: 'server', status: 'reserved', createdAt: spendCreatedAt(), ...docExtras(opts.doc),
+        };
+        if (!(await store.insertSpend(spend))) throw new PointsSpendError(409, 'used', 'That transaction already paid for something.');
+        const notSent = (error) => store.updateSpend(id, ['reserved'], { status: 'failed', error, doneAt: Date.now() }).catch(() => undefined);
+        // Every spend still on its way before this one counts, and this one: of
+        // two at once (a double click) the first goes, the second is refused.
+        let onItsWay;
+        try { onItsWay = await store.unconfirmedTotal(u, spend); } catch { await notSent('not sent'); throw unavailable(); }
+        if (onItsWay > onChain) {
+            await notSent('Not enough points next to the spends still on their way.');
+            throw await insufficient(u, amt, Math.max(0, onChain - (onItsWay - amt)));
+        }
+        let tx;
         try {
             const { action, payload } = spendCall(purpose, amt);
             tx = await magi().call(u, key, action, payload, BURN_RC_LIMIT);
         } catch (err) {
+            await notSent('not sent');
             // The user removed (or never gave) the posting authority: their wallet signs.
             if (MISSING_AUTHORITY_RE.test(err instanceof Error ? err.message : String(err))) throw signNeeded(u, amt, purpose);
-            throw new PointsSpendError(503, 'unavailable', 'Points cannot be spent right now. Try again in a minute.');
+            throw unavailable();
         }
-        signedBy = 'server';
+        spend = (await store.updateSpend(id, ['reserved'], { status: 'sent', tx })) ?? { ...spend, status: 'sent', tx };
+        if (fast) {
+            const done = await fastAccept(spend);
+            if (done) return done;
+        }
     }
-    const spend = {
-        id: newSpendId(), user: u, amount: amt, purpose, tx, signedBy, status: 'sent', createdAt: Date.now(), ...docExtras(opts.doc),
-    };
-    if (!(await store.insertSpend(spend))) throw new PointsSpendError(409, 'used', 'That transaction already paid for something.');
 
     const deadline = Date.now() + (opts.waitMs ?? SPEND_WAIT_MS);
     for (;;) {
@@ -1007,6 +1251,8 @@ async function refundOrphanStakes(now = Date.now()) {
 async function spendTick(now = Date.now()) {
     if (tokenConfigured()) {
         for (const s of await store.pendingSpends(50)) await checkSpend(s, now).catch(() => undefined);
+        for (const s of await store.unconfirmedFast(50)) await checkFast(s, now).catch(() => undefined);
+        await store.expireReserved(now - RESERVE_MAX_MS).catch(() => 0);
     }
     await refundOrphanStakes(now).catch(() => 0);
     await refundUnfinishedLive(now).catch(() => 0);
@@ -1038,7 +1284,7 @@ function resetPointsToken() {
 module.exports = {
     SPEND_WAIT_MS, memoryTokenStore, setTokenStore, tokenStore, setTokenEnabled, tokenConfigured, tokenInfo, tokenLive,
     chainBalance, existingAccounts, mintBatchId, buildMintBatch, mintTick,
-    PointsSpendError, registerSpendCompleter, burnOp, spendSignerKey, insufficient, checkSpend, spendOnChain, spendNow,
+    PointsSpendError, registerSpendCompleter, registerSpendUndo, checkFast, burnOp, spendSignerKey, insufficient, checkSpend, spendOnChain, spendNow,
     spendStatus, refundSpend, completeLiveSpend, refundUnfinishedLive, settlePrediction, setLivePolls, setStakeLiveCheck, refundOrphanStakes, spendTick,
     startPointsToken, resetPointsToken, rcTick, minterRc,
 };

@@ -647,6 +647,64 @@ describe('with the 3SP token', () => {
     expect((await orders().findOne({ item: 'cosmetic' })).status).toBe('refunded');
   });
 
+  test('fast: asked for every order that is done at once, never for a held one', async () => {
+    expect((await shop('cosmetic', { id: 'badge-star' })).status).toBe(201);
+    expect((await shop('suggestpoll', { room: ROOM, question: 'Next game?', options: ['Chess', 'Go'] })).status).toBe(201);
+    const [cosmetic, held] = [...core.state.spends.values()];
+    expect(cosmetic.fast).toBe(true);
+    expect(held.fast).toBeUndefined();
+  });
+
+  test('a fast cosmetic whose burn fails on chain after all: the order is reversed and it is no longer owned or worn', async () => {
+    const res = await shop('cosmetic', { id: 'color-gold' });
+    expect(res.status).toBe(201);
+    await send('put', '/points/cosmetics', 'fan', { color: 'color-gold' }).expect(200);
+    expect((await get('/points/cosmetics/worn')).body.worn.fan).toEqual({ color: 'color-gold' });
+    await core.reverseSpend(res.body.order.spendId);
+    expect((await orders().findOne({ id: res.body.order.id })).status).toBe('reversed');
+    const pub = (await get('/users/fan/cosmetics')).body;
+    expect(pub.owned).toEqual([]);
+    expect(pub.equipped).toEqual({});
+    expect((await get('/points/cosmetics/worn')).body.worn.fan).toBeUndefined();
+    // Bought again later, it is owned again.
+    expect((await shop('cosmetic', { id: 'color-gold' })).status).toBe(201);
+  });
+
+  test('reversed: the grant goes for a publish slot, a streak freeze, a longer audio upload and the stream minutes', async () => {
+    const slot = await shop('publishslot', { kind: 'short' });
+    await core.reverseSpend(slot.body.order.spendId);
+    expect(await db().collection('publish_slot_grants').countDocuments()).toBe(0);
+
+    const audio = await shop('audiolong');
+    await core.reverseSpend(audio.body.order.spendId);
+    expect(await db().collection('audio_length_grants').countDocuments({ user: 'fan' })).toBe(0);
+
+    const now = Date.now();
+    const day = (d) => new Date(now - d * DAY).toISOString().slice(0, 10);
+    core.state.logins.set('fan', new Set([day(4), day(3), day(1)]));
+    const freeze = await shop('streakfreeze', { day: day(2) });
+    expect(freeze.status).toBe(201);
+    await core.reverseSpend(freeze.body.order.spendId);
+    const { missedDays } = require('../../services/points/shopAccount');
+    expect(await missedDays('fan')).toContain(day(2));
+
+    const minutes = await shop('minutes');
+    expect(await streamExtraMs('fan')).toBe(EXTRA_MINUTES_MS);
+    await core.reverseSpend(minutes.body.order.spendId);
+    expect(await streamExtraMs('fan')).toBe(0);
+  });
+
+  test('reversed: what it counted for the supporters goes too; an order not done is left alone', async () => {
+    const res = await shop('highlight', { room: ROOM, text: 'hey' });
+    const { channelSupporters } = require('../../services/points/shopAccount');
+    expect(await channelSupporters('alice')).toEqual([{ user: 'fan', points: 500 }]);
+    await core.reverseSpend(res.body.order.spendId);
+    expect(await channelSupporters('alice')).toEqual([{ user: 'fan', points: 0 }]);
+    // Reversed once: a second reverse finds no done order.
+    await core.state.undoers.get('shop')({ id: res.body.order.spendId, purpose: core.state.spends.get(res.body.order.spendId).purpose }, 'again');
+    expect(await channelSupporters('alice')).toEqual([{ user: 'fan', points: 0 }]);
+  });
+
   test('the completer finds no order: the spend is refunded', async () => {
     const complete = core.state.completers.get('shop');
     await expect(complete({ id: 'sp-x', purpose: { type: 'shop', order: 'so-none' } })).rejects.toThrow('That order is gone.');

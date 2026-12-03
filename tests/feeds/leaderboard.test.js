@@ -243,3 +243,101 @@ describe('GET /leaderboard/badges/:username', () => {
     expect((await get('/leaderboard/badges/nobody').expect(200)).body.badges).toEqual([]);
   });
 });
+
+// 3Speak Points (owner 2026-12-02): `points_balance` is what an account holds
+// now (every window alike), `points_earned` the earnings inside the window from
+// the points ledger, without transfers, refunds, payouts, prediction winnings,
+// spends and expiries. The platform accounts never place.
+describe('points boards', () => {
+  const points = () => db().collection('points');
+  const ledger = () => db().collection('points-ledger');
+  const ago = (days) => new Date(Date.now() - days * F.DAY);
+  let n = 0;
+  const earn = (user, delta, kind, daysAgo = 1) => ({ id: `r${n += 1}`, user, delta, kind, at: ago(daysAgo), tx: null });
+
+  beforeEach(async () => {
+    await points().insertMany([
+      { user: 'cal', balance: 900 },
+      { user: 'abe', balance: 400 },
+      { user: 'bea', balance: 400 },
+      { user: 'nil', balance: 0 },
+      { user: 'threespeak-pro', balance: 99999 },   // the minter
+      { user: 'threespeak', balance: 5000 },
+      { user: 'mantequilla-soft', balance: 5000 },
+      { user: 'badadib', balance: 8000 },           // leaderboard-excluded
+      { user: 'hush', balance: 7000 },              // moderation-hidden
+    ]);
+    await ledger().insertMany([
+      earn('abe', 300, 'quest'),
+      earn('abe', 50, 'watch', 3),
+      earn('abe', 1000, 'transfer'),                // received: not earned
+      earn('abe', 500, 'refund'),
+      earn('abe', 500, 'payout'),
+      earn('abe', 500, 'prediction'),
+      earn('abe', -200, 'spend'),
+      earn('bea', 120, 'upload'),
+      earn('bea', 400, 'stream', 20),               // in 30d, not in 7d
+      earn('cal', 10, 'login'),
+      earn('cal', 5000, 'first', 400),              // only all-time
+      earn('threespeak-pro', 9000, 'quest'),
+      earn('badadib', 9000, 'quest'),
+    ]);
+    await F.hideCreator(db(), 'hush');
+  });
+
+  test('balance: highest first, ties by name, no zero, platform or excluded accounts, every window alike', async () => {
+    for (const window of ['7d', 'all']) {
+      const res = await get('/leaderboard', { metric: 'points_balance', window }).expect(200);
+      expect(res.body).toMatchObject({ success: true, metric: 'points_balance', window, total: 3, has_more: false, from: null });
+      expect(res.body.entries).toEqual([
+        { rank: 1, user: 'cal', points_balance: 900, points_earned: window === 'all' ? 5010 : 10 },
+        { rank: 2, user: 'abe', points_balance: 400, points_earned: 350 },
+        { rank: 3, user: 'bea', points_balance: 400, points_earned: window === 'all' ? 520 : 120 },
+      ]);
+      expect(typeof res.body.updated_at).toBe('string');
+    }
+  });
+
+  test('earned: only earning kinds inside the window', async () => {
+    const week = await get('/leaderboard', { metric: 'points_earned', window: '7d' }).expect(200);
+    expect(week.body.entries.map((e) => [e.rank, e.user, e.points_earned])).toEqual([[1, 'abe', 350], [2, 'bea', 120], [3, 'cal', 10]]);
+    expect(Date.parse(week.body.from)).toBe(ago(7).getTime());
+
+    const month = await get('/leaderboard', { metric: 'points_earned', window: '30d' }).expect(200);
+    expect(month.body.entries.map((e) => [e.user, e.points_earned])).toEqual([['bea', 520], ['abe', 350], ['cal', 10]]);
+
+    const all = await get('/leaderboard', { metric: 'points_earned', window: 'all' }).expect(200);
+    expect(all.body.entries.map((e) => [e.user, e.points_earned])).toEqual([['cal', 5010], ['bea', 520], ['abe', 350]]);
+    expect(all.body.from).toBeNull();
+  });
+
+  test('pages and ranks continue', async () => {
+    const res = await get('/leaderboard', { metric: 'points_balance', limit: 2, page: 2 }).expect(200);
+    expect(res.body).toMatchObject({ page: 2, limit: 2, total: 3, has_more: false });
+    expect(res.body.entries.map((e) => [e.rank, e.user])).toEqual([[3, 'bea']]);
+  });
+
+  test('a user\'s stat line carries both points metrics and their ranks, with or without a rollup row', async () => {
+    await board().insertOne(row('bea', '7d', { video_uploads: 2 }));
+    const bea = (await get('/leaderboard/user/bea', { window: '7d' }).expect(200)).body;
+    expect(bea).toMatchObject({ found: true, stats: { video_uploads: 2, points_balance: 400, points_earned: 120 } });
+    // A tie shares the rank (users strictly ahead + 1), as on every other metric.
+    expect(bea.ranks).toMatchObject({ video_uploads: 1, points_balance: 2, points_earned: 2 });
+
+    const abe = (await get('/leaderboard/user/abe', { window: '7d' }).expect(200)).body;
+    expect(abe).toMatchObject({ found: false, stats: { video_uploads: 0, points_balance: 400, points_earned: 350 } });
+    expect(abe.ranks).toMatchObject({ video_uploads: null, points_balance: 2, points_earned: 1 });
+  });
+
+  test('excluded, platform and empty accounts have no points rank', async () => {
+    for (const user of ['badadib', 'threespeak-pro', 'nobody']) {
+      const body = (await get(`/leaderboard/user/${user}`).expect(200)).body;
+      expect(body.ranks).toMatchObject({ points_balance: null, points_earned: null });
+    }
+  });
+
+  test('the summary and the topic boards stay without points', async () => {
+    const summary = (await get('/leaderboard/summary').expect(200)).body;
+    expect(Object.keys(summary.boards)).not.toContain('points_balance');
+  });
+});

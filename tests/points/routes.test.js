@@ -192,18 +192,22 @@ describe('POST /points/transfer with the token', () => {
         expect(ctx.support).toEqual([['fan', 'alice', 700]]);
     });
 
-    test('pending until Magi answers, then finished in the background; the spend is readable by its owner only', async () => {
+    test('done at once while Magi has not answered yet (fast), confirmed in the background; the spend is readable by its owner only', async () => {
         ctx.points.balances.set('fan', 5000);
         ctx.magi.state.auto = false;
-        const res = await send({ to: 'alice', amount: 700 }).expect(202);
-        expect(res.body).toMatchObject({ pending: true });
+        const res = await send({ to: 'alice', amount: 700 }).expect(201);
+        expect(res.body).toEqual({ balance: 4300, to: 'alice', amount: 700 });
+        expect(ctx.points.balances.get('alice')).toBe(1700);
+        const [spend] = [...ctx.token.spends.values()];
+        expect(spend).toMatchObject({ status: 'ok', fast: true, chain: 'sent' });
         const { tx, user, action, payload } = ctx.magi.calls[0];
         ctx.magi.apply(tx, user, action, payload);
         await spendTick();
+        expect(ctx.token.spends.get(spend.id).chain).toBe('ok');
         expect(ctx.points.balances.get('alice')).toBe(1700);
-        const status = await get(`/points/spends/${res.body.spendId}`, asUser('fan')).expect(200);
+        const status = await get(`/points/spends/${spend.id}`, asUser('fan')).expect(200);
         expect(status.body).toMatchObject({ status: 'ok', type: 'transfer', amount: 700, balance: 4300 });
-        await get(`/points/spends/${res.body.spendId}`, asUser('alice')).expect(404);
+        await get(`/points/spends/${spend.id}`, asUser('alice')).expect(404);
         await get(`/points/spends/${'x'.repeat(70)}`, asUser('fan')).expect(400);
         await get('/points/spends/mp-123', asUser('fan')).expect(404);
     });

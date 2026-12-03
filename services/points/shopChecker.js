@@ -108,6 +108,14 @@ function checkerItem(spec) {
         async fulfil(order) {
             return checkerGrant(spec.id, { ...order.data, spendId: order.spendId || order.id, user: order.user, points: order.price });
         },
+        // story48 and encode changed the video itself: those stay.
+        ...(GRANT_ITEMS.get(spec.id) && GRANT_ITEMS.get(spec.id).revoke ? {
+            async undo(order) {
+                const db = dbModule.getDb();
+                if (!db) throw new Error('no database');
+                await GRANT_ITEMS.get(spec.id).revoke(db, { spendId: order.spendId || order.id, user: order.user });
+            },
+        } : {}),
     });
 }
 

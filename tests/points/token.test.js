@@ -6,6 +6,7 @@
  * running-polls report). Magi and Hive are fakes (tests/points/fakes.js).
  */
 process.env.POINTS_SPEND_WAIT_MS = '0';
+process.env.POINTS_FAST_HIVE_WAIT_MS = '0';
 process.env.POINTS_TOKEN_CONTRACT = 'vsc1test';
 process.env.POINTS_MINTER_POSTING_KEY = 'minter-key';
 process.env.POINTS_SPEND_SIGNER_POSTING_KEY = 'signer-key';
@@ -20,7 +21,9 @@ const {
     PointsSpendError, buildMintBatch, mintBatchId, mintTick, refundOrphanStakes, registerSpendCompleter, resetPointsToken,
     setStakeLiveCheck, setTokenEnabled, settlePrediction, spendOnChain, spendTick, tokenLive, spendNow, refundSpend,
     completeLiveSpend, refundUnfinishedLive, setLivePolls, tokenInfo, burnOp, spendStatus, checkSpend, startPointsToken,
+    registerSpendUndo, checkFast,
 } = T;
+const { contractCallOp } = require('../../services/points/magi');
 
 // POINTS_MINT_INTERVAL_MIN's default: once a day.
 const INTERVAL = 1440 * 60_000;
@@ -29,9 +32,10 @@ let points;
 let ledger;
 let token;
 let support;
+let hive;
 
 beforeEach(() => {
-    ({ magi, points, ledger, token, support } = freshPoints());
+    ({ magi, points, ledger, token, support, hive } = freshPoints());
     process.env.POINTS_SPEND_SIGNER_POSTING_KEY = 'signer-key';
     process.env.POINTS_MINTER_POSTING_KEY = 'minter-key';
 });
@@ -400,6 +404,224 @@ describe('spending: burn first, then grant', () => {
     });
 });
 
+describe('fast spends: granted once the burn is out, followed until Magi agrees', () => {
+    const purpose = { type: 'shop', room: 'shop:x', item: 'x', order: 'o1' };
+    let completed;
+    let undone;
+    let completerFails;
+    beforeEach(() => {
+        completed = [];
+        undone = [];
+        completerFails = false;
+        registerSpendCompleter('shop', async (s) => {
+            if (completerFails) throw new Error('Sold out.');
+            completed.push(s.id);
+            return { order: s.purpose.order };
+        });
+        registerSpendUndo('shop', async (s, why) => { undone.push([s.id, why]); });
+        magi.balances.set('hive:alice', 5000);
+        magi.state.auto = false;
+    });
+    const fastSpend = (amount = 2000, opts = {}) => spendOnChain('alice', amount, purpose, { waitMs: 0, fast: true, ...opts });
+    const confirm = (n = 0) => { const { tx, user, action, payload } = magi.calls[n]; magi.apply(tx, user, action, payload); };
+    const spendOf = (id) => token.getSpend(id);
+
+    test('server-signed: done at once, Mongo, ledger and the completer before Magi answers', async () => {
+        await points.apply(new Map([['alice', 4000]]));
+        const res = await fastSpend();
+        expect(res.state).toBe('done');
+        expect(res.result).toEqual({ order: 'o1' });
+        expect(completed).toEqual([res.spend.id]);
+        expect(res.spend).toMatchObject({ status: 'ok', fast: true, chain: 'sent', signedBy: 'server', tx: magi.calls[0].tx });
+        expect(await points.get('alice')).toBe(POINTS_START + 4000 - 2000);
+        expect(res.balance).toBe(POINTS_START + 4000 - 2000);
+        expect(ledger.rows.at(-1)).toMatchObject({ user: 'alice', delta: -2000, kind: 'spend', mint: 'burn' });
+        // Magi confirms: only the chain side moves; nothing runs twice.
+        confirm();
+        await spendTick();
+        expect((await spendOf(res.spend.id)).chain).toBe('ok');
+        expect(completed).toHaveLength(1);
+        expect(await points.get('alice')).toBe(POINTS_START + 4000 - 2000);
+        expect(magi.balances.get('hive:alice')).toBe(3000);
+        await spendTick();
+        expect(undone).toEqual([]);
+    });
+
+    test('the chain balance has to cover every spend still on its way: a second one too many is refused unsent', async () => {
+        await fastSpend(3000);
+        const err = await fastSpend(3000).catch((e) => e);
+        expect(err).toBeInstanceOf(PointsSpendError);
+        expect(err.code).toBe('insufficient');
+        expect(err.extra.onChain).toBe(2000);
+        expect(magi.calls).toHaveLength(1);
+        const refused = [...token.spends.values()].find((d) => d.status === 'failed');
+        expect(refused).toMatchObject({ amount: 3000, tx: expect.stringMatching(/^reserve:/) });
+        // Once the first is confirmed on chain, the rest is free again.
+        confirm();
+        await spendTick();
+        expect((await fastSpend(2000)).state).toBe('done');
+    });
+
+    test('two at once cannot both count on the same points (the reservation comes before the broadcast)', async () => {
+        const results = await Promise.allSettled([fastSpend(3000), fastSpend(3000), fastSpend(3000)]);
+        expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+        expect(results.filter((r) => r.status === 'rejected').every((r) => r.reason.code === 'insufficient')).toBe(true);
+        expect(magi.calls).toHaveLength(1);
+    });
+
+    test('the old path counts the spends on their way too', async () => {
+        await spendOnChain('alice', 3000, purpose, { waitMs: 0 });
+        await expect(spendOnChain('alice', 3000, purpose, { waitMs: 0 })).rejects.toMatchObject({ code: 'insufficient' });
+    });
+
+    test('a reservation whose broadcast never came stops counting and is failed by the follower', async () => {
+        jest.spyOn(magi.api, 'call').mockRejectedValueOnce(new Error('node down'));
+        await expect(fastSpend(3000)).rejects.toMatchObject({ status: 503 });
+        expect([...token.spends.values()][0]).toMatchObject({ status: 'failed', error: 'not sent' });
+        await token.insertSpend({ id: 'sp-stale', user: 'alice', amount: 4000, purpose, tx: 'reserve:sp-stale', signedBy: 'server', status: 'reserved', createdAt: Date.now() - 3 * 60_000 });
+        expect((await fastSpend(3000)).state).toBe('done');
+        await spendTick();
+        expect((await spendOf('sp-stale')).status).toBe('failed');
+    });
+
+    test('the burn fails on chain after all: reversed once, points back without a mint, the undo runs', async () => {
+        await points.apply(new Map([['alice', 4000]]));
+        const res = await fastSpend();
+        jest.spyOn(console, 'warn').mockImplementation(() => {});
+        magi.txs.set(res.spend.tx, { status: 'failed', error: 'Insufficient balance' });
+        await spendTick();
+        const s = await spendOf(res.spend.id);
+        expect(s).toMatchObject({ status: 'reversed', chain: 'failed', chainError: 'Insufficient balance' });
+        expect(await points.get('alice')).toBe(POINTS_START + 4000);
+        expect(ledger.rows.at(-1)).toMatchObject({ user: 'alice', delta: 2000, kind: 'refund', mint: `void:${res.spend.id}` });
+        expect(await ledger.unminted(10)).toEqual([]);
+        expect(undone).toEqual([[res.spend.id, 'Insufficient balance']]);
+        await spendTick();
+        expect(await checkFast(res.spend)).toBe('done');
+        expect(undone).toHaveLength(1);
+        expect(await points.get('alice')).toBe(POINTS_START + 4000);
+    });
+
+    test('a confirmed call that is not this spend, or no answer for an hour: reversed', async () => {
+        jest.spyOn(console, 'warn').mockImplementation(() => {});
+        const wrong = await fastSpend(100);
+        magi.txs.set(wrong.spend.tx, { status: 'ok', caller: 'hive:alice', contract: 'vsc1test', action: 'burn', payload: '{"amount":"1"}' });
+        expect(await checkFast(wrong.spend)).toBe('reversed');
+        const lost = await fastSpend(100);
+        expect(await checkFast(lost.spend)).toBe('pending');
+        await spendTick(Date.now() + 2 * 60 * 60_000);
+        expect(await spendOf(lost.spend.id)).toMatchObject({ status: 'reversed', chain: 'failed', chainError: 'Unconfirmed after an hour.' });
+        expect(undone.map(([id]) => id)).toEqual([wrong.spend.id, lost.spend.id]);
+    });
+
+    test('exactly once: two followers at the same time settle it once', async () => {
+        jest.spyOn(console, 'warn').mockImplementation(() => {});
+        await points.apply(new Map([['alice', 4000]]));
+        const res = await fastSpend();
+        magi.txs.set(res.spend.tx, { status: 'failed', error: 'Paused' });
+        const states = await Promise.all([checkFast(res.spend), checkFast(res.spend), checkFast(res.spend)]);
+        expect(states.filter((x) => x === 'reversed')).toHaveLength(1);
+        expect(undone).toHaveLength(1);
+        expect(await points.get('alice')).toBe(POINTS_START + 4000);
+        const ok = await fastSpend();
+        confirm(1);
+        const twice = await Promise.all([checkFast(ok.spend), checkFast(ok.spend)]);
+        expect(twice.sort()).toEqual(['confirmed', 'done']);
+    });
+
+    test('a transfer: both sides move at once; reversed, both move back and the support goes', async () => {
+        require('../../services/points/transfer');
+        const tPurpose = { type: 'transfer', room: 'bob', to: 'bob' };
+        await points.apply(new Map([['alice', 4000]]));
+        const res = await spendOnChain('alice', 700, tPurpose, { waitMs: 0, fast: true });
+        expect(res.state).toBe('done');
+        expect(magi.calls[0]).toMatchObject({ action: 'transfer', payload: { to: 'hive:bob', amount: '700' } });
+        expect(await points.get('bob')).toBe(POINTS_START + 700);
+        expect(support).toEqual([['alice', 'bob', 700]]);
+        jest.spyOn(console, 'warn').mockImplementation(() => {});
+        magi.txs.set(res.spend.tx, { status: 'failed', error: 'Insufficient balance' });
+        await spendTick();
+        expect(await points.get('alice')).toBe(POINTS_START + 4000);
+        expect(await points.get('bob')).toBe(POINTS_START);
+        expect(ledger.rows.slice(-2).map((r) => [r.user, r.delta, r.kind, r.mint])).toEqual([
+            ['alice', 700, 'transfer', `void:${res.spend.id}`], ['bob', -700, 'transfer', `void:${res.spend.id}`],
+        ]);
+        expect(support).toEqual([['alice', 'bob', 700], ['alice', 'bob', -700]]);
+    });
+
+    test('a completer that throws at once: refunded with a held row, minted only once the burn is confirmed', async () => {
+        await points.apply(new Map([['alice', 4000]]));
+        completerFails = true;
+        await expect(fastSpend()).rejects.toMatchObject({ status: 409, message: 'Sold out. Your points are back.' });
+        const [s] = [...token.spends.values()];
+        expect(s).toMatchObject({ status: 'refunded', chain: 'sent' });
+        expect(await points.get('alice')).toBe(POINTS_START + 4000);
+        expect(ledger.rows.at(-1)).toMatchObject({ id: `rf-${s.id}`, delta: 2000, kind: 'refund', mint: `hold:${s.id}` });
+        const before = await ledger.unmintedTotal('alice');
+        confirm();
+        await spendTick();
+        expect((await spendOf(s.id)).chain).toBe('ok');
+        expect(await ledger.unmintedTotal('alice')).toBe(before + 2000);
+        expect(await points.get('alice')).toBe(POINTS_START + 4000);
+    });
+
+    test('a completer that throws, then the burn fails: nothing to mint, nothing to give back twice', async () => {
+        await points.apply(new Map([['alice', 4000]]));
+        completerFails = true;
+        await expect(fastSpend()).rejects.toMatchObject({ status: 409 });
+        const [s] = [...token.spends.values()];
+        const before = await ledger.unmintedTotal('alice');
+        jest.spyOn(console, 'warn').mockImplementation(() => {});
+        magi.txs.set(s.tx, { status: 'failed', error: 'Insufficient balance' });
+        await spendTick();
+        expect(await spendOf(s.id)).toMatchObject({ status: 'refunded', chain: 'failed' });
+        expect(ledger.rows.find((r) => r.id === `rf-${s.id}`).mint).toBe(`void:${s.id}`);
+        expect(await ledger.unmintedTotal('alice')).toBe(before);
+        expect(await points.get('alice')).toBe(POINTS_START + 4000);
+        expect(undone).toEqual([]);
+    });
+
+    test('a burn the wallet signed: fast when Hive has exactly this call', async () => {
+        const tx = 'cd'.repeat(20);
+        const op = contractCallOp('alice', 'burn', { amount: '2000' }, 2000);
+        hive.txs.set(tx, { transaction_id: tx, operations: [{ type: 'custom_json_operation', value: op }] });
+        const res = await fastSpend(2000, { burnTx: tx });
+        expect(res.state).toBe('done');
+        expect(res.spend).toMatchObject({ signedBy: 'user', fast: true, chain: 'sent' });
+        expect(magi.calls).toHaveLength(0);
+        // The condenser shape is read the same way.
+        const tx2 = 'ce'.repeat(20);
+        hive.txs.set(tx2, { operations: [['custom_json', contractCallOp('alice', 'burn', { amount: '1000' }, 2000)]] });
+        expect((await fastSpend(1000, { burnTx: tx2 })).state).toBe('done');
+    });
+
+    test('a wallet burn that is another call, not on Hive yet, or not covered: the old wait (pending)', async () => {
+        const other = 'da'.repeat(20);
+        hive.txs.set(other, { operations: [{ type: 'custom_json_operation', value: contractCallOp('alice', 'burn', { amount: '1' }, 2000) }] });
+        expect((await fastSpend(2000, { burnTx: other })).state).toBe('pending');
+        const bob = 'db'.repeat(20);
+        hive.txs.set(bob, { operations: [{ type: 'custom_json_operation', value: contractCallOp('bob', 'burn', { amount: '2000' }, 2000) }] });
+        expect((await fastSpend(2000, { burnTx: bob })).state).toBe('pending');
+        const two = 'dc'.repeat(20);
+        const op = contractCallOp('alice', 'burn', { amount: '2000' }, 2000);
+        hive.txs.set(two, { operations: [{ type: 'custom_json_operation', value: op }, { type: 'vote_operation', value: {} }] });
+        expect((await fastSpend(2000, { burnTx: two })).state).toBe('pending');
+        expect((await fastSpend(2000, { burnTx: 'dd'.repeat(20) })).state).toBe('pending');
+        // 4 x 2000 on their way already: the chain's 5000 does not cover another.
+        const covered = 'de'.repeat(20);
+        hive.txs.set(covered, { operations: [{ type: 'custom_json_operation', value: op }] });
+        expect((await fastSpend(2000, { burnTx: covered })).state).toBe('pending');
+        expect(completed).toEqual([]);
+        expect([...token.spends.values()].every((d) => d.status === 'sent' && !d.fast)).toBe(true);
+    });
+
+    test('live spends (hangouts) never take the fast path', async () => {
+        const res = await spendOnChain('alice', 100, { type: 'boost', room: 'r', recipient: 'h', message: '', minUsd: 0 }, { waitMs: 0, fast: true, doc: { live: true } });
+        expect(res.state).toBe('pending');
+        expect(res.spend.fast).toBeUndefined();
+    });
+});
+
 describe('prediction stakes', () => {
     const stake = (user, option, amount, poll = 'p1') => spendOnChain(user, amount, { type: 'stake', room: 'r1', poll, option }, { waitMs: 0 });
     beforeEach(() => {
@@ -648,6 +870,27 @@ describe('the Mongo token store', () => {
     const db = testDb.use();
     beforeEach(() => { T.setTokenStore(null); });
     afterAll(() => { T.setTokenStore(null); });
+
+    test('fast spends: what is on its way, the chain side once, stale reservations', async () => {
+        const s = T.tokenStore();
+        const now = Date.now();
+        const base = { user: 'alice', purpose: { type: 'shop', room: 'r' }, signedBy: 'server' };
+        await s.insertSpend({ ...base, id: 'sp-a', amount: 100, tx: 'a1'.repeat(20), status: 'sent', createdAt: now - 3000 });
+        await s.insertSpend({ ...base, id: 'sp-b', amount: 200, tx: 'b1'.repeat(20), status: 'ok', fast: true, chain: 'sent', createdAt: now - 2000 });
+        await s.insertSpend({ ...base, id: 'sp-c', amount: 400, tx: 'reserve:sp-c', status: 'reserved', createdAt: now - 1000 });
+        await s.insertSpend({ ...base, id: 'sp-d', amount: 800, tx: 'reserve:sp-d', status: 'reserved', createdAt: now - 10 * 60_000 });
+        await s.insertSpend({ ...base, id: 'sp-e', amount: 1600, tx: 'e1'.repeat(20), status: 'ok', fast: true, chain: 'ok', createdAt: now - 500 });
+        await s.insertSpend({ ...base, user: 'bob', id: 'sp-f', amount: 3200, tx: 'f1'.repeat(20), status: 'sent', createdAt: now - 500 });
+        expect(await s.unconfirmedTotal('alice')).toBe(700);
+        expect(await s.unconfirmedTotal('alice', { id: 'sp-b', createdAt: now - 2000 })).toBe(300);
+        expect((await s.unconfirmedFast(10)).map((d) => d.id)).toEqual(['sp-b']);
+        expect((await s.updateChain('sp-b', 'sent', { chain: 'ok' })).chain).toBe('ok');
+        expect(await s.updateChain('sp-b', 'sent', { chain: 'failed' })).toBeNull();
+        expect(await s.unconfirmedTotal('alice')).toBe(500);
+        expect(await s.expireReserved(now - 2 * 60_000)).toBe(1);
+        expect((await s.getSpend('sp-d')).status).toBe('failed');
+        expect((await s.getSpend('sp-c')).status).toBe('reserved');
+    });
 
     test('spends, batches, stakes and the state rows', async () => {
         const s = T.tokenStore();

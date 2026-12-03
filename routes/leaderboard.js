@@ -11,6 +11,12 @@
  *
  * A user with no activity in a rolling window has NO row for that window (the
  * rollup deletes them), so "absent" is read as zero everywhere below.
+ *
+ * Two more metrics come from 3Speak Points, not from the rollup (owner
+ * 2026-12-02): `points_balance` (what an account holds now, the same in every
+ * window) and `points_earned` (points earned inside the window, from the points
+ * ledger). /leaderboard and /leaderboard/user/:username serve them; the summary,
+ * the topic boards and the profile badges do not.
  */
 const express = require('express');
 const { hiddenListSync } = require('../utils/hiddenCreators');
@@ -65,7 +71,7 @@ function parseWindow(v) {
   return WINDOWS.includes(v) ? v : '7d';
 }
 function parseMetric(v) {
-  return METRICS.includes(v) ? v : 'video_uploads';
+  return METRICS.includes(v) || POINTS_METRICS.includes(v) ? v : 'video_uploads';
 }
 function parseLimit(v, def, max) {
   const n = parseInt(v, 10);
@@ -165,6 +171,77 @@ const aheadOf = (rows, metric, value) => {
   return rows.reduce((n, d) => n + ((d[metric] || 0) > value && !excluded.has(d.user) ? 1 : 0), 0);
 };
 
+// ── 3Speak Points boards ──────────────────────────────────────────────────
+const POINTS_METRICS = ['points_balance', 'points_earned'];
+// Each list is built at most every 5 minutes per process, then paged in memory.
+const POINTS_CACHE_MS = 5 * 60 * 1000;
+// Ledger kinds that are not earning: points spent, given back, expired, sent
+// between accounts, paid out of a held shop order (a creator's delivered
+// request, a won bounty) and prediction winnings (other viewers' stakes).
+// Every other kind (watching, streaming, uploads, quests, awards...) counts.
+// The welcome grant and the airdrop are not ledger rows at all.
+const NOT_EARNED_KINDS = ['spend', 'refund', 'expire', 'transfer', 'payout', 'prediction'];
+// The platform's own accounts never place (they mint, log and receive shop points).
+const POINTS_PLATFORM_ACCOUNTS = ['threespeak', 'threespeak-pro', 'mantequilla-soft'];
+function pointsPlatformAccounts() {
+  const fromEnv = ['POINTS_MINTER_ACCOUNT', 'POINTS_LOG_ACCOUNT', 'BOOST_PLATFORM_ACCOUNT']
+    .map((k) => String(process.env[k] || '').trim().toLowerCase());
+  return new Set([...POINTS_PLATFORM_ACCOUNTS, ...fromEnv].filter(Boolean));
+}
+
+/** { rows: [{ user, balance }], at } of every account holding points. */
+function loadPointsBalances(db) {
+  return getCached('leaderboard:points:balance', POINTS_CACHE_MS, async () => ({
+    at: new Date().toISOString(),
+    rows: (await db.collection('points')
+      .find({ balance: { $gt: 0 } }, { projection: { _id: 0, user: 1, balance: 1 } })
+      .toArray())
+      .filter((d) => HIVE_RE.test(d.user))
+      .map((d) => ({ user: d.user, n: Math.floor(d.balance) })),
+  }), { at: null, rows: [] });
+}
+
+/** { rows: [{ user, n }], from, at }: points earned inside the window. */
+function loadPointsEarned(db, window) {
+  return getCached(`leaderboard:points:earned:${window}`, POINTS_CACHE_MS, async () => {
+    const from = window === 'all' ? null : new Date(Date.now() - WINDOW_DAYS[window] * 86400000);
+    const docs = await db.collection('points-ledger').aggregate([
+      { $match: { delta: { $gt: 0 }, kind: { $nin: NOT_EARNED_KINDS }, ...(from ? { at: { $gte: from } } : {}) } },
+      { $group: { _id: '$user', n: { $sum: '$delta' } } },
+    ]).toArray();
+    return {
+      from: from ? from.toISOString() : null,
+      at: new Date().toISOString(),
+      rows: docs.filter((d) => HIVE_RE.test(d._id)).map((d) => ({ user: d._id, n: Math.floor(d.n) })),
+    };
+  }, { from: null, at: null, rows: [] });
+}
+
+/**
+ * One row per account with both points metrics for this window, without the
+ * platform accounts (excluded creators are left out per request, rankedBoard).
+ * { rows, from, to, updated_at } like a rollup window.
+ */
+async function loadPointsWindow(db, window) {
+  const [balances, earned] = await Promise.all([loadPointsBalances(db), loadPointsEarned(db, window)]);
+  const platform = pointsPlatformAccounts();
+  const byUser = new Map();
+  const rowOf = (user) => {
+    if (!byUser.has(user)) byUser.set(user, { user, points_balance: 0, points_earned: 0 });
+    return byUser.get(user);
+  };
+  for (const b of balances.rows) if (!platform.has(b.user)) rowOf(b.user).points_balance = b.n;
+  for (const e of earned.rows) if (!platform.has(e.user)) rowOf(e.user).points_earned = e.n;
+  return {
+    rows: [...byUser.values()],
+    from: earned.from,
+    to: earned.at || balances.at,
+    updated_at: [balances.at, earned.at].filter(Boolean).sort().pop() || null,
+  };
+}
+
+const normalizePoints = (doc) => ({ user: doc.user, points_balance: doc.points_balance || 0, points_earned: doc.points_earned || 0 });
+
 /**
  * GET /leaderboard?window=7d&metric=video_uploads&limit=50&page=1
  *
@@ -181,6 +258,26 @@ router.get('/leaderboard', async (req, res) => {
     const skip = (page - 1) * limit;
 
     const db = getDb();
+    if (POINTS_METRICS.includes(metric)) {
+      const pts = await loadPointsWindow(db, window);
+      const ranked = rankedBoard(pts.rows, metric);
+      const docs = ranked.slice(skip, skip + limit);
+      return res.json({
+        success: true,
+        window,
+        metric,
+        page,
+        limit,
+        total: ranked.length,
+        has_more: skip + docs.length < ranked.length,
+        // The balance is what each account holds now, whatever the window.
+        from: metric === 'points_earned' ? pts.from : null,
+        to: pts.to,
+        updated_at: pts.updated_at,
+        ...metaFor(window, metric),
+        entries: docs.map((d, i) => ({ rank: skip + i + 1, ...normalizePoints(d) })),
+      });
+    }
     const ranked = rankedBoard(await loadWindow(db, window), metric);
     const total = ranked.length;
     const docs = ranked.slice(skip, skip + limit);
@@ -266,6 +363,18 @@ router.get('/leaderboard/user/:username', async (req, res) => {
     const rows = await loadWindow(db, window);
     const doc = rows.find((d) => d.user === username) || null;
 
+    // The points metrics ride along (their own lists); trouble there leaves them
+    // at zero with no rank instead of failing the whole stat line.
+    const ptsRows = await loadPointsWindow(db, window).then((p) => p.rows).catch(() => []);
+    const ptsDoc = ptsRows.find((d) => d.user === username) || { user: username };
+    const ptsStats = normalizePoints(ptsDoc);
+    const ptsRanks = POINTS_METRICS.map((metric) => {
+      const value = ptsStats[metric];
+      return [metric, value > 0 && !excludedCreators().includes(username) && !pointsPlatformAccounts().has(username)
+        ? aheadOf(ptsRows, metric, value) + 1 : null];
+    });
+    delete ptsStats.user;
+
     if (!doc) {
       const zero = Object.fromEntries(METRICS.map(m => [m, 0]));
       return res.json({
@@ -273,16 +382,16 @@ router.get('/leaderboard/user/:username', async (req, res) => {
         window,
         found: false,
         watch_tracked_since: WATCH_TRACKED_SINCE,
-        stats: { user: username, ...zero },
-        ranks: Object.fromEntries(METRICS.map(m => [m, null])),
+        stats: { user: username, ...zero, ...ptsStats },
+        ranks: { ...Object.fromEntries(METRICS.map(m => [m, null])), ...Object.fromEntries(ptsRanks) },
       });
     }
 
-    const ranks = METRICS.map((metric) => {
+    const ranks = [...METRICS.map((metric) => {
       const value = doc[metric] || 0;
       if (value <= 0) return [metric, null];
       return [metric, aheadOf(rows, metric, value) + 1];
-    });
+    }), ...ptsRanks];
 
     res.json({
       success: true,
@@ -292,7 +401,7 @@ router.get('/leaderboard/user/:username', async (req, res) => {
       from: doc.from,
       to: doc.to,
       updated_at: doc.updated_at,
-      stats: normalize(doc),
+      stats: { ...normalize(doc), ...ptsStats },
       ranks: Object.fromEntries(ranks),
     });
   } catch (err) {

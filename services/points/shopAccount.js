@@ -172,6 +172,8 @@ registerShopItem({
         return { price: cosmeticPrice(id, kind), ref: shopRef('cosmetic', to === user ? id : `${id}:${to}`), target: to, data: { id, kind } };
     },
     async fulfil(order) { return { id: order.data.id, to: order.target }; },
+    // Owned = a done order, so the reversed order takes it back; the worn roster forgets it.
+    async undo() { forgetWornRoster(); },
 });
 
 // ── Pro day pass ──────────────────────────────────────────────────────────
@@ -228,6 +230,11 @@ registerShopItem({
         await accountShopStores().audio.insertOne(doc);
         return { extraSeconds: doc.extraSeconds, expiresAt: doc.expiresAt.toISOString() };
     },
+    // Not used yet: it goes. Used already: the upload stays.
+    async undo(order) {
+        const grant = await accountShopStores().audio.findOne({ spendId: order.spendId || order.id });
+        if (grant && !grant.usedAt) await accountShopStores().audio.deleteOne({ spendId: order.spendId || order.id });
+    },
 });
 
 // ── streak freeze (sign-in) ───────────────────────────────────────────────
@@ -276,6 +283,7 @@ registerShopItem({
         if (!ok) throw new ShopError(409, 'not_needed', 'That day is covered already.');
         return { day };
     },
+    async undo(order) { await accountShopStores().freezes.deleteOne({ order: order.id }); },
 });
 
 // ── supporters ────────────────────────────────────────────────────────────

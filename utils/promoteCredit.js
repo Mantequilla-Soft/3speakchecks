@@ -99,4 +99,22 @@ async function bookPointsPromotion(db, input) {
     return { status: 200, body: { success: true, promotedUntil: promotedUntilDate.toISOString(), addedDays: days } };
 }
 
-module.exports = { ensurePaymentIndex, creditPromotion, bookPointsPromotion, isoOrNull };
+/**
+ * Take back a points promotion booked under `spendId` (its burn failed on chain
+ * after all): the payment row goes and promotedUntil moves back by its days,
+ * never into the past. Returns the new promotedUntil, or null when nothing was booked.
+ */
+async function unbookPointsPromotion(db, { spendId }) {
+    const row = await db.collection('promotion_payments').findOneAndDelete({ trx_id: `points:${spendId}` });
+    const doc = row && row.value !== undefined && row.ok !== undefined ? row.value : row;
+    if (!doc) return null;
+    const { embedDoc, videoDoc, untilMs } = await promotionEligibility(db, doc.author, doc.permlink);
+    const now = Date.now();
+    const back = new Date(Math.max(now, untilMs - (Number(doc.days) || 0) * DAY_MS));
+    if (embedDoc) await db.collection('embed-video').updateOne({ _id: embedDoc._id }, { $set: { promotedUntil: back } });
+    if (videoDoc) await db.collection('videos').updateOne({ _id: videoDoc._id }, { $set: { promotedUntil: back } });
+    console.log(`Promotion taken back for ${doc.author}/${doc.permlink}: -${doc.days}d (points, spend ${spendId}) → ${back.toISOString()}`);
+    return back;
+}
+
+module.exports = { ensurePaymentIndex, creditPromotion, bookPointsPromotion, unbookPointsPromotion, isoOrNull };
