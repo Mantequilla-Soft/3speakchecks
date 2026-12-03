@@ -51,6 +51,7 @@ const {
 const poolCreator = (e) => String(e.author || e.owner || '').toLowerCase();
 const spreadByCreator = (list) => spreadCreators(list, DISCOVER_CREATOR_MAX, DISCOVER_CREATOR_WINDOW, poolCreator);
 const { getCurationCounts, curationBoost, keyOf, EMPTY } = require('../utils/curation');
+const { getCommentCounts, commentBoost, keyOf: commentKeyOf } = require('../utils/commentBoost');
 const { getFollowSetForReq, applyFollowBoost } = require('../utils/followBoost');
 const { getPremiumSet, applyPremiumBoost } = require('../utils/premiumBoost');
 const { getEngagementAffinity, applyEngagementBoost } = require('../utils/engagementBoost');
@@ -956,9 +957,14 @@ router.get('/trendingSorted', async (req, res) => {
         // counted ROWS and included an author's reshares of their OWN video — the exact
         // lever the curation map's self-exclusion exists to close. One source, one meaning.
         const curationCounts = await getCurationCounts(db);
+        // Comment counts live only on Hive (stats.num_comments in base_score is 0 for
+        // every embed upload), so discussion enters here, from the synced map, as the
+        // same bounded multiplier the discover / follow feeds use. No record → ×1.
+        const commentCounts = await getCommentCounts(db);
         candidateVideos.forEach((video, i) => {
             const hivePl = entries[i].hive;
             const counts = curationCounts.get(keyOf(hivePl.author, hivePl.permlink)) || EMPTY;
+            const cmt = commentCounts.get(commentKeyOf(hivePl.author, hivePl.permlink));
 
             video.reshare_count = counts.reshares;
             video.saves = counts.saves;
@@ -969,6 +975,7 @@ router.get('/trendingSorted', async (req, res) => {
             // same act twice would double-dip.
             video.trending_score = (video.base_score || 0) + counts.reshares * TRENDING_RESHARE_WEIGHT;
             video.trending_score *= curationBoost(counts, { reshareWeight: 0 });
+            video.trending_score *= commentBoost(cmt ? cmt.effective : 0);
         });
 
         // Interest weighting (WINNER-ONLY): multiply the score of videos whose

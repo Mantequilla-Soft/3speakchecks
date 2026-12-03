@@ -4,7 +4,7 @@
  *
  *   base_score     = views x1 + votes x2 + comments x3 + live Hive reward x10
  *   trending_score = (base_score + distinct resharers x5) x curation(saves, tags)
- *                    x interest x follow x retention
+ *                    x comments(distinct commenters) x interest x follow x retention
  *
  * Only the last seven days are candidates. Hive rewards come from the mocked
  * utils/hive; curation counts from the real `reshares` / `playlists` /
@@ -121,6 +121,26 @@ describe('scoring', () => {
     // (1 + 2 x 5) x (1 + 0.3 ln 2)
     expect(loved.trending_score).toBeCloseTo(11 * (1 + 0.3 * Math.log(2)), 5);
     expect(selfie).toMatchObject({ reshare_count: 0, trending_score: 1 });
+  });
+
+  test('distinct commenters multiply the score: log-damped, capped, no record is neutral', async () => {
+    await embeds().insertMany([
+      F.embedVideo({ owner: 'talk', permlink: 'lively', views: 10 }),
+      F.embedVideo({ owner: 'talk', permlink: 'quiet', views: 10 }),
+      F.embedVideo({ owner: 'talk', permlink: 'brigaded', views: 10 }),
+    ]);
+    await db().collection('video-comment-counts').insertMany([
+      { _id: 'talk/hive-lively', comments: 6, commenters: 5, effective: 5 },
+      { _id: 'talk/hive-brigaded', comments: 5000, commenters: 4000, effective: 4000 },
+    ]);
+
+    const res = await trending().expect(200);
+
+    // views 10 x (1 + 0.4 ln 6)
+    expect(scoreOf(res, 'hive-lively').trending_score).toBeCloseTo(10 * (1 + 0.4 * Math.log(6)), 5);
+    expect(scoreOf(res, 'hive-quiet').trending_score).toBeCloseTo(10, 5);
+    expect(scoreOf(res, 'hive-brigaded').trending_score).toBeCloseTo(10 * 2.5, 5);
+    expect(F.permlinks(res.body.videos)).toEqual(['hive-brigaded', 'hive-lively', 'hive-quiet']);
   });
 
   test('a legacy video is curated under its Hive identity when an embed doc maps it', async () => {

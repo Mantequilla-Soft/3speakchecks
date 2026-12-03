@@ -11,16 +11,18 @@
  * accounts other than the creator, so one viewer's 30 live-chat messages count once,
  * and people commenting through the 3Speak frontend count NATIVE_MULT× (default 1.5).
  *
- * The feeds turn that into a modest, log-damped, capped multiplier:
+ * The feeds turn that into a log-damped, capped multiplier:
  *
  *   commentBoost = min(CAP, 1 + W·ln(1 + effective))
  *
- * At W=0.2 / CAP=1.8:  eff 1 → 1.14,  5 → 1.36,  10 → 1.48,  20 → 1.60.  So a lively
- * comment section lifts a video, but a brigaded one can't run away with the feed.
- * A video with no record gets exactly ×1 — never a penalty.
+ * At W=0.4 / CAP=2.5 (raised 2026-12-03 from 0.2 / 1.8):  eff 1 → 1.28,  5 → 1.72,
+ * 10 → 1.96,  20 → 2.22.  So a lively comment section lifts a video clearly, but a
+ * brigaded one can't run away with the feed. A video with no record gets exactly
+ * ×1 — never a penalty.
  *
  * Applied to discover / interests (folded into the pool `base` by the discover
- * worker) and to the follow feed (which reads the cached map below per request).
+ * worker), and per request to the follow feed and trendingSorted (the Discover
+ * page list), which read the cached map below.
  */
 const {
   COMMENT_BOOST_ENABLED, COMMENT_BOOST_WEIGHT, COMMENT_BOOST_MAX, COMMENT_CACHE_MS,

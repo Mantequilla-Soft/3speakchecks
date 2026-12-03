@@ -30,6 +30,13 @@ describe('commentBoost', () => {
     expect(commentBoost(50)).toBeLessThanOrEqual(COMMENT_BOOST_MAX);
   });
 
+  test('default curve (W 0.4, cap 2.5): a clear push for real discussion', () => {
+    expect(commentBoost(1)).toBeCloseTo(1 + 0.4 * Math.log(2), 5);   // ~1.28
+    expect(commentBoost(5)).toBeCloseTo(1 + 0.4 * Math.log(6), 5);   // ~1.72
+    expect(commentBoost(10)).toBeCloseTo(1 + 0.4 * Math.log(11), 5); // ~1.96
+    expect(COMMENT_BOOST_MAX).toBe(2.5);
+  });
+
   test('negative / garbage effective is treated as zero', () => {
     expect(commentBoost(-5)).toBe(1);
     expect(commentBoost(NaN)).toBe(1);

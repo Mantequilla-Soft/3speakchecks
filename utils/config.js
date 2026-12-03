@@ -499,11 +499,12 @@ module.exports = {
     // — bounding the fetch to a few thousand recent videos — and stamps them into the
     // `video-comment-counts` collection, which the feeds then read cheaply.
     //   commentBoost = min(CAP, 1 + W·ln(1 + effective))
-    // Modest + capped, same shape as the reshare boost. Applied to discover/interests
-    // (folded into pool `base`) and the follow feed.
+    // Log-damped + capped. Applied to discover/interests (folded into pool `base`),
+    // the follow feed and trendingSorted (the Discover page list). Raised 2026-12-03
+    // from W 0.2 / CAP 1.8 (owner: comments should push ranking harder).
     COMMENT_BOOST_ENABLED: parseBool(process.env.COMMENT_BOOST_ENABLED, true),
-    COMMENT_BOOST_WEIGHT: parseFloat(process.env.COMMENT_BOOST_WEIGHT ?? '0.2'),
-    COMMENT_BOOST_MAX: parseFloat(process.env.COMMENT_BOOST_MAX ?? '1.8'),
+    COMMENT_BOOST_WEIGHT: parseFloat(process.env.COMMENT_BOOST_WEIGHT ?? '0.4'),
+    COMMENT_BOOST_MAX: parseFloat(process.env.COMMENT_BOOST_MAX ?? '2.5'),
     // Comments posted through the 3Speak frontend (json_metadata.app ~ /3speak/) are a
     // stronger signal than generic Hive comments, so they count NATIVE_MULT× toward the
     // "effective" comment total: effective = comments + (NATIVE_MULT − 1)·native.
