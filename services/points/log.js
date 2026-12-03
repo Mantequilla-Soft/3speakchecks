@@ -16,6 +16,8 @@ const KIND_CODE = Object.freeze({
     playlist: 'pl', first: 'fs', reach: 'rc', storystreak: 'ss', challenge: 'ch', challengewin: 'cw', collab: 'co', premheld: 'ph', clip: 'cl',
     tag: 'tg', pollvote: 'pv', reply: 'rp', community: 'cm', tip: 'tp', remixed: 'rx', raided: 'rd', followers: 'fo',
     peak10: 'pk', referral: 'rf', invited: 'iv', pwa: 'pw', party: 'pa', quest: 'qs', transfer: 'tr', payout: 'po', upload: 'up',
+    // 3SP moved on Magi outside 3Speak (a DEX swap, a wallet transfer): outside.js
+    magi: 'mg',
 });
 
 /** Every points kind (a ledger row's `kind`). */
