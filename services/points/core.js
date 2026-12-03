@@ -20,6 +20,7 @@ const live = require('./live');
 const http = require('./http');
 const support = require('./support');
 const timers = require('./timers');
+const outside = require('./outside');
 
 let started = false;
 /**
@@ -29,6 +30,7 @@ let started = false;
  *   points-mint    every minute: the 3SP mint queue
  *   points-spends  every 10 s: pending burns, orphaned stakes, live spends nobody completed
  *   points-sweep   every 10 min: the in-memory caps of past days
+ *   points-outside every minute: 3SP moved on Magi outside 3Speak (outside.js)
  */
 function startPointsCore(logFn = console.log) {
     if (started) return;
@@ -37,6 +39,7 @@ function startPointsCore(logFn = console.log) {
     ledger.setPointsLogWriter(writer);
     if (!writer && config.pointsWriter()) logFn('[Points] no POINTS_LOG_POSTING_KEY: ledger rows wait in Mongo for the chain log');
     token.startPointsToken(logFn);
+    outside.startPointsOutside(logFn);
     timers.registerPointsTimer('points-flush', () => points.flushPoints(), points.POINTS_BATCH_MIN * 60_000);
     timers.registerPointsTimer('points-sweep', () => points.sweepPoints(), 10 * 60_000);
 }
