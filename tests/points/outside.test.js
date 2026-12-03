@@ -7,7 +7,11 @@
  */
 process.env.POINTS_TOKEN_CONTRACT = 'vsc1test';
 
+const testDb = require('../helpers/db');
+const timers = require('../../services/points/timers');
 const { freshPoints, resetAll } = require('./fakes');
+const { setPointsStore } = require('../../services/points/points');
+const { setLedgerStore } = require('../../services/points/ledger');
 const { POINTS_KINDS } = require('../../services/points/ledger');
 const { KIND_CODE } = require('../../services/points/log');
 const O = require('../../services/points/outside');
@@ -23,6 +27,7 @@ let points;
 let ledger;
 let n;
 let down;
+let indexerReply = null; // a raw reply instead of the events (errors)
 
 const ev = (from, to, amount, { tx, at = NOW - 60_000, height } = {}) => {
     n += 1;
@@ -40,8 +45,10 @@ beforeEach(() => {
     events = [];
     n = 0;
     down = false;
+    indexerReply = null;
     O.setOutsideIndexerFetch(async (_url, init) => {
         if (down) return new Response('{}', { status: 503 });
+        if (indexerReply) return json(indexerReply);
         const { query, variables } = JSON.parse(String(init.body));
         if (query.includes('dex_pool_registry')) return json({ data: { dex_pool_registry: [{ pool_contract: POOL }] } });
         const after = events.filter((e) => e.indexer_block_height > variables.h
@@ -149,4 +156,58 @@ test('does nothing while the token is off, and fails loudly when the indexer is 
     freshPoints();
     down = true;
     await expect(O.outsideTick(NOW)).rejects.toThrow('indexer 503');
+});
+
+test('an indexer answer with errors or without data fails the run', async () => {
+    indexerReply = { errors: [{ message: 'field not found' }] };
+    await expect(O.outsideTick(NOW)).rejects.toThrow('field not found');
+    indexerReply = {};
+    await expect(O.outsideTick(NOW)).rejects.toThrow('indexer: no data');
+});
+
+test('an indexer time with a zone, and an event without a log hash', async () => {
+    await snapshot();
+    ev(`contract:${POOL}`, 'hive:alice', 9);
+    events[0].indexer_ts = '2026-12-03T19:00:00+00:00';
+    delete events[0].indexer_log_hash;
+    await O.outsideTick(NOW);
+    expect(magiRows()[0]).toMatchObject({ id: `mg-${events[0].indexer_tx_hash}-1`.slice(0, 43) + '-i', at: Date.parse('2026-12-03T19:00:00Z') });
+    expect(await balance('alice')).toBe(9);
+});
+
+test('startPointsOutside registers the points-outside timer', () => {
+    O.startPointsOutside(() => {});
+    expect(timers.pointsTimerNames()).toContain('points-outside');
+});
+
+describe('in Mongo', () => {
+    const db = testDb.use();
+    beforeEach(() => { freshPoints(); setPointsStore(null); setLedgerStore(null); O.setOutsideStore(null); });
+
+    test('knows 3Speak\'s own transactions from spends, mints, membership pays and collects', async () => {
+        const tx = (c) => c.repeat(40);
+        await db().collection('points-spends').insertOne({ id: 'sp-1', tx: tx('1') });
+        await db().collection('points-mint').insertOne({ id: 'm-1', tx: tx('2') });
+        await db().collection('points-membership-pays').insertMany([{ id: 'mp-1', payTx: tx('3'), approveTx: tx('4') }, { id: 'mp-2', payTx: tx('5') }]);
+        await db().collection('points-membership-collects').insertOne({ id: tx('6') });
+        expect(await O.mongoOutsideStore.knownTxs([])).toEqual(new Set());
+        expect(await O.mongoOutsideStore.knownTxs(['1', '2', '3', '4', '5', '6', '7'].map(tx)))
+            .toEqual(new Set(['1', '2', '3', '4', '5', '6'].map(tx)));
+    });
+
+    test('a run writes the row, the balance and the cursor, and a second run nothing', async () => {
+        ev(`contract:${POOL}`, 'hive:alice', 3279);
+        ev('hive:alice', '', 10, { tx: '9'.repeat(40) });
+        await db().collection('points-spends').insertOne({ id: 'sp-9', tx: '9'.repeat(40) });
+        await db().collection('points').insertOne({ user: 'alice', balance: 100 });
+        expect(await O.mongoOutsideStore.cursor()).toBeNull();
+        expect((await O.outsideTick(NOW)).counted).toEqual([{ user: 'alice', delta: 3279, ref: 'dex' }]);
+        expect(await O.mongoOutsideStore.cursor()).toEqual({ height: events[1].indexer_block_height, id: 2 });
+        expect((await db().collection('points').findOne({ user: 'alice' })).balance).toBe(3379);
+        const rows = await db().collection('points-ledger').find({ kind: 'magi' }, { projection: { _id: 0, user: 1, delta: 1, ref: 1, mint: 1 } }).toArray();
+        expect(rows).toEqual([{ user: 'alice', delta: 3279, ref: 'dex', mint: 'chain' }]);
+        await O.mongoOutsideStore.setCursor({ height: 0, id: 0 });
+        expect((await O.outsideTick(NOW)).counted).toEqual([]);
+        expect((await db().collection('points').findOne({ user: 'alice' })).balance).toBe(3379);
+    });
 });

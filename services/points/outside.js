@@ -225,5 +225,6 @@ function startPointsOutside(logFn = console.log) {
 function resetPointsOutside() { pools = { at: 0, set: null }; }
 
 module.exports = {
-    OUTSIDE_SETTLE_MS, outsideTick, startPointsOutside, resetPointsOutside, setOutsideStore, memoryOutsideStore, setOutsideIndexerFetch,
+    OUTSIDE_SETTLE_MS, outsideTick, startPointsOutside, resetPointsOutside, setOutsideStore, memoryOutsideStore, mongoOutsideStore,
+    setOutsideIndexerFetch,
 };
