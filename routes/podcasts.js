@@ -781,6 +781,29 @@ async function cached(key, ttl, load) {
   return results;
 }
 
+// The shows the directories listed lately (search, person search, trending,
+// charts), by feed key: /preview reads only these, or shows we already have, so
+// it cannot be used to make the checker fetch any address someone types.
+const LISTED_TTL_MS = 2 * 60 * 60 * 1000;
+const LISTED_MAX = 20000;
+const listed = new Map(); // urlKey -> when a directory last listed it
+function noteListed(results) {
+  const now = Date.now();
+  for (const r of results || []) {
+    if (!r || !r.url) continue;
+    const key = urlKey(r.url);
+    if (!key) continue;
+    listed.delete(key);
+    listed.set(key, now);
+  }
+  while (listed.size > LISTED_MAX) listed.delete(listed.keys().next().value);
+  return results;
+}
+const wasListed = (key) => {
+  const at = listed.get(key);
+  return !!at && Date.now() - at < LISTED_TTL_MS;
+};
+
 const COUNTRY_RE = /^[a-z]{2}$/;
 const searchOff = (res) => res.status(503).json({ success: false, error: 'search is not configured', code: 'search_disabled' });
 const usable = (f) => f && f.url && !f.dead;
@@ -791,7 +814,7 @@ router.get('/search', searchLimiter, async (req, res) => {
   // Apple's search is per storefront; the listener's chart country picks it.
   const country = COUNTRY_RE.test(String(req.query.country || '')) ? String(req.query.country) : 'us';
   try {
-    const results = await cached(`term:${country}:${q.toLowerCase()}`, 10 * 60 * 1000, () => directories.searchAll(q, { country }));
+    const results = noteListed(await cached(`term:${country}:${q.toLowerCase()}`, 10 * 60 * 1000, () => directories.searchAll(q, { country })));
     res.json({ success: true, results });
   } catch (err) {
     console.warn('[podcasts] search:', err.message);
@@ -808,6 +831,7 @@ router.get('/person', searchLimiter, async (req, res) => {
       const data = await piGet(`search/byperson?q=${encodeURIComponent(q)}&max=100`);
       return showsFromEpisodes(data.items);
     });
+    noteListed(results);
     res.json({ success: true, results });
   } catch (err) {
     console.warn('[podcasts] person search:', err.message);
@@ -828,6 +852,7 @@ router.get('/trending', searchLimiter, async (req, res) => {
       const data = await piGet(`podcasts/trending?${params}`);
       return (data.feeds || []).filter(usable).slice(0, 24).map(piShow);
     });
+    noteListed(results);
     res.json({ success: true, results, categories: CATEGORIES });
   } catch (err) {
     console.warn('[podcasts] trending:', err.message);
@@ -840,11 +865,61 @@ router.get('/charts', searchLimiter, async (req, res) => {
   if (!directories.CHART_COUNTRIES.includes(country)) return res.status(400).json({ success: false, error: 'unknown country' });
   const cat = CATEGORIES.find((c) => c.toLowerCase() === String(req.query.cat || '').toLowerCase()) || '';
   try {
-    const results = await cached(`charts:${country}:${cat}`, 60 * 60 * 1000, () => directories.appleChart(country, cat));
+    const results = noteListed(await cached(`charts:${country}:${cat}`, 60 * 60 * 1000, () => directories.appleChart(country, cat)));
     res.json({ success: true, results });
   } catch (err) {
     console.warn('[podcasts] charts:', err.message);
     res.status(502).json({ success: false, error: 'charts failed' });
+  }
+});
+
+// ─── Preview: a listed show before it is followed ────────────────────────────
+
+const previewLimiter = rateLimit({
+  keyGenerator: (req) => rateLimit.ipKeyGenerator(clientIpOf(req)), validate: { xForwardedForHeader: false, ip: false },
+  windowMs: 60 * 1000, max: 20, standardHeaders: false, legacyHeaders: false,
+  message: { success: false, error: 'Too many requests' },
+});
+const PREVIEW_EPISODES = 5;
+
+/**
+ * A show from a search, trending or the charts, with its description and newest
+ * episodes, so the listener can look at it before following. Only shows a
+ * directory listed lately, or that we already read. A show we have no row for is
+ * read now like a pasted link (/resolve); nobody follows it, so the clean-up
+ * drops the row a day later unless someone does.
+ */
+router.get('/preview', previewLimiter, async (req, res) => {
+  if (!podcastFeeds.enabled()) return disabled(res);
+  const raw = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+  if (!raw || raw.length > 2000) return res.status(400).json({ success: false, error: 'url required' });
+  res.set('Cache-Control', 'no-store');
+  if (splitCredentials(raw).auth) return res.json({ success: false, code: 'private_feed' });
+  try { checkUrl(raw); } catch (err) { return res.json({ success: false, code: err.code }); }
+  try {
+    const key = urlKey(raw);
+    const owner = internalOwner(key);
+    if (owner) return res.json({ success: false, code: 'internal_feed', owner });
+    const db = getDb();
+    const feeds = db.collection(FEEDS);
+    let feed = await feeds.findOne({ $or: [{ url_key: key }, { alt_keys: key }], private: { $ne: true } });
+    if (!(feed && feed.last_ok_at)) {
+      if (!wasListed(key)) return res.json({ success: false, code: 'not_listed' });
+      const r = await probePublic(raw, key);
+      if (!r.ok) return res.json({ success: false, code: r.code || 'error' });
+      feed = await feeds.findOne({ _id: new ObjectId(r.feed_id) });
+      if (!feed || feed.private) return res.json({ success: false, code: 'error' });
+    }
+    await fillMissingArt([feed]);
+    const q = { feed_id: feed._id };
+    const [eps, total] = await Promise.all([
+      db.collection(EPISODES).find(q, { projection: EPISODE_LIST }).sort({ published_at: -1 }).limit(PREVIEW_EPISODES).toArray(),
+      db.collection(EPISODES).countDocuments(q),
+    ]);
+    res.json({ success: true, feed: presentFeed(feed, { subscribers: feed.subscribers || 0 }), episodes: eps.map(presentEpisode), total });
+  } catch (err) {
+    console.error('[podcasts] preview:', err.message);
+    res.status(500).json({ success: false, error: 'could not load the show' });
   }
 });
 
@@ -1420,4 +1495,4 @@ router.post('/notify', express.json({ limit: '4kb' }), async (req, res) => {
 });
 
 module.exports = router;
-module.exports._test = { podcastMessage, urlsDigest, internalOwner, presentEpisode, presentFeed, liveNow, showsFromEpisodes, langParam, escapeRegex, downloadType, downloadName, continuesDownload };
+module.exports._test = { noteListed, wasListed, listed, podcastMessage, urlsDigest, internalOwner, presentEpisode, presentFeed, liveNow, showsFromEpisodes, langParam, escapeRegex, downloadType, downloadName, continuesDownload };
