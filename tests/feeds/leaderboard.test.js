@@ -284,7 +284,8 @@ describe('GET /leaderboard/badges/:username', () => {
 // 3Speak Points (owner 2026-12-02): `points_balance` is what an account holds
 // now (every window alike), `points_earned` the earnings inside the window from
 // the points ledger, without transfers, refunds, payouts, prediction winnings,
-// spends and expiries. The platform accounts never place.
+// 3SP bought on a pool or moved in from Magi, spends and expiries. The platform
+// accounts never place.
 describe('points boards', () => {
   const points = () => db().collection('points');
   const ledger = () => db().collection('points-ledger');
@@ -311,6 +312,7 @@ describe('points boards', () => {
       earn('abe', 500, 'refund'),
       earn('abe', 500, 'payout'),
       earn('abe', 500, 'prediction'),
+      { ...earn('abe', 2000, 'magi'), ref: 'dex', mint: 'chain' },  // bought on a pool: not earned
       earn('abe', -200, 'spend'),
       earn('bea', 120, 'upload'),
       earn('bea', 400, 'stream', 20),               // in 30d, not in 7d
