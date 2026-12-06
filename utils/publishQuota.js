@@ -13,6 +13,14 @@
  *      deleted, not a stream VOD, not a media replacement, and not already
  *      counted through a scheduled post, at their createdAt (a "publish now"
  *      goes out right after the upload).
+ *   3. embed-video rows of the owner NOT linked to Hive yet (no hive_permlink)
+ *      whose upload a Hive post of the owner already embeds, at that post's
+ *      time. An app that posts to Hive itself (Ecency and others) gets the link
+ *      only when services/videoHiveSync.js finds the post: about an hour later
+ *      on average, up to a day. Read from the owner's recent comment operations
+ *      on Hive, only when such an upload exists; an upload that never reached
+ *      Hive (a failed try, a retry) does not count. A Hive lookup that fails
+ *      leaves these out (fail open).
  * Drafts (no time yet), cancelled and failed posts never count.
  *
  * Extra slots: a publish slot bought with 3Speak Points (publish_slot_grants,
@@ -29,11 +37,23 @@
 const { getDb } = require('./db');
 const { isStreamVod } = require('./streamVod');
 const { isWarmupHandle } = require('./warmupAudio');
+const { hiveRpcBatch } = require('./hive');
+const { postReferencesAsset } = require('../services/videoHiveSync');
 const {
     WINDOW_HOURS, WINDOW_MS, limitsConfig, isListed, allowedAt, nextFreeAt, conflictsAt, limitMessage,
 } = require('./publishLimit');
 
 const SCHEDULED = 'scheduled-posts';
+const UPLOAD_FIELDS = {
+    _id: 0, permlink: 1, short: 1, createdAt: 1, hive_permlink: 1, hive_title: 1, embed_title: 1, title: 1,
+    stream_vod: 1, frontend_app: 1, is_openpod_stream: 1, originalFilename: 1, replacesPermlink: 1,
+};
+// An upload not linked to its Hive post yet is looked for on Hive if it is at
+// most this old: an app can post a video days after uploading it.
+const LINK_LOOKBACK_MS = 7 * 24 * 3600 * 1000;
+// get_account_history: comment operations only (op id 1 = bit 1 << 1), the last 200.
+const COMMENT_OP_FILTER_LOW = 2;
+const HISTORY_OPS = 200;
 const SLOT_GRANTS = 'publish_slot_grants';
 const COUNTED_STATUSES = ['scheduled', 'processing', 'posted'];
 // Scheduled posts reach at most 90 days ahead (routes/scheduledPosts.js), so the
@@ -115,23 +135,22 @@ async function publishesOf(db, owner, kind, from, to, exclude = '') {
         .filter((p) => p.permlink !== exclude && kinds.get(p.embedPermlink || p.permlink) === kind)
         .map((p) => ({ permlink: p.permlink, title: p.title || '', at: p.scheduledOn, scheduled: p.status !== 'posted' }));
 
-    const rows = (await db.collection('embed-video').find(
+    const uploadsOf = async (createdAt, linked) => (await db.collection('embed-video').find(
         {
             owner,
-            createdAt: range,
-            hive_permlink: { $nin: [null, ''] },
+            createdAt,
+            hive_permlink: linked ? { $nin: [null, ''] } : { $in: [null, ''] },
             status: { $ne: 'deleted' },
             short: kind === 'short' ? true : { $ne: true },
         },
-        {
-            projection: {
-                _id: 0, permlink: 1, short: 1, createdAt: 1, hive_permlink: 1, hive_title: 1, embed_title: 1, title: 1,
-                stream_vod: 1, frontend_app: 1, is_openpod_stream: 1, originalFilename: 1, replacesPermlink: 1,
-            },
-        },
+        { projection: UPLOAD_FIELDS },
     ).sort({ createdAt: 1 }).limit(MAX_ROWS).toArray())
         .filter((r) => !isVodRow(r) && !r.replacesPermlink && r.hive_permlink !== exclude && r.permlink !== exclude);
-    if (!rows.length) return out;
+    const rows = await uploadsOf(range, true);
+    // Not linked to their Hive post yet, uploaded up to LINK_LOOKBACK_MS before
+    // the range: their post can still fall inside it.
+    const unlinked = await uploadsOf({ $gte: new Date(from - LINK_LOOKBACK_MS), $lt: new Date(to) }, false);
+    if (!rows.length && !unlinked.length) return out;
 
     // Already counted through its scheduled post (whenever that one is due),
     // the post being rescheduled included.
@@ -140,8 +159,8 @@ async function publishesOf(db, owner, kind, from, to, exclude = '') {
             owner,
             status: { $in: COUNTED_STATUSES },
             $or: [
-                { permlink: { $in: [...new Set(rows.flatMap((r) => [r.hive_permlink, r.permlink]))] } },
-                { embedPermlink: { $in: rows.map((r) => r.permlink) } },
+                { permlink: { $in: [...new Set([...rows, ...unlinked].flatMap((r) => [r.hive_permlink, r.permlink]).filter(Boolean))] } },
+                { embedPermlink: { $in: [...rows, ...unlinked].map((r) => r.permlink) } },
             ],
         },
         { projection: { _id: 0, permlink: 1, embedPermlink: 1 } },
@@ -154,7 +173,59 @@ async function publishesOf(db, owner, kind, from, to, exclude = '') {
         seen.add(r.hive_permlink);
         out.push({ permlink: r.hive_permlink, title: r.hive_title || r.embed_title || r.title || '', at: r.createdAt, scheduled: false });
     }
-    return out;
+
+    const pending = unlinked.filter((r) => !coveredEmbed.has(r.permlink) && !coveredHive.has(r.permlink));
+    if (!pending.length) return out;
+    let onHive;
+    try {
+        onHive = await hivePostsOf(owner);
+    } catch (err) {
+        console.warn(`[publishQuota] Hive posts of @${owner} unavailable, counting linked uploads only:`, err.message || err);
+        return out;
+    }
+    for (const post of onHive) {
+        if (post.at.getTime() < from || post.at.getTime() >= to) continue;
+        if (post.permlink === exclude || seen.has(post.permlink) || coveredHive.has(post.permlink)) continue;
+        const r = pending.find((u) => post.ops.some((op) => postReferencesAsset(op, u.permlink)));
+        if (!r) continue;
+        seen.add(post.permlink);
+        out.push({ permlink: post.permlink, title: post.title || r.hive_title || r.embed_title || r.title || '', at: post.at, scheduled: false });
+    }
+    return out.sort((a, b) => a.at - b.at);
+}
+
+/**
+ * The owner's recent posts and comments on Hive, from their comment operations:
+ * [{ permlink, title, at: Date, ops }], `at` = the oldest operation seen (an edit
+ * repeats the operation later, often with a diff for a body, so every one is
+ * kept in `ops` to match on). Throws when no node answered.
+ */
+async function hivePostsOf(owner) {
+    const [res] = await hiveRpcBatch([{
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'condenser_api.get_account_history',
+        params: [owner, -1, HISTORY_OPS, COMMENT_OP_FILTER_LOW, 0],
+    }]);
+    if (!Array.isArray(res?.result)) {
+        throw new Error(res?.error?.message || 'account history unavailable (no node answered)');
+    }
+    const byPermlink = new Map();
+    for (const entry of res.result) {
+        const op = entry?.[1]?.op;
+        if (!op || op[0] !== 'comment' || op[1]?.author !== owner || !op[1].permlink) continue;
+        const at = new Date(`${entry[1].timestamp}Z`);
+        if (!Number.isFinite(at.getTime())) continue;
+        const post = byPermlink.get(op[1].permlink);
+        if (!post) {
+            byPermlink.set(op[1].permlink, { permlink: op[1].permlink, title: op[1].title || '', at, ops: [op[1]] });
+        } else {
+            post.ops.push(op[1]);
+            if (at < post.at) post.at = at;
+            if (!post.title && op[1].title) post.title = op[1].title;
+        }
+    }
+    return [...byPermlink.values()];
 }
 
 /** How many bought publish slots of `kind` the owner has active at `at` (ms). */

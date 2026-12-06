@@ -6,6 +6,7 @@
  * a fake Hive chain; warm-up handles from a stand-in for the incubation service.
  */
 jest.mock('../utils/incubationHosted', () => ({ call: jest.fn() }));
+jest.mock('../utils/hive', () => ({ ...jest.requireActual('../utils/hive'), hiveRpcBatch: jest.fn() }));
 
 const request = require('supertest');
 const testDb = require('./helpers/db');
@@ -15,6 +16,7 @@ const { pinClock, NOW } = require('./routes-misc/_fixtures');
 const { call } = require('../utils/incubationHosted');
 const warmupAudio = require('../utils/warmupAudio');
 const appDb = require('../utils/db');
+const { hiveRpcBatch } = require('../utils/hive');
 
 const db = testDb.use();
 const app = buildApp(
@@ -39,6 +41,8 @@ beforeEach(() => {
   warmupAudio._test.ownerCache.clear();
   call.mockReset();
   call.mockResolvedValue({ status: 404, body: { error: 'not found' } }); // a Hive account
+  hiveRpcBatch.mockReset();
+  onHive([]);
   jest.spyOn(console, 'warn').mockImplementation(() => {});
 });
 afterEach(() => {
@@ -58,6 +62,23 @@ const schedule = (permlink, embed, { at = 30 * H, status = 'scheduled', owner = 
     owner, permlink, embedPermlink: embed, status, scheduledOn: status === 'draft' ? null : when(at),
     title: `Post ${permlink}`, body: 'b', tags: [], jsonMetadata: {}, attempts: 0, createdAt: NOW, updatedAt: NOW, ...extra,
   });
+
+/**
+ * The owner's comment operations on Hive (get_account_history), oldest first:
+ * [{ permlink, at (ms from NOW), body, parent, title, author }].
+ */
+function onHive(ops) {
+  hiveRpcBatch.mockResolvedValue([{
+    result: ops.map((o, i) => [i, {
+      timestamp: new Date(NOW.getTime() + o.at).toISOString().slice(0, 19),
+      op: ['comment', {
+        parent_author: o.parent || '', parent_permlink: o.parent ? 'snaps' : 'hive-181335', author: o.author || 'badadib',
+        permlink: o.permlink, title: o.title ?? `Post ${o.permlink}`, body: o.body, json_metadata: o.meta || '{}',
+      }],
+    }]),
+  }]);
+}
+const embeds = (asset, owner = 'badadib') => `[![](thumb)](https://play.3speak.tv/embed?v=${owner}/${asset})`;
 
 const quota = (query, owner = 'badadib') => request(app).get(`/publish-quota/${owner}`).query(query);
 const post = (path, body) => request(app).post(`/scheduled-posts/${path}`).set(apiKeyHeader()).send(body);
@@ -212,6 +233,101 @@ describe('GET /publish-quota/:owner', () => {
       success: true, enabled: true, exempt: false, reason: null, kind: 'video', limit: 1, extra: 0, window_hours: 24,
       at: iso(H), allowed: true, conflicts: [], next_free_at: null,
     });
+  });
+});
+
+describe('uploads posted to Hive by another app, not linked yet', () => {
+  test('a video another app already posted counts at the post time, before the link sync finds it', async () => {
+    await upload('ecy1', { hive: null, at: -40 * 60 * 1000, frontend_app: 'ecency' });
+    onHive([{ permlink: 'part-07', at: -35 * 60 * 1000, body: embeds('ecy1'), title: 'Part 07' }]);
+    const res = (await quota({ kind: 'video' })).body;
+    expect(res.allowed).toBe(false);
+    expect(res.conflicts).toEqual([{ permlink: 'part-07', title: 'Part 07', at: iso(-35 * 60 * 1000), scheduled: false }]);
+    expect(res.next_free_at).toBe(iso(DAY - 35 * 60 * 1000));
+    expect((await quota({ kind: 'short' })).body.allowed).toBe(true);
+    const [[[rpc]]] = hiveRpcBatch.mock.calls;
+    expect(rpc).toMatchObject({ method: 'condenser_api.get_account_history', params: ['badadib', -1, 200, 2, 0] });
+  });
+
+  test('a burst of uploads: each one already on Hive counts, so the second video is refused', async () => {
+    await upload('b1', { hive: null, at: -20 * 60 * 1000, frontend_app: 'ecency' });
+    await upload('b2', { hive: null, at: -10 * 60 * 1000, frontend_app: 'ecency' });
+    onHive([
+      { permlink: 'part-1', at: -18 * 60 * 1000, body: embeds('b1') },
+      { permlink: 'part-2', at: -8 * 60 * 1000, body: embeds('b2') },
+    ]);
+    process.env.PUBLISH_LIMIT_VIDEOS_PER_DAY = '2';
+    const res = (await quota({ kind: 'video' })).body;
+    expect(res).toMatchObject({ limit: 2, allowed: false });
+    expect(res.conflicts.map((c) => c.permlink)).toEqual(['part-1', 'part-2']);
+  });
+
+  test('an upload no post embeds (a failed try, a retry) never counts', async () => {
+    await upload('try1', { hive: null, at: -50 * 60 * 1000, frontend_app: 'ecency' });
+    await upload('try2', { hive: null, at: -45 * 60 * 1000, frontend_app: 'ecency' });
+    onHive([{ permlink: 'other', at: -30 * 60 * 1000, body: 'no video here' }]);
+    expect((await quota({ kind: 'video' })).body).toMatchObject({ allowed: true, conflicts: [] });
+  });
+
+  test('a Short posted as a snap reply counts as a Short, in its own limit', async () => {
+    await upload('snap1', { short: true, hive: null, at: -H, frontend_app: 'snapie', embed_title: 'Title snap1' });
+    onHive([{ permlink: 'snap-abc', at: -H + 60000, parent: 'peak.snaps', title: '', body: `look ${embeds('snap1')}` }]);
+    const short = (await quota({ kind: 'short' })).body;
+    expect(short.conflicts).toEqual([{ permlink: 'snap-abc', title: 'Title snap1', at: iso(-H + 60000), scheduled: false }]);
+    expect((await quota({ kind: 'video' })).body.allowed).toBe(true);
+  });
+
+  test('an edit later does not move the post: the oldest operation is its time', async () => {
+    await upload('ed1', { hive: null, at: -30 * H, frontend_app: 'ecency' });
+    onHive([
+      { permlink: 'edited', at: -29 * H, body: embeds('ed1') },
+      { permlink: 'edited', at: -2 * H, body: '@@ -1,3 +1,4 @@ a diff' },
+    ]);
+    expect((await quota({ kind: 'video' })).body).toMatchObject({ allowed: true, conflicts: [] });
+    expect((await quota({ kind: 'video', at: iso(-28 * H) })).body.allowed).toBe(false);
+  });
+
+  test('found in the post metadata only, as a client that does not embed in the body', async () => {
+    await upload('meta1', { hive: null, at: -2 * H, frontend_app: 'x' });
+    onHive([{ permlink: 'p-meta', at: -H, body: 'text', meta: JSON.stringify({ video: { info: { permlink: 'meta1' } } }) }]);
+    expect((await quota({ kind: 'video' })).body.allowed).toBe(false);
+  });
+
+  test('counted once: through its scheduled post, or once linked; deleted and replacement uploads never', async () => {
+    await upload('sp1', { hive: null, at: -3 * DAY });
+    await schedule('sched-sp1', 'sp1', { at: -2 * H, status: 'posted' });
+    await upload('gone2', { hive: null, at: -H, status: 'deleted' });
+    await upload('swap2', { hive: null, at: -H, replacesPermlink: 'old' });
+    onHive([
+      { permlink: 'sched-sp1', at: -2 * H, body: embeds('sp1') },
+      { permlink: 'p-gone', at: -50 * 60 * 1000, body: embeds('gone2') },
+      { permlink: 'p-swap', at: -40 * 60 * 1000, body: embeds('swap2') },
+    ]);
+    expect((await quota({ kind: 'video' })).body.conflicts.map((c) => c.permlink)).toEqual(['sched-sp1']);
+  });
+
+  test('another account posting the upload, or a post being rescheduled (exclude), does not count', async () => {
+    await upload('mine', { hive: null, at: -H, frontend_app: 'ecency' });
+    onHive([{ permlink: 'p-mine', at: -50 * 60 * 1000, body: embeds('mine'), author: 'fan' }]);
+    expect((await quota({ kind: 'video' })).body.allowed).toBe(true);
+    onHive([{ permlink: 'p-mine', at: -50 * 60 * 1000, body: embeds('mine') }]);
+    expect((await quota({ kind: 'video', exclude: 'p-mine' })).body.allowed).toBe(true);
+    expect((await quota({ kind: 'video' })).body.allowed).toBe(false);
+  });
+
+  test('Hive is asked only when an upload is not linked yet', async () => {
+    await upload('linked');
+    await quota({ kind: 'video' }).expect(200);
+    expect(hiveRpcBatch).not.toHaveBeenCalled();
+  });
+
+  test('no Hive node answers: the linked uploads still count, the rest are let through', async () => {
+    await upload('ecy2', { hive: null, at: -H, frontend_app: 'ecency' });
+    hiveRpcBatch.mockResolvedValue([]);
+    expect((await quota({ kind: 'video' })).body).toMatchObject({ allowed: true, conflicts: [] });
+    await upload('linked2', { at: -2 * H });
+    expect((await quota({ kind: 'video' })).body.conflicts.map((c) => c.permlink)).toEqual(['linked2-post']);
+    expect(console.warn).toHaveBeenCalledWith(expect.stringContaining('Hive posts of @badadib unavailable'), expect.anything());
   });
 });
 
