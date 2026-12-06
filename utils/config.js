@@ -1695,4 +1695,27 @@ module.exports = {
     // <podcast:soundbite>: Shorts made from an audiogram of an episode, looked
     // for this long after the episode came out.
     RSS_SOUNDBITE_WINDOW_DAYS: parseInt(process.env.RSS_SOUNDBITE_WINDOW_DAYS, 10) || 30,
+
+    // ── Ask 3Speak (routes/askBot.js, services/askBot.js) ──
+    // A chat bot for short questions about Hive, Magi and 3Speak, answered by
+    // Claude through the public tools of the 3Speak MCP server. Off unless
+    // ASK_BOT_ENABLED=true AND ANTHROPIC_API_KEY is set (read by the SDK itself).
+    ASK_BOT_ENABLED: parseBool(process.env.ASK_BOT_ENABLED, false),
+    ASK_BOT_MODEL: String(process.env.ASK_BOT_MODEL || 'claude-haiku-5-5').trim(),
+    ASK_BOT_MCP_URL: String(process.env.ASK_BOT_MCP_URL || 'https://mcp.3speak.tv/mcp').trim(),
+    // Questions are short: longer ones are refused, not cut.
+    ASK_BOT_MAX_CHARS: Math.min(Math.max(parseInt(process.env.ASK_BOT_MAX_CHARS, 10) || 300, 20), 2000),
+    // Answers are short: the model is told so, and the stream is cut past this many characters.
+    ASK_BOT_MAX_ANSWER_CHARS: Math.max(parseInt(process.env.ASK_BOT_MAX_ANSWER_CHARS, 10) || 1200, 200),
+    // Output tokens per answer, thinking and tool calls included.
+    ASK_BOT_MAX_TOKENS: Math.max(parseInt(process.env.ASK_BOT_MAX_TOKENS, 10) || 3000, 500),
+    // Earlier messages sent along for follow-up questions.
+    ASK_BOT_HISTORY: Math.min(Math.max(parseInt(process.env.ASK_BOT_HISTORY, 10) || 6, 0), 20),
+    // Questions per signed-in account per UTC day, and for everyone together (the cost ceiling).
+    ASK_BOT_DAILY_PER_USER: Math.max(parseInt(process.env.ASK_BOT_DAILY_PER_USER, 10) || 20, 1),
+    ASK_BOT_DAILY_TOTAL: Math.max(parseInt(process.env.ASK_BOT_DAILY_TOTAL, 10) || 2000, 1),
+    // Questions a minute from one IP address.
+    ASK_BOT_PER_MINUTE: Math.max(parseInt(process.env.ASK_BOT_PER_MINUTE, 10) || 6, 1),
+    // The per-day counters only (never the questions), kept two days.
+    ASK_BOT_USAGE_COLLECTION: process.env.ASK_BOT_USAGE_COLLECTION || 'ask_bot_usage',
 };

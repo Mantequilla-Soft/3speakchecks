@@ -57,6 +57,7 @@ const DATA_SCOPE = [
   { key: 'podcasts', label: 'Podcasts', detail: 'Outside podcasts you follow and how far you listened to their episodes.', onChain: false },
   { key: 'curation_votes', label: 'Votes cast on 3Speak', detail: 'Which posts you upvoted while signed in on 3Speak, for your Curation page.', onChain: false },
   { key: 'comment_inbox', label: 'Comment inbox', detail: 'Which comments on your content you marked done in your comment inbox.', onChain: false },
+  { key: 'ask_bot', label: 'Ask 3Speak bot', detail: 'How many questions you asked the Ask 3Speak chat bot each day, kept for two days for the daily limit. Your questions and the answers are not stored.', onChain: false },
   { key: 'premieres', label: 'Premieres', detail: 'Messages you wrote in a premiere chat and the premieres you asked to be reminded of.', onChain: false },
   { key: 'streams', label: 'Live streams', detail: 'Your stream templates, studio overlays, stream keys, scheduled hangouts, stream stats and polls, and recent live chat messages.', onChain: false },
   { key: 'creator_settings', label: 'Channel settings', detail: 'Your ad choices, whether others may fund Share & earn pools on your videos, donation addresses, API keys, channel page layout and spotlight page.', onChain: false },
