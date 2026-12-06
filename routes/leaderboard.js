@@ -185,10 +185,12 @@ const POINTS_METRICS = ['points_balance', 'points_earned'];
 const POINTS_CACHE_MS = 5 * 60 * 1000;
 // Ledger kinds that are not earning: points spent, given back, expired, sent
 // between accounts, paid out of a held shop order (a creator's delivered
-// request, a won bounty) and prediction winnings (other viewers' stakes).
+// request, a won bounty), prediction winnings (other viewers' stakes) and 3SP
+// that came in from outside 3Speak (`magi`: bought on a DEX pool, sent from an
+// own Magi wallet, taken out of a pool; services/points/outside.js).
 // Every other kind (watching, streaming, uploads, quests, awards...) counts.
 // The welcome grant and the airdrop are not ledger rows at all.
-const NOT_EARNED_KINDS = ['spend', 'refund', 'expire', 'transfer', 'payout', 'prediction'];
+const NOT_EARNED_KINDS = ['spend', 'refund', 'expire', 'transfer', 'payout', 'prediction', 'magi'];
 // The platform's own accounts never place (they mint, log and receive shop points).
 const POINTS_PLATFORM_ACCOUNTS = ['threespeak', 'threespeak-pro', 'mantequilla-soft'];
 function pointsPlatformAccounts() {
