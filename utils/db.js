@@ -128,6 +128,10 @@ async function connectToMongo() {
                 // 24h stories (routes/stories.js): streaks read every story of the
                 // last 60 days. Partial: only the few rows that ever were a story.
                 ['embed-video', { story_posted_at: 1 }, { partialFilterExpression: { story_posted_at: { $exists: true } } }],
+                // Uploads hidden from feeds, taken off the upload boards (utils/hiddenUploads.js).
+                // Partial: only the few hidden rows; without it the legacy read scans ~390k docs.
+                ['embed-video', { hiddenFromFeed: 1 }, { partialFilterExpression: { hiddenFromFeed: true } }],
+                ['videos', { hiddenFromFeed: 1 }, { partialFilterExpression: { hiddenFromFeed: true } }],
             ];
             for (const [coll, key, opts] of wanted) {
                 try { await db.collection(coll).createIndex(key, { background: true, ...opts }); }

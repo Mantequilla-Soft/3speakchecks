@@ -29,6 +29,7 @@ const router = express.Router();
 const { getDb } = require('../utils/db');
 const { expandTag } = require('../utils/interestTags');
 const { getCached } = require('../utils/feedCache');
+const { loadHiddenUploads, withoutHiddenUploads } = require('../utils/hiddenUploads');
 const { LEADERBOARD_CACHE_MS } = require('../utils/config');
 
 const COLLECTION = 'leaderboard';
@@ -135,15 +136,22 @@ function normalize(doc) {
  * Caching the window and doing the ranking in memory turns all of it into zero round
  * trips. Same idea as the topicsCache already in this file, just for the main boards.
  *
- * ⚠️ Rows are cached UNFILTERED. `excludedCreators()` reads a live hidden-creators
+ * Uploads hidden from feeds are taken off `video_uploads` / `short_uploads` before
+ * caching (utils/hiddenUploads.js): the rollup counts them, the boards must not.
+ *
+ * ⚠️ Rows are otherwise cached UNFILTERED. `excludedCreators()` reads a live hidden-creators
  * list that can change between requests, so the exclusion is applied per request,
  * never baked into the cache.
  */
 function loadWindow(db, window) {
-  return getCached(`leaderboard:${window}`, LEADERBOARD_CACHE_MS, () => db
-    .collection(COLLECTION)
-    .find({ window }, { projection: projection() })
-    .toArray(), []);
+  return getCached(`leaderboard:${window}`, LEADERBOARD_CACHE_MS, async () => {
+    const [rows, hidden] = await Promise.all([
+      db.collection(COLLECTION).find({ window }, { projection: projection() }).toArray(),
+      loadHiddenUploads(db),
+    ]);
+    // The rollup counts uploads hidden from feeds; the upload boards do not.
+    return withoutHiddenUploads(rows, hidden);
+  }, []);
 }
 
 // Mongo's `{ [metric]: -1, user: 1 }`, reproduced exactly. Hive account names are
