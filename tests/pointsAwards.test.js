@@ -38,7 +38,7 @@ const day = (d) => new Date(`2026-11-${String(d).padStart(2, '0')}T00:00:00Z`);
 const row = (user, d, over = {}) => ({ user, date: day(d), ...Object.fromEntries(RANK_METRICS.map((m) => [m, 0])), ...over });
 
 /** A stand-in for the few Mongo calls the service makes. */
-function fakeDb({ daily = [], derived = [], log = [] } = {}) {
+function fakeDb({ daily = [], derived = [], log = [], hidden = [] } = {}) {
     const logged = [...log];
     return {
         logged,
@@ -73,6 +73,9 @@ function fakeDb({ daily = [], derived = [], log = [] } = {}) {
                         }),
                     }),
                 };
+            }
+            if (name === 'embed-video' && hidden.length) {
+                return { find: () => ({ toArray: async () => hidden }) };
             }
             if (name === 'points-award-log') {
                 return {
@@ -112,6 +115,22 @@ describe('monthlyWinners', () => {
             { id: 'rank:2026-11:tags_given', user: 'dave', kind: 'rank' },
             { id: 'rank:2026-11:stream_peak_viewers', user: 'bob', kind: 'rank' },
         ]);
+    });
+
+    test('uploads hidden from feeds inside the month do not count', async () => {
+        const { invalidate } = require('../utils/feedCache');
+        invalidate('leaderboard:hidden-uploads');
+        const hidden = [
+            { owner: 'alice', short: false, createdAt: new Date('2026-11-03T10:00:00Z') },
+            { owner: 'alice', short: false, createdAt: new Date('2026-11-04T10:00:00Z') },
+            { owner: 'bob', short: false, createdAt: new Date('2026-10-31T10:00:00Z') },   // October: not this month
+        ];
+        try {
+            const db = fakeDb({ hidden, daily: [row('alice', 3, { video_uploads: 4 }), row('bob', 5, { video_uploads: 3 })] });
+            expect(await monthlyWinners(db, month)).toEqual([{ id: 'rank:2026-11:video_uploads', user: 'bob', kind: 'rank' }]);
+        } finally {
+            invalidate('leaderboard:hidden-uploads');
+        }
     });
 
     test('an excluded or hidden account never places; an empty board has no winner', async () => {

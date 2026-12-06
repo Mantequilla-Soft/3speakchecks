@@ -94,6 +94,43 @@ describe('GET /leaderboard', () => {
   });
 });
 
+describe('uploads hidden from feeds', () => {
+  // The rows' window is 2026-10-25 through 2026-11-01 (row() above).
+  const upload = (owner, createdAt, over = {}) => ({
+    owner, status: 'published', short: false, hive_permlink: `p-${createdAt}`, hiddenFromFeed: true, createdAt: new Date(createdAt), ...over,
+  });
+
+  beforeEach(async () => {
+    await board().insertMany([
+      row('cal', '7d', { video_uploads: 9 }),
+      row('abe', '7d', { video_uploads: 8 }),
+      row('bea', '7d', { video_uploads: 1, short_uploads: 1 }),
+    ]);
+    await db().collection('embed-video').insertMany([
+      upload('cal', '2026-10-28T10:00:00Z'),
+      upload('cal', '2026-11-01T22:00:00Z'),                        // the last day of the window
+      upload('cal', '2026-10-24T22:00:00Z'),                        // before the window: still counts
+      upload('cal', '2026-10-29T10:00:00Z', { hiddenFromFeed: false }),
+      upload('bea', '2026-10-29T10:00:00Z', { short: true }),
+    ]);
+    await db().collection('videos').insertOne({ owner: 'bea', status: 'published', hiddenFromFeed: true, created: new Date('2026-10-30T10:00:00Z') });
+  });
+
+  test('do not count on the upload boards, and a board without any left drops the creator', async () => {
+    const res = await get('/leaderboard').expect(200);
+    expect(res.body.entries.map((e) => [e.rank, e.user, e.video_uploads])).toEqual([[1, 'abe', 8], [2, 'cal', 7]]);
+    expect((await get('/leaderboard', { metric: 'short_uploads' }).expect(200)).body.entries).toEqual([]);
+  });
+
+  test('nor in a creator\'s own stat line, rank and badges', async () => {
+    const me = (await get('/leaderboard/user/cal').expect(200)).body;
+    expect(me.stats.video_uploads).toBe(7);
+    expect(me.ranks.video_uploads).toBe(2);
+    expect((await get('/leaderboard/badges/abe').expect(200)).body.badges).toContainEqual(
+      expect.objectContaining({ metric: 'video_uploads', rank: 1, value: 8 }));
+  });
+});
+
 describe('GET /leaderboard/summary', () => {
   test('the top N of every metric in one call', async () => {
     await board().insertMany([

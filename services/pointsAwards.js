@@ -53,6 +53,7 @@ const content = require('./pointsAwards/content');
 const hive = require('./pointsAwards/hive');
 const { challengeWinAwards } = require('./pointsAwards/challengeWin');
 const { dayStartMs } = require('./pointsAwards/common');
+const { loadHiddenUploads, hiddenCounts, subtractHidden } = require('../utils/hiddenUploads');
 
 /** Points on and this instance is the one writer (services/points/config.js), read per call. */
 const finderOn = () => require('./points/config').pointsWriter();
@@ -106,9 +107,19 @@ function previousMonth(now = Date.now()) {
 async function monthlyWinners(db, month, excluded = new Set()) {
     const group = { _id: '$user' };
     for (const m of RANK_METRICS) group[m] = MAX_METRICS.has(m) ? { $max: `$${m}` } : { $sum: `$${m}` };
-    const rows = await db.collection('leaderboard-daily')
-        .aggregate([{ $match: { date: { $gte: month.start, $lt: month.end } } }, { $group: group }], { allowDiskUse: true })
-        .toArray();
+    const [daily, hidden] = await Promise.all([
+        db.collection('leaderboard-daily')
+            .aggregate([{ $match: { date: { $gte: month.start, $lt: month.end } } }, { $group: group }], { allowDiskUse: true })
+            .toArray(),
+        loadHiddenUploads(db),
+    ]);
+    // Uploads hidden from feeds do not count, as on the boards (utils/hiddenUploads.js).
+    const hiddenInMonth = hiddenCounts(hidden, month.start.getTime(), month.end.getTime());
+    const rows = daily.map((r) => {
+        const c = subtractHidden({ ...r, user: r._id }, hiddenInMonth);
+        delete c.user;
+        return c;
+    });
     const out = [];
     for (const metric of RANK_METRICS) {
         let best = null;
