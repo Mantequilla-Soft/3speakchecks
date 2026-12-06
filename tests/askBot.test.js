@@ -19,6 +19,7 @@ const app = buildApp(['/', require('../routes/askBot')]);
 const DEFAULTS = {
   ASK_BOT_ENABLED: config.ASK_BOT_ENABLED,
   ASK_BOT_DAILY_PER_USER: config.ASK_BOT_DAILY_PER_USER,
+  ASK_BOT_DAILY_PRO: config.ASK_BOT_DAILY_PRO,
   ASK_BOT_DAILY_TOTAL: config.ASK_BOT_DAILY_TOTAL,
   ASK_BOT_MAX_ANSWER_CHARS: config.ASK_BOT_MAX_ANSWER_CHARS,
   ASK_BOT_PER_MINUTE: config.ASK_BOT_PER_MINUTE,
@@ -79,7 +80,9 @@ afterEach(() => {
 describe('status and gates', () => {
   test('status says whether the bot is on, with the limits', async () => {
     let res = await request(app).get('/ask-bot/status').expect(200);
-    expect(res.body).toEqual({ success: true, enabled: true, maxChars: config.ASK_BOT_MAX_CHARS, dailyLimit: config.ASK_BOT_DAILY_PER_USER });
+    expect(res.body).toEqual({
+      success: true, enabled: true, maxChars: config.ASK_BOT_MAX_CHARS, dailyLimit: 10, proDailyLimit: 50,
+    });
     delete process.env.ANTHROPIC_API_KEY;
     res = await request(app).get('/ask-bot/status').expect(200);
     expect(res.body.enabled).toBe(false);
@@ -198,12 +201,30 @@ describe('daily limits', () => {
     expect(events(await request(app).post('/ask-bot/chat').send(ask('hi'))).pop()).toEqual({ done: true, left: 1 });
     expect(events(await request(app).post('/ask-bot/chat').send(ask('hi'))).pop()).toEqual({ done: true, left: 0 });
     const res = await request(app).post('/ask-bot/chat').send(ask('hi')).expect(429);
-    expect(res.body).toEqual({ success: false, error: 'daily_limit', limit: 2 });
+    expect(res.body).toEqual({ success: false, error: 'daily_limit', limit: 2, pro: false, proLimit: config.ASK_BOT_DAILY_PRO });
     await request(app).post('/ask-bot/chat').send(ask('hi', { user: 'meno' })).expect(200);
     const day = new Date().toISOString().slice(0, 10);
     const row = await db().collection('ask_bot_usage').findOne({ _id: `${day}|badadib` });
     expect(row).toMatchObject({ user: 'badadib', day, n: 2 });
     expect(row).not.toHaveProperty('question');
+  });
+
+  test('3Speak Pro members get ASK_BOT_DAILY_PRO a day; a lapsed day pass is free again', async () => {
+    config.ASK_BOT_DAILY_PER_USER = 1;
+    config.ASK_BOT_DAILY_PRO = 3;
+    bot.setClient(fakeClient({ gate: { in_scope: false } }));
+    await db().collection('embed-users').insertMany([
+      { username: 'badadib', premium: true },
+      { username: 'meno', premium: true, premium_source: 'points', premium_expires_at: new Date(Date.now() - 60 * 1000) },
+    ]);
+    expect(events(await request(app).post('/ask-bot/chat').send(ask('hi'))).pop()).toEqual({ done: true, left: 2 });
+    await request(app).post('/ask-bot/chat').send(ask('hi')).expect(200);
+    await request(app).post('/ask-bot/chat').send(ask('hi')).expect(200);
+    const res = await request(app).post('/ask-bot/chat').send(ask('hi')).expect(429);
+    expect(res.body).toEqual({ success: false, error: 'daily_limit', limit: 3, pro: true, proLimit: 3 });
+
+    expect(events(await request(app).post('/ask-bot/chat').send(ask('hi', { user: 'meno' }))).pop()).toEqual({ done: true, left: 0 });
+    expect((await request(app).post('/ask-bot/chat').send(ask('hi', { user: 'meno' })).expect(429)).body.pro).toBe(false);
   });
 
   test('past the total for everyone the bot is busy, and neither counter moves', async () => {

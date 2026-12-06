@@ -1,8 +1,8 @@
 /**
  * Ask 3Speak, the chat bot (services/askBot.js does the talking to Claude).
  *
- * GET  /ask-bot/status  { enabled, maxChars, dailyLimit }: the frontend shows the
- *                       bot button only when enabled.
+ * GET  /ask-bot/status  { enabled, maxChars, dailyLimit, proDailyLimit }: the
+ *                       frontend shows the bot button only when enabled.
  * POST /ask-bot/chat    { user, signature, timestamp, messages: [{ role, text }] }
  *                       with the session vouch (utils/progressVouch.js): signed-in
  *                       accounts only. Answers as server-sent events, one JSON per
@@ -16,7 +16,8 @@
  *
  * Limits: a question of at most ASK_BOT_MAX_CHARS (longer is refused, not cut), the
  * last ASK_BOT_HISTORY messages as context, ASK_BOT_DAILY_PER_USER questions per
- * account and ASK_BOT_DAILY_TOTAL for everyone per UTC day (the cost ceiling), and
+ * account (ASK_BOT_DAILY_PRO for 3Speak Pro members, a Pro perk) and
+ * ASK_BOT_DAILY_TOTAL for everyone per UTC day (the cost ceiling), and
  * ASK_BOT_PER_MINUTE a minute per IP. Only the daily counters are stored, never the questions.
  */
 const express = require('express');
@@ -24,6 +25,7 @@ const rateLimit = require('express-rate-limit');
 const { getDb } = require('../utils/db');
 const { clientIp } = require('../utils/clientIp');
 const { proveProgressUser } = require('../utils/progressVouch');
+const { isPro } = require('../utils/publishQuota');
 const bot = require('../services/askBot');
 const config = require('../utils/config');
 
@@ -108,6 +110,7 @@ router.get('/ask-bot/status', (_req, res) => {
     enabled: enabled(),
     maxChars: config.ASK_BOT_MAX_CHARS,
     dailyLimit: config.ASK_BOT_DAILY_PER_USER,
+    proDailyLimit: config.ASK_BOT_DAILY_PRO,
   });
 });
 
@@ -119,18 +122,23 @@ router.post('/ask-bot/chat', limiter, express.json({ limit: '32kb' }), async (re
   if (input.error) return res.status(400).json({ success: false, error: input.error });
 
   await ensureIndexes();
+  // 3Speak Pro members get more questions a day. A database error counts as free.
+  const pro = await isPro(getDb(), user).catch(() => false);
+  const limit = pro ? config.ASK_BOT_DAILY_PRO : config.ASK_BOT_DAILY_PER_USER;
   const day = today();
   const mine = await bump(user, day);
-  if (mine > config.ASK_BOT_DAILY_PER_USER) {
+  if (mine > limit) {
     await unbump(user, day);
-    return res.status(429).json({ success: false, error: 'daily_limit', limit: config.ASK_BOT_DAILY_PER_USER });
+    return res.status(429).json({
+      success: false, error: 'daily_limit', limit, pro, proLimit: config.ASK_BOT_DAILY_PRO,
+    });
   }
   const total = await bump(TOTAL_KEY, day);
   if (total > config.ASK_BOT_DAILY_TOTAL) {
     await Promise.all([unbump(user, day), unbump(TOTAL_KEY, day)]);
     return res.status(503).json({ success: false, error: 'busy' });
   }
-  const left = config.ASK_BOT_DAILY_PER_USER - mine;
+  const left = limit - mine;
 
   res.status(200).set({
     'Content-Type': 'text/event-stream; charset=utf-8',

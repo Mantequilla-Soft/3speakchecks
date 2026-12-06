@@ -1711,8 +1711,10 @@ module.exports = {
     ASK_BOT_MAX_TOKENS: Math.max(parseInt(process.env.ASK_BOT_MAX_TOKENS, 10) || 3000, 500),
     // Earlier messages sent along for follow-up questions.
     ASK_BOT_HISTORY: Math.min(Math.max(parseInt(process.env.ASK_BOT_HISTORY, 10) || 6, 0), 20),
-    // Questions per signed-in account per UTC day, and for everyone together (the cost ceiling).
-    ASK_BOT_DAILY_PER_USER: Math.max(parseInt(process.env.ASK_BOT_DAILY_PER_USER, 10) || 20, 1),
+    // Questions per signed-in account per UTC day (3Speak Pro members get ASK_BOT_DAILY_PRO,
+    // a Pro perk, owner 2026-12-06), and for everyone together (the cost ceiling).
+    ASK_BOT_DAILY_PER_USER: Math.max(parseInt(process.env.ASK_BOT_DAILY_PER_USER, 10) || 10, 1),
+    ASK_BOT_DAILY_PRO: Math.max(parseInt(process.env.ASK_BOT_DAILY_PRO, 10) || 50, 1),
     ASK_BOT_DAILY_TOTAL: Math.max(parseInt(process.env.ASK_BOT_DAILY_TOTAL, 10) || 2000, 1),
     // Questions a minute from one IP address.
     ASK_BOT_PER_MINUTE: Math.max(parseInt(process.env.ASK_BOT_PER_MINUTE, 10) || 6, 1),
