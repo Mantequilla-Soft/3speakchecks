@@ -6,6 +6,7 @@ const { isStreamVod } = require('../utils/streamVod');
 const { unavailableMatch } = require('../utils/unavailable');
 const { hiddenFromFeedMatch } = require('../utils/hiddenFromFeed');
 const { isNsfwAllowed, nsfwFilterTags, nsfwFilterHiveTags } = require('../utils/filters');
+const { isNsfwEntry } = require('../utils/nsfwCreators');
 const { hiddenListSync } = require('../utils/hiddenCreators');
 const { HIDDEN_AUTHORS, TRENDING_CANDIDATE_LIMIT, TRENDING_VIEWS_WEIGHT, TRENDING_VOTES_WEIGHT, TRENDING_COMMENTS_WEIGHT, TRENDING_REWARD_WEIGHT, TRENDING_RESHARE_WEIGHT, RESHARE_WEIGHT } = require('../utils/config');
 const { fetchHiveRewards, fetchLivePageData, mulberry32, getFollowingList } = require('../utils/hive');
@@ -111,7 +112,7 @@ router.get('/interests', async (req, res) => {
         const matchSet = new Set([...interestSet].flatMap(expandTag));
         const allowNsfw = req.query.nsfw === 'true';
         const candidates = pool.filter((e) =>
-            (allowNsfw || !e.nsfw) && e.winnerTag && matchSet.has(e.winnerTag)
+            (allowNsfw || !isNsfwEntry(e)) && e.winnerTag && matchSet.has(e.winnerTag)
         );
 
         // `base` already carries freshness × newBoost × curationBoost × retention.
@@ -432,7 +433,7 @@ router.get('/discover', async (req, res) => {
 
         // NSFW is filtered here (not baked into the pool) because it's per-request.
         const allowNsfw = req.query.nsfw === 'true';
-        let candidates = allowNsfw ? pool : pool.filter((e) => !e.nsfw);
+        let candidates = allowNsfw ? pool : pool.filter((e) => !isNsfwEntry(e));
 
         const interestSet = parseInterests(req);
         // Resolved once per request, not per video: picks split into topics vs
@@ -657,7 +658,7 @@ router.get('/related/:author/:permlink', async (req, res) => {
         const isCurrent = (e) => e.owner === author && e.permlink === permlink;
         const candidates = new Map(); // "owner/permlink" -> pool-entry-shaped
         for (const e of pool) {
-            if (isCurrent(e) || (!allowNsfw && e.nsfw)) continue;
+            if (isCurrent(e) || (!allowNsfw && isNsfwEntry(e))) continue;
             candidates.set(`${e.owner}/${e.permlink}`, { ...e });
         }
 
@@ -676,8 +677,9 @@ router.get('/related/:author/:permlink', async (req, res) => {
                     { projection: { owner: 1, permlink: 1, created: 1, isNsfwContent: 1 } }
                 ).sort({ created: -1 }).limit(RELATED_CREATOR_POOL).toArray(),
             ]);
-            const addCreator = (owner, hivePermlink, assetPermlink, source, created, nsfw) => {
+            const addCreator = (owner, hivePermlink, assetPermlink, source, created, ownNsfw) => {
                 const key = `${owner}/${hivePermlink}`;
+                const nsfw = ownNsfw === true || isNsfwEntry({ owner, author });
                 if (owner === author && hivePermlink === permlink) return;   // exclude current
                 if (!allowNsfw && nsfw) return;
                 if (!candidates.has(key)) {

@@ -207,6 +207,7 @@ async function resetFeedCaches(db) {
   require('../../utils/cache').sortedShortsCache.clear();
   require('../../utils/searchCache').invalidate();
   if (db) await require('../../utils/hiddenCreators').refresh(db);
+  if (db) await require('../../utils/nsfwCreators').refresh(db);
 }
 
 /** Hide a creator platform-wide (contentcreators.hidden) and reload the cached set. */
@@ -215,6 +216,14 @@ async function hideCreator(db, username) {
     { username }, { $set: { username, hidden: true } }, { upsert: true },
   );
   await require('../../utils/hiddenCreators').refresh(db);
+}
+
+/** Flag a creator NSFW (contentcreators.nsfwCreator) and reload the cached set. */
+async function markNsfwCreator(db, username) {
+  await db.collection('contentcreators').updateOne(
+    { username }, { $set: { username, nsfwCreator: true } }, { upsert: true },
+  );
+  await require('../../utils/nsfwCreators').refresh(db);
 }
 
 /** "Not interested" in one video, and "don't show this creator", as a viewer. */
@@ -238,5 +247,5 @@ module.exports = {
   NOW, HOUR, DAY,
   pinClock, advanceClock, hoursAgo, daysAgo, hoursFromNow, flushPromises, waitFor,
   legacyVideo, embedVideo, shortVideo, storyVideo, poolEntry, legacyPoolEntry, seedPooled, watched,
-  resetFeedCaches, hideCreator, dismissVideo, dismissCreator, permlinks, quietErrors, quietWarnings,
+  resetFeedCaches, hideCreator, markNsfwCreator, dismissVideo, dismissCreator, permlinks, quietErrors, quietWarnings,
 };
