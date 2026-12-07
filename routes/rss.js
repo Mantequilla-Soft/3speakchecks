@@ -44,6 +44,7 @@ const { RSS_FILES_BASE_URL, RSS_SOUNDBITE_WINDOW_DAYS } = require('../utils/conf
 const { playlistFeedRefs, findFeedsFor, threeSpeakRef } = require('../utils/playlistFeeds');
 const { renderCover } = require('../utils/podcastCover');
 const { createConcurrencyGate } = require('../utils/concurrencyGate');
+const { isNsfwCreatorSync } = require('../utils/nsfwCreators');
 
 // ─── Config ──────────────────────────────────────────────────────────────────
 const PAGE_DOMAIN = process.env.RSS_FEED_BASE_URL || 'https://3speak.tv';
@@ -151,7 +152,7 @@ function fromLegacyVideo(v) {
         description: v.description || '',
         created: v.created,
         duration: v.duration || 0,
-        isNsfw: !!v.isNsfwContent,
+        isNsfw: !!v.isNsfwContent || isNsfwCreatorSync(v.owner),
         asset: v.permlink,
         thumb: getThumbnailUrl(v).baseThumbUrl,
         media: { url: getVideoPlayUrl(v), type: 'video/mp4', length: parseInt(v.size) || 0 },
@@ -172,7 +173,7 @@ function fromEmbedVideo(ev) {
         description: ev.hive_body || '',
         created: ev.createdAt,
         duration: ev.duration || 0,
-        isNsfw: !!ev.isNsfwContent,
+        isNsfw: !!ev.isNsfwContent || isNsfwCreatorSync(ev.hive_author) || isNsfwCreatorSync(ev.owner),
         asset: ev.permlink,
         thumb: ev.thumbnail_url || `${IMAGE_CDN}/${ev.permlink}/thumbnails/default.png`,
         media: null,                                   // HLS only, no single file
@@ -205,7 +206,7 @@ function fromAudio(a) {
         description: a.description || '',
         created: a.createdAt,
         duration: Math.round(a.mp3_duration || a.duration || 0),
-        isNsfw: !!a.isNsfwContent,
+        isNsfw: !!a.isNsfwContent || isNsfwCreatorSync(a.owner),
         asset: a.permlink,
         thumb: a.thumbnail_url || `https://images.hive.blog/u/${a.owner}/avatar/large`,
         media: mp3 || original,

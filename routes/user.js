@@ -1,5 +1,6 @@
 const express = require('express');
 const { hiddenSubset, hiddenListSync } = require('../utils/hiddenCreators');
+const { isNsfwEntry } = require('../utils/nsfwCreators');
 const { mutedSubset } = require('../utils/commentMutes');
 const router = express.Router();
 const { acceptedPostsOf, attachCollaborators } = require('../utils/collabs');
@@ -373,6 +374,8 @@ router.get('/check/:username', async (req, res) => {
             banned: user.banned,
             canUpload: user.canUpload
         };
+        // All of this creator's videos are treated as NSFW, whatever the upload says.
+        if (user.nsfwCreator === true) out.nsfwCreator = true;
         // The admin panel's block note (written by /warmup/accounts/action) is
         // meant for the blocked user, who sees it on 3speak.tv. Only sent while
         // the block is on, so a cleared block never leaks an old note.
@@ -689,6 +692,8 @@ router.get('/api/my-videos', async (req, res) => {
 
         // Clean up internal sort field
         paginatedVideos.forEach(v => { delete v._sortDate; delete v._source; });
+        // Every video of an NSFW creator (contentcreators.nsfwCreator) is NSFW.
+        paginatedVideos.forEach(v => { if (isNsfwEntry(v, ['owner', 'author'])) v.isNsfwContent = true; });
 
         // Display topic, same as the feeds — the profile grid uses Card3 too.
         // `video_id` is the ASSET permlink (auto tags) for both legacy and embed

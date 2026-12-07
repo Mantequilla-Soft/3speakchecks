@@ -27,6 +27,7 @@ const SNAP_FEED_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
 const { getCached, invalidate: dropCache } = require('../utils/feedCache');
 const { getHiddenSet } = require('../utils/hiddenCreators');
+const { isNsfwEntry } = require('../utils/nsfwCreators');
 const { SNAP_FEED_CACHE_MS, SNAP_FEED_MIN_FOLLOWERS, SNAP_FEED_ALWAYS_SHOW_FOLLOWED } = require('../utils/config');
 
 // ── Caches ────────────────────────────────────────────────────────────────────
@@ -285,7 +286,7 @@ router.get('/snaps-feed', async (req, res) => {
     const candidates = all.filter((sn) => (
       new Date(sn.created).getTime() > cutoff
       && !modHidden.has(String(sn.owner || '').toLowerCase())
-      && (allowNsfw || sn.nsfw !== true)
+      && (allowNsfw || !isNsfwEntry(sn))
       && (!following || following.has(sn.owner))
       && (!hiddenCreators || !hiddenCreators.has(sn.owner))
       && (!excludedKeys || !excludedKeys.has(sn._id))
@@ -299,7 +300,8 @@ router.get('/snaps-feed', async (req, res) => {
 
     res.json({
       success: true,
-      snaps: matching.slice(skip, skip + limit),
+      // An NSFW creator's snaps carry nsfw: true, whatever their tags say.
+      snaps: matching.slice(skip, skip + limit).map((sn) => (sn.nsfw !== true && isNsfwEntry(sn) ? { ...sn, nsfw: true } : sn)),
       page,
       limit,
       hasMore: matching.length > skip + limit,
