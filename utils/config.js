@@ -1715,6 +1715,10 @@ module.exports = {
     // a Pro perk, owner 2026-12-06), and for everyone together (the cost ceiling).
     ASK_BOT_DAILY_PER_USER: Math.max(parseInt(process.env.ASK_BOT_DAILY_PER_USER, 10) || 10, 1),
     ASK_BOT_DAILY_PRO: Math.max(parseInt(process.env.ASK_BOT_DAILY_PRO, 10) || 50, 1),
+    // Accounts with no daily limit of their own (owner 2026-12-06: tibfox). The total
+    // for everyone and the per-IP limit still apply to them.
+    ASK_BOT_UNLIMITED_USERS: (process.env.ASK_BOT_UNLIMITED_USERS ?? 'tibfox')
+        .split(',').map((s) => s.trim().toLowerCase().replace(/^@/, '')).filter(Boolean),
     ASK_BOT_DAILY_TOTAL: Math.max(parseInt(process.env.ASK_BOT_DAILY_TOTAL, 10) || 2000, 1),
     // Questions a minute from one IP address.
     ASK_BOT_PER_MINUTE: Math.max(parseInt(process.env.ASK_BOT_PER_MINUTE, 10) || 6, 1),

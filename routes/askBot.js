@@ -12,11 +12,12 @@
  *                         { offTopic: true }         not about 3Speak, Hive or Magi
  *                         { cut: true }              the answer hit the length cap
  *                         { error: 'failed' }        Claude or the MCP server failed
- *                         { done: true, left: 17 }   the end, questions left today
+ *                         { done: true, left: 17 }   the end, questions left today (null: no limit)
  *
  * Limits: a question of at most ASK_BOT_MAX_CHARS (longer is refused, not cut), the
  * last ASK_BOT_HISTORY messages as context, ASK_BOT_DAILY_PER_USER questions per
- * account (ASK_BOT_DAILY_PRO for 3Speak Pro members, a Pro perk) and
+ * account (ASK_BOT_DAILY_PRO for 3Speak Pro members, a Pro perk; none for the
+ * ASK_BOT_UNLIMITED_USERS, who still count towards the total) and
  * ASK_BOT_DAILY_TOTAL for everyone per UTC day (the cost ceiling), and
  * ASK_BOT_PER_MINUTE a minute per IP. Only the daily counters are stored, never the questions.
  */
@@ -122,12 +123,14 @@ router.post('/ask-bot/chat', limiter, express.json({ limit: '32kb' }), async (re
   if (input.error) return res.status(400).json({ success: false, error: input.error });
 
   await ensureIndexes();
-  // 3Speak Pro members get more questions a day. A database error counts as free.
-  const pro = await isPro(getDb(), user).catch(() => false);
+  // ASK_BOT_UNLIMITED_USERS have no daily limit of their own; 3Speak Pro members
+  // get more questions a day. A database error counts as free.
+  const unlimited = config.ASK_BOT_UNLIMITED_USERS.includes(user);
+  const pro = unlimited ? false : await isPro(getDb(), user).catch(() => false);
   const limit = pro ? config.ASK_BOT_DAILY_PRO : config.ASK_BOT_DAILY_PER_USER;
   const day = today();
   const mine = await bump(user, day);
-  if (mine > limit) {
+  if (!unlimited && mine > limit) {
     await unbump(user, day);
     return res.status(429).json({
       success: false, error: 'daily_limit', limit, pro, proLimit: config.ASK_BOT_DAILY_PRO,
@@ -138,7 +141,7 @@ router.post('/ask-bot/chat', limiter, express.json({ limit: '32kb' }), async (re
     await Promise.all([unbump(user, day), unbump(TOTAL_KEY, day)]);
     return res.status(503).json({ success: false, error: 'busy' });
   }
-  const left = limit - mine;
+  const left = unlimited ? null : limit - mine;
 
   res.status(200).set({
     'Content-Type': 'text/event-stream; charset=utf-8',

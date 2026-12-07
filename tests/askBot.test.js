@@ -20,6 +20,7 @@ const DEFAULTS = {
   ASK_BOT_ENABLED: config.ASK_BOT_ENABLED,
   ASK_BOT_DAILY_PER_USER: config.ASK_BOT_DAILY_PER_USER,
   ASK_BOT_DAILY_PRO: config.ASK_BOT_DAILY_PRO,
+  ASK_BOT_UNLIMITED_USERS: config.ASK_BOT_UNLIMITED_USERS,
   ASK_BOT_DAILY_TOTAL: config.ASK_BOT_DAILY_TOTAL,
   ASK_BOT_MAX_ANSWER_CHARS: config.ASK_BOT_MAX_ANSWER_CHARS,
   ASK_BOT_PER_MINUTE: config.ASK_BOT_PER_MINUTE,
@@ -225,6 +226,24 @@ describe('daily limits', () => {
 
     expect(events(await request(app).post('/ask-bot/chat').send(ask('hi', { user: 'meno' }))).pop()).toEqual({ done: true, left: 0 });
     expect((await request(app).post('/ask-bot/chat').send(ask('hi', { user: 'meno' })).expect(429)).body.pro).toBe(false);
+  });
+
+  test('ASK_BOT_UNLIMITED_USERS (tibfox by default) have no daily limit, but the total still counts them', async () => {
+    expect(config.ASK_BOT_UNLIMITED_USERS).toEqual(['tibfox']);
+    config.ASK_BOT_DAILY_PER_USER = 1;
+    config.ASK_BOT_DAILY_PRO = 1;
+    bot.setClient(fakeClient({ gate: { in_scope: false } }));
+    for (let i = 0; i < 3; i += 1) {
+      expect(events(await request(app).post('/ask-bot/chat').send(ask('hi', { user: 'tibfox' }))).pop()).toEqual({ done: true, left: null });
+    }
+    const day = new Date().toISOString().slice(0, 10);
+    expect((await db().collection('ask_bot_usage').findOne({ _id: `${day}|*` })).n).toBe(3);
+    config.ASK_BOT_DAILY_TOTAL = 3;
+    expect((await request(app).post('/ask-bot/chat').send(ask('hi', { user: 'tibfox' })).expect(503)).body.error).toBe('busy');
+    // Everyone else keeps the limit.
+    config.ASK_BOT_DAILY_TOTAL = 100;
+    await request(app).post('/ask-bot/chat').send(ask('hi')).expect(200);
+    await request(app).post('/ask-bot/chat').send(ask('hi')).expect(429);
   });
 
   test('past the total for everyone the bot is busy, and neither counter moves', async () => {
