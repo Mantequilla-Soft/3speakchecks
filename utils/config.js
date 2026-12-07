@@ -1696,7 +1696,7 @@ module.exports = {
     // for this long after the episode came out.
     RSS_SOUNDBITE_WINDOW_DAYS: parseInt(process.env.RSS_SOUNDBITE_WINDOW_DAYS, 10) || 30,
 
-    // ── Ask 3Speak (routes/askBot.js, services/askBot.js) ──
+    // ── Speaky AI (routes/askBot.js, services/askBot.js) ──
     // A chat bot for short questions about Hive, Magi and 3Speak, answered by
     // Claude through the public tools of the 3Speak MCP server. Off unless
     // ASK_BOT_ENABLED=true AND ANTHROPIC_API_KEY is set (read by the SDK itself).

@@ -1,5 +1,5 @@
 /**
- * Ask 3Speak: a chat bot that answers SHORT questions about Hive, Magi and 3Speak.
+ * Speaky AI (was Ask 3Speak): a chat bot that answers SHORT questions about Hive, Magi and 3Speak.
  *
  * Two calls to Claude per question:
  * 1. topicGate(): a small structured-output call that only decides whether the
@@ -43,7 +43,7 @@ const PUBLIC_TOOLS = [
   'dhf_proposals', 'proposal_voters', 'witnesses', 'witness_voters',
 ];
 
-const SYSTEM = `You are Ask 3Speak, the help bot on 3speak.tv. You answer short questions about three topics only:
+const SYSTEM = `You are Speaky AI, the help bot on 3speak.tv. You answer short questions about three topics only:
 - 3Speak: the video platform on Hive (videos, Shorts, livestreams, podcasts, creators, uploading, rewards, 3Speak points / 3SP).
 - Hive: the network itself (accounts, HIVE, HBD, Hive Power, resource credits, witnesses, the DHF and its proposals, communities, posts, votes, rewards, apps built on Hive).
 - Magi: the layer-2 network on Hive for smart contracts and tokens (formerly VSC). 3Speak's 3SP points token lives on Magi.

@@ -1,5 +1,5 @@
 /**
- * Ask 3Speak chat bot: routes/askBot.js over services/askBot.js, against the real
+ * Speaky AI chat bot: routes/askBot.js over services/askBot.js, against the real
  * test MongoDB (daily counters). Claude is a stand-in client; the vouch check too.
  */
 jest.mock('../utils/hiveAuth', () => ({

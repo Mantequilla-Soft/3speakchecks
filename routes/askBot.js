@@ -1,5 +1,5 @@
 /**
- * Ask 3Speak, the chat bot (services/askBot.js does the talking to Claude).
+ * Speaky AI (was Ask 3Speak), the chat bot (services/askBot.js does the talking to Claude).
  *
  * GET  /ask-bot/status  { enabled, maxChars, dailyLimit, proDailyLimit }: the
  *                       frontend shows the bot button only when enabled.
