@@ -78,7 +78,7 @@ describe('configuration', () => {
 describe('POST /push/subscribe', () => {
   test('stores one row per browser, normalising the name and clipping the user agent', async () => {
     await request(app).post('/push/subscribe').set('User-Agent', 'U'.repeat(500))
-      .send({ username: '@Alice', subscription: sub(1) }).expect(200, { success: true });
+      .send({ username: '@Alice', subscription: sub(1) }).expect(200, { success: true, verified: false });
     const row = await subs().findOne({});
     expect(row).toMatchObject({ username: 'alice', endpoint: sub(1).endpoint, keys: sub(1).keys, createdAt: NOW, updatedAt: NOW });
     expect(row.userAgent).toHaveLength(200);
@@ -349,5 +349,102 @@ describe('utils/webPush indexes', () => {
     expect(indexes.find((i) => i.unique && i.key.username === 1 && i.key.endpoint === 1)).toBeTruthy();
     await subs().insertOne({ username: 'alice', endpoint: 'https://e/1' });
     await expect(subs().insertOne({ username: 'alice', endpoint: 'https://e/1' })).rejects.toThrow(/duplicate key/);
+  });
+});
+
+describe('chat pushes (POST /push/chat-event, SnapieChat webhook)', () => {
+  const crypto = require('crypto');
+  const SECRET = 'test-chat-webhook-secret';
+  const event = (change = {}) => ({
+    kind: 'dm', conversationId: 'dm:alice:bob', conversationName: null, sender: 'alice', senderName: null,
+    recipients: ['bob'], messageId: `m-${Math.random()}`, at: NOW.toISOString(), ...change,
+  });
+  const signed = (body, secret = SECRET) => `sha256=${crypto.createHmac('sha256', secret).update(body).digest('hex')}`;
+  const post = (ev, { signature } = {}) => {
+    const body = JSON.stringify(ev);
+    return request(app).post('/push/chat-event').set('Content-Type', 'application/json')
+      .set('X-Snapie-Signature', signature || signed(body)).send(body);
+  };
+  const sentTo = () => webpush.sendNotification.mock.calls.map(([s]) => s.endpoint);
+
+  beforeEach(async () => {
+    require('../../routes/push').resetChatState();
+    process.env.CHAT_WEBHOOK_SECRET = SECRET;
+    // bob proved his phone (sub 1) and not his laptop (sub 2); carol proved hers (sub 3).
+    await request(app).post('/push/subscribe').send({ username: 'bob', subscription: sub(1), ...vouch('bob') }).expect(200, { success: true, verified: true });
+    await request(app).post('/push/subscribe').send({ username: 'bob', subscription: sub(2) }).expect(200, { success: true, verified: false });
+    await request(app).post('/push/subscribe').send({ username: 'carol', subscription: sub(3), ...vouch('carol') }).expect(200);
+    webpush.sendNotification.mockClear();
+  });
+  afterEach(() => { delete process.env.CHAT_WEBHOOK_SECRET; });
+
+  test('a vouch someone else signed does not verify a browser', async () => {
+    await request(app).post('/push/subscribe').send({ username: 'dave', subscription: sub(4), ...vouch('dave', { signer: mallory }) })
+      .expect(200, { success: true, verified: false });
+  });
+
+  test('a later unproven save of the same browser keeps it verified', async () => {
+    await request(app).post('/push/subscribe').send({ username: 'bob', subscription: sub(1) }).expect(200);
+    expect(await subs().findOne({ endpoint: sub(1).endpoint })).toMatchObject({ verified: true });
+  });
+
+  test('a DM pushes the recipient, on the proven browser only, without any message text', async () => {
+    const res = await post(event()).expect(200);
+    expect(res.body).toEqual({ success: true, sent: 1 });
+    expect(sentTo()).toEqual([sub(1).endpoint]);
+    expect(JSON.parse(webpush.sendNotification.mock.calls[0][1])).toEqual({
+      title: '@alice sent you a message', body: 'Open the chat on 3Speak.', url: '/chat?dm=alice', tag: 'chat:dm:alice:bob',
+    });
+  });
+
+  test('a group message names the group; a warm-up sender by their name; warm-up recipients are skipped', async () => {
+    await post(event({ kind: 'group', conversationId: 'g1', conversationName: '3Speak team · @bob', sender: '~abc', senderName: 'newbie', recipients: ['bob', '~xyz', 'carol'] })).expect(200);
+    expect(sentTo().sort()).toEqual([sub(1).endpoint, sub(3).endpoint].sort());
+    expect(JSON.parse(webpush.sendNotification.mock.calls[0][1])).toMatchObject({ title: 'newbie in 3Speak team · @bob', url: '/chat', tag: 'chat:g1' });
+  });
+
+  test('nobody with the Chat messages switch off is pushed', async () => {
+    await push.savePrefs('bob', { chat: false });
+    await post(event()).expect(200, { success: true, sent: 0 });
+    expect(webpush.sendNotification).not.toHaveBeenCalled();
+  });
+
+  test('one push per conversation a minute, and a message id only once', async () => {
+    const first = event();
+    await post(first).expect(200, { success: true, sent: 1 });
+    await post(first).expect(200, { success: true, duplicate: true });
+    await post(event()).expect(200, { success: true, sent: 0 });
+    jest.setSystemTime(NOW.getTime() + 61000);
+    await post(event({ at: new Date(NOW.getTime() + 61000).toISOString() })).expect(200, { success: true, sent: 1 });
+  });
+
+  test.each([
+    ['no signature', (b) => ({ signature: 'x' })],
+    ['a signature under another secret', (b) => ({ signature: signed(b, 'guess') })],
+  ])('401 with %s, and nothing is sent', async (_label, sig) => {
+    const ev = event();
+    await post(ev, sig(JSON.stringify(ev))).expect(401);
+    expect(webpush.sendNotification).not.toHaveBeenCalled();
+  });
+
+  test('a body changed after signing is refused', async () => {
+    const ev = event();
+    const signature = signed(JSON.stringify(ev));
+    await post({ ...ev, recipients: ['carol'] }, { signature }).expect(401);
+  });
+
+  test('an old event is refused (no replays)', async () => {
+    await post(event({ at: new Date(NOW.getTime() - 11 * 60000).toISOString() })).expect(400, { success: false, error: 'stale event' });
+  });
+
+  test('off without a secret', async () => {
+    delete process.env.CHAT_WEBHOOK_SECRET;
+    await post(event()).expect(404);
+  });
+
+  test('chat is a kind, on by default', async () => {
+    const res = await request(app).get('/push/prefs?username=bob').expect(200);
+    expect(res.body.kinds).toContain('chat');
+    expect(res.body.prefs.chat).toBe(true);
   });
 });

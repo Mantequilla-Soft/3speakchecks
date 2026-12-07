@@ -2,10 +2,12 @@
  * Web push subscription endpoints.
  *
  *   GET  /push/vapid-key            → the public key a browser needs to subscribe
- *   POST /push/subscribe            → { username, subscription }
+ *   POST /push/subscribe            → { username, subscription, signature?, timestamp? }
+ *                                     (with the vouch the browser is marked verified: chat goes only there)
  *   POST /push/unsubscribe          → { username, endpoint? }  (no endpoint = all their devices)
  *   POST /push/prefs                → { username, prefs, signature, timestamp }
  *   POST /push/test                 → admin-only, sends one notification to a user
+ *   POST /push/chat-event           → SnapieChat's signed webhook (see below): who got a chat message
  *
  * See utils/webPush.js for why subscribe is unsigned.
  *
@@ -22,6 +24,7 @@
  * with @threespeak's own posting key (AD_SIGNING_DELEGATES), reusable for a day.
  * Every login type gets one without a wallet prompt.
  */
+const crypto = require('crypto');
 const express = require('express');
 const router = express.Router();
 const push = require('../utils/webPush');
@@ -92,8 +95,10 @@ router.post('/subscribe', async (req, res) => {
     if (!HIVE_RE.test(username)) return res.status(400).json({ success: false, error: 'invalid username' });
     if (!validSubscription(subscription)) return res.status(400).json({ success: false, error: 'invalid subscription' });
 
-    await push.saveSubscription({ username, subscription, userAgent: req.headers['user-agent'] });
-    res.json({ success: true });
+    // The vouch is optional here; with it, this browser may also get chat pushes.
+    const verified = !!(req.body && req.body.signature) && (await proofFor(req.body, username)) === 'ok';
+    await push.saveSubscription({ username, subscription, userAgent: req.headers['user-agent'], verified });
+    res.json({ success: true, verified });
   } catch (err) {
     console.error('[push] subscribe error:', err.message);
     res.status(500).json({ success: false, error: 'could not save subscription' });
@@ -164,4 +169,100 @@ router.post('/test', async (req, res) => {
   res.json({ success: true, ...result });
 });
 
+/*
+ * SnapieChat's webhook (snapie-io lib/chat/webhook.ts): who just got a chat
+ * message. No message text, only who wrote, to whom and where. Off (404) unless
+ * CHAT_WEBHOOK_SECRET is set; the body must carry its HMAC-SHA256 under that
+ * secret (X-Snapie-Signature: sha256=<hex>) and be at most CHAT_EVENT_MAX_AGE_MS
+ * old, and a message id is pushed once. Each recipient with the Chat messages
+ * switch on gets one push per conversation per CHAT_COOLDOWN_MS (the tag makes a
+ * new one replace the last), and only on browsers proven theirs (`verified`).
+ */
+const CHAT_EVENT_MAX_AGE_MS = 10 * 60 * 1000;
+const CHAT_COOLDOWN_MS = 60 * 1000;
+const CHAT_KINDS = new Set(['dm', 'group', 'mention']);
+const MAX_CHAT_RECIPIENTS = 500;
+const seenChatMessages = new Map(); // messageId -> when
+const lastChatPush = new Map(); // `${user}|${conversationId}` -> when
+
+const chatSecret = () => String(process.env.CHAT_WEBHOOK_SECRET || '');
+
+function chatSignatureOk(raw, header) {
+  const secret = chatSecret();
+  if (!secret || !raw || typeof header !== 'string') return false;
+  const expected = Buffer.from(`sha256=${crypto.createHmac('sha256', secret).update(raw).digest('hex')}`);
+  const given = Buffer.from(header);
+  return given.length === expected.length && crypto.timingSafeEqual(given, expected);
+}
+
+function forget(map, maxAge, now) {
+  for (const [k, at] of map) if (now - at > maxAge) map.delete(k);
+}
+
+const clip = (v, n) => asText(v).replace(/\s+/g, ' ').trim().slice(0, n);
+
+/** The notification for one chat event (English, like the other pushes). */
+function chatPayload(ev) {
+  const sender = cleanUser(ev.sender);
+  const hive = HIVE_RE.test(sender);
+  const who = hive ? `@${sender}` : (clip(ev.senderName, 40) || 'Someone');
+  const where = clip(ev.conversationName, 60) || 'a group';
+  const title = ev.kind === 'dm' ? `${who} sent you a message`
+    : ev.kind === 'mention' ? `${who} mentioned you in ${where}`
+      : `${who} in ${where}`;
+  return {
+    title,
+    body: 'Open the chat on 3Speak.',
+    url: ev.kind === 'dm' && hive ? `/chat?dm=${encodeURIComponent(sender)}` : '/chat',
+    tag: `chat:${clip(ev.conversationId, 200)}`,
+  };
+}
+
+async function deliverChatEvent(ev) {
+  const now = Date.now();
+  forget(lastChatPush, CHAT_COOLDOWN_MS, now);
+  const named = Array.isArray(ev.recipients) ? ev.recipients.map(cleanUser) : [];
+  // Hive accounts only: a warm-up `~id` has no push subscription here.
+  const recipients = [...new Set(named.filter((u) => HIVE_RE.test(u)))].slice(0, MAX_CHAT_RECIPIENTS);
+  const reachable = await push.verifiedSubscribers(recipients);
+  const payload = chatPayload(ev);
+  let sent = 0;
+  for (const user of reachable) {
+    const key = `${user}|${payload.tag}`;
+    if (lastChatPush.has(key)) continue;
+    const prefs = await push.getPrefs(user);
+    if (prefs.chat === false) continue;
+    lastChatPush.set(key, now);
+    sent += (await push.sendToUser(user, payload, { verifiedOnly: true })).sent;
+  }
+  return sent;
+}
+
+router.post('/chat-event', express.json({ limit: '64kb', verify: (req, _res, buf) => { req.rawBody = buf; } }), async (req, res) => {
+  if (!chatSecret() || !push.isConfigured()) return res.status(404).json({ success: false, error: 'off' });
+  if (!chatSignatureOk(req.rawBody, req.headers['x-snapie-signature'])) {
+    return res.status(401).json({ success: false, error: 'Invalid signature' });
+  }
+  const ev = req.body || {};
+  const at = Date.parse(asText(ev.at));
+  if (!Number.isFinite(at) || Math.abs(Date.now() - at) > CHAT_EVENT_MAX_AGE_MS) {
+    return res.status(400).json({ success: false, error: 'stale event' });
+  }
+  const messageId = clip(ev.messageId, 64);
+  if (!messageId || !CHAT_KINDS.has(ev.kind) || !clip(ev.conversationId, 200)) {
+    return res.status(400).json({ success: false, error: 'invalid event' });
+  }
+  forget(seenChatMessages, CHAT_EVENT_MAX_AGE_MS * 2, Date.now());
+  if (seenChatMessages.has(messageId)) return res.json({ success: true, duplicate: true });
+  seenChatMessages.set(messageId, Date.now());
+  try {
+    res.json({ success: true, sent: await deliverChatEvent(ev) });
+  } catch (err) {
+    console.error('[push] chat event error:', err.message);
+    res.status(500).json({ success: false, error: 'could not deliver' });
+  }
+});
+
 module.exports = router;
+/** Tests: forget the pushed message ids and cooldowns. */
+module.exports.resetChatState = () => { seenChatMessages.clear(); lastChatPush.clear(); };
