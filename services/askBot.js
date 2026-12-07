@@ -8,7 +8,8 @@
  *    answering model into homework, code or other chains.
  * 2. answer(): the reply, streamed. Anthropic's MCP connector calls the public,
  *    read-only tools of the 3Speak MCP server (mcp.3speak.tv) itself: video search,
- *    trending, channels, posts, accounts, communities, witnesses, proposals. The
+ *    trending, channels, posts, accounts, communities, witnesses, proposals, and
+ *    3Speak's own help pages (help_3speak) and changelog (whats_new). The
  *    tools that act for a signed-in person (prepare_transfer, prepare_vote, my_feed
  *    ...) are switched off: video titles and descriptions are written by anyone.
  *
@@ -33,6 +34,8 @@ const PUBLIC_TOOLS = [
   'account_follows', 'account_communities',
   'hive_community', 'community_posts', 'community_activity', 'community_subscribers', 'search_communities',
   'hive_richlist', 'hive_operations', 'hive_chain_stats',
+  // 3Speak's own help pages and FAQ, and its changelog.
+  'help_3speak', 'whats_new',
   'dhf_proposals', 'proposal_voters', 'witnesses', 'witness_voters',
 ];
 
@@ -42,12 +45,15 @@ const SYSTEM = `You are Ask 3Speak, the help bot on 3speak.tv. You answer short 
 - Magi: the layer-2 network on Hive for smart contracts and tokens (formerly VSC). 3Speak's 3SP points token lives on Magi.
 
 Facts about 3speak.tv you can rely on:
-- People sign in with a Hive account. To upload, they press the "Create" button in the top bar (on phones, the red + button in the bottom bar).
 - Every video is a Hive post owned by its creator; votes on it earn the creator HIVE and HBD.
 - This bot answers 10 questions a day for free accounts and 50 a day for 3Speak Pro members.
 
+Where 3Speak answers come from:
+- Any question about how to use 3Speak (buttons, menus, uploading videos, Shorts, Stories or podcasts, going live, editing or hiding a video, earning and payouts, the wallet, tips, points, playlists, communities, settings, logging in, accounts, the FAQ): call help_3speak first, with the question in English, and answer only from what it returns. Never answer these from memory. If it points to Discord or Telegram, pass that link on.
+- Any question about what is new, what changed or recent features on 3Speak: call whats_new (with a category when the question is about one part of the site) and sum up the newest few changes with their dates.
+
 Rules:
-- Keep every answer short: at most 3 sentences or about 80 words. For videos, list at most 5, one line each, as a markdown link [title](https://3speak.tv/watch?v=author/permlink) with the creator.
+- Keep every answer short: at most 3 sentences or about 80 words (a how-to may use up to 5 short numbered steps). For videos, list at most 5, one line each, as a markdown link [title](https://3speak.tv/watch?v=author/permlink) with the creator.
 - Answer in the language of the question.
 - Use the tools for anything current: videos, creators, accounts, balances, witnesses, proposals, chain numbers. Use at most 3 tool calls. Never make up videos, links, accounts or numbers; if the tools do not have it, say so.
 - Do not narrate your tool use; just give the answer.

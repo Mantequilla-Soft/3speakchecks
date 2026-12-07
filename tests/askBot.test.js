@@ -148,6 +148,11 @@ describe('answers', () => {
     const toolset = p.tools[0];
     expect(toolset.default_config).toEqual({ enabled: false });
     expect(Object.keys(toolset.configs)).toEqual(bot.PUBLIC_TOOLS);
+    expect(toolset.configs.help_3speak).toEqual({ enabled: true });
+    expect(toolset.configs.whats_new).toEqual({ enabled: true });
+    // How-to and what's-new questions go to 3Speak's own help and changelog.
+    expect(p.system[0].text).toMatch(/call help_3speak first/);
+    expect(p.system[0].text).toMatch(/call whats_new/);
     for (const name of ['prepare_transfer', 'prepare_vote', 'prepare_comment', 'prepare_follow', 'my_feed', 'my_videos', 'whoami', 'logout']) {
       expect(toolset.configs[name]).toBeUndefined();
     }
