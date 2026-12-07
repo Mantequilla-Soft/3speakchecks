@@ -71,11 +71,14 @@ const events = (res) => res.text.split('\n\n').filter((l) => l.startsWith('data:
 beforeEach(() => {
   Object.assign(config, DEFAULTS, { ASK_BOT_ENABLED: true, ASK_BOT_PER_MINUTE: 10000 });
   process.env.ANTHROPIC_API_KEY = 'test-key';
+  // Never a real Hive node: a fixed price line.
+  bot.setPriceSource(async () => 'Witness price feed (median of the last 3.5 days): 1 HIVE = $0.2500');
 });
 afterEach(() => {
   Object.assign(config, DEFAULTS);
   delete process.env.ANTHROPIC_API_KEY;
   bot.setClient(null);
+  bot.setPriceSource(null);
 });
 
 describe('status and gates', () => {
@@ -290,6 +293,57 @@ describe('the topic gate', () => {
     const c = bot.getClient();
     expect(typeof c.messages.create).toBe('function');
     expect(bot.getClient()).toBe(c);
+  });
+});
+
+describe('the HIVE price', () => {
+  test('every answer gets the price block after the cached prompt; none from the nodes says so', async () => {
+    const fake = fakeClient();
+    bot.setClient(fake);
+    bot.setPriceSource(async () => 'Witness price feed (median of the last 3.5 days): 1 HIVE = $0.2500');
+    await bot.answer({ messages: [{ role: 'user', content: 'HIVE price?' }] });
+    const [cached, prices] = fake.calls.stream[0].system;
+    expect(cached.cache_control).toEqual({ type: 'ephemeral' });
+    expect(prices.cache_control).toBeUndefined();
+    expect(prices.text).toMatch(/^Price data\. As of \d{4}-\d\d-\d\d \d\d:\d\d UTC:\n.*1 HIVE = \$0\.2500/);
+
+    bot.setPriceSource(async () => null);
+    await bot.answer({ messages: [{ role: 'user', content: 'HIVE price?' }] });
+    expect(fake.calls.stream[1].system[1].text).toMatch(/Not available right now/);
+    bot.setPriceSource(async () => { throw new Error('nodes down'); });
+    await bot.answer({ messages: [{ role: 'user', content: 'HIVE price?' }] });
+    expect(fake.calls.stream[2].system[1].text).toMatch(/Not available right now/);
+  });
+
+  test('the price is fetched once per 2 minutes', async () => {
+    const source = jest.fn(async () => 'line');
+    bot.setPriceSource(source);
+    const t0 = Date.UTC(2026, 11, 7, 12, 0);
+    expect(await bot.hivePrices(t0)).toBe('As of 2026-12-07 12:00 UTC:\nline');
+    await bot.hivePrices(t0 + 119000);
+    expect(source).toHaveBeenCalledTimes(1);
+    await bot.hivePrices(t0 + 121000);
+    expect(source).toHaveBeenCalledTimes(2);
+  });
+
+  test('reads the witness feed and the internal market from the nodes', async () => {
+    const hive = require('../utils/hive');
+    const spy = jest.spyOn(hive, 'hiveRpcBatch').mockResolvedValueOnce([
+      { result: { base: '0.250 HBD', quote: '1.000 HIVE' } },
+      { result: { latest: '0.2612', percent_change: '-4.53', hive_volume: '304338.974 HIVE' } },
+    ]).mockResolvedValueOnce([{ result: { base: '0.000 HBD', quote: '1.000 HIVE' } }, { result: { latest: '0.31', percent_change: '2' } }])
+      .mockResolvedValueOnce([]);
+    expect(await bot.fetchHivePrices()).toBe('Witness price feed (median of the last 3.5 days): 1 HIVE = $0.2500\n'
+      + 'Hive internal market, last trade: 1 HIVE = 0.2612 HBD, -4.5% in 24 hours, 24 hour volume 304,339 HIVE');
+    expect(await bot.fetchHivePrices()).toBe('Hive internal market, last trade: 1 HIVE = 0.3100 HBD, +2.0% in 24 hours');
+    expect(await bot.fetchHivePrices()).toBeNull();
+    spy.mockRestore();
+  });
+
+  test('the prompts let HIVE and HBD price questions in, but no advice or predictions', () => {
+    expect(bot.GATE_SYSTEM).toMatch(/current price of HIVE or HBD .* in scope/);
+    expect(bot.GATE_SYSTEM).toMatch(/investment advice, price predictions/);
+    expect(bot.SYSTEM).toMatch(/No financial or investment advice, no price predictions/);
   });
 });
 
