@@ -15,6 +15,11 @@
  * nothing. If the payload ever carries something non-public (a DM, a payout, a
  * moderation notice) this has to become a signed endpoint first — see
  * utils/hiveAuth.js `verifyHiveAuthority`, which is what routes/verify.js uses.
+ *
+ * Chat pushes ("@x sent you a message") ARE non-public, so they only go to
+ * subscriptions marked `verified`: saved with the session vouch (routes/push.js
+ * proofFor) proving the browser belongs to the account. An unproven subscribe
+ * still gets everything else, never chat.
  */
 const webpush = require('web-push');
 const { getDb } = require('./db');
@@ -33,6 +38,8 @@ const KINDS = [
   'podcasts',
   // from Hive itself: things that happened to YOU
   'replies', 'mentions', 'follows', 'votes', 'reblogs',
+  // SnapieChat: a chat message to you (routes/push.js POST /chat-event)
+  'chat',
 ];
 
 // On by default, EXCEPT the two that scale with a post's success rather than
@@ -43,6 +50,7 @@ const DEFAULT_PREFS = {
   videos: true, shorts: true, audio: true, live: true, podcasts: true,
   replies: true, mentions: true, follows: true,
   votes: false, reblogs: false,
+  chat: true,
 };
 
 const PUBLIC_KEY = process.env.VAPID_PUBLIC_KEY || '';
@@ -64,23 +72,30 @@ async function ensureIndexes() {
   await col.createIndex({ endpoint: 1 });
 }
 
-async function saveSubscription({ username, subscription, userAgent }) {
+/**
+ * `verified`: this save came with the session vouch. A later unproven save of
+ * the same browser keeps the mark (only that browser knows its endpoint).
+ */
+async function saveSubscription({ username, subscription, userAgent, verified = false }) {
   const col = getDb().collection(COLLECTION);
   const now = new Date();
-  await col.updateOne(
-    { username, endpoint: subscription.endpoint },
-    {
-      $set: {
-        username,
-        endpoint: subscription.endpoint,
-        keys: subscription.keys,
-        userAgent: String(userAgent || '').slice(0, 200),
-        updatedAt: now,
-      },
-      $setOnInsert: { createdAt: now },
-    },
-    { upsert: true },
-  );
+  const $set = {
+    username,
+    endpoint: subscription.endpoint,
+    keys: subscription.keys,
+    userAgent: String(userAgent || '').slice(0, 200),
+    updatedAt: now,
+  };
+  const $setOnInsert = { createdAt: now };
+  if (verified) Object.assign($set, { verified: true, verifiedAt: now });
+  else $setOnInsert.verified = false;
+  await col.updateOne({ username, endpoint: subscription.endpoint }, { $set, $setOnInsert }, { upsert: true });
+}
+
+/** Of `usernames`, those with at least one verified browser (chat goes only there). */
+async function verifiedSubscribers(usernames) {
+  if (!configured || !usernames.length) return [];
+  return getDb().collection(COLLECTION).distinct('username', { username: { $in: usernames }, verified: true });
 }
 
 async function removeSubscription({ username, endpoint }) {
@@ -118,10 +133,10 @@ async function savePrefs(username, prefs) {
  * left in place they would be retried forever, and the push services rate-limit
  * senders that keep pushing to dead endpoints.
  */
-async function sendToUser(username, payload) {
+async function sendToUser(username, payload, { verifiedOnly = false } = {}) {
   if (!configured) return { sent: 0, gone: 0 };
   const col = getDb().collection(COLLECTION);
-  const subs = await col.find({ username }).toArray();
+  const subs = await col.find(verifiedOnly ? { username, verified: true } : { username }).toArray();
   const body = JSON.stringify(payload);
 
   let sent = 0;
@@ -155,5 +170,6 @@ module.exports = {
   saveSubscription,
   removeSubscription,
   listSubscribers,
+  verifiedSubscribers,
   sendToUser,
 };

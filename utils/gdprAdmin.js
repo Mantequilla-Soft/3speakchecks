@@ -86,6 +86,8 @@ const OWNED = [
   { coll: 'curation-site-votes', field: 'voter', scope: 'curation_votes' },
   // Comment inbox: which comments on their content a creator marked done.
   { coll: 'comment_inbox_done', field: 'user', scope: 'comment_inbox' },
+  // Speaky AI: questions asked per day (counters only, the questions are never stored).
+  { coll: 'ask_bot_usage', field: 'user', scope: 'ask_bot' },
   // Premieres: chat messages sent in one, and "Notify me" reminders (services/premieres.js).
   { coll: 'premiere_chat', field: 'user', scope: 'premieres' },
   { coll: 'premiere_reminders', field: 'user', scope: 'premieres' },

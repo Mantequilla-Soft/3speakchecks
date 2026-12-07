@@ -298,6 +298,6 @@ async function publishLimitRefusal(owner, post, at) {
 }
 
 module.exports = {
-    quotaFor, publishLimitRefusal, publishesOf, kindOfPost, exemptionOf, activeSlots, upgradeUrl,
+    quotaFor, publishLimitRefusal, publishesOf, kindOfPost, exemptionOf, activeSlots, upgradeUrl, isPro,
     COUNTED_STATUSES, SLOT_GRANTS,
 };
