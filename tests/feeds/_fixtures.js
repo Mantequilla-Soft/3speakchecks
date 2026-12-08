@@ -206,6 +206,7 @@ async function resetFeedCaches(db) {
   require('../../utils/commentBoost').invalidate();
   require('../../utils/cache').sortedShortsCache.clear();
   require('../../utils/searchCache').invalidate();
+  require('../../utils/shortsChallenge').invalidateCheckedEntryKeys();
   if (db) await require('../../utils/hiddenCreators').refresh(db);
   if (db) await require('../../utils/nsfwCreators').refresh(db);
 }

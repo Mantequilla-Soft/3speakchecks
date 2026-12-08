@@ -21,6 +21,7 @@ const { getCurationCounts, curationBoost, keyOf, EMPTY } = require('../utils/cur
 const { getFollowSet, applyFollowBoost } = require('../utils/followBoost');
 const { getPremiumSet, applyPremiumBoost } = require('../utils/premiumBoost');
 const { getShortsPool } = require('../utils/feedPools');
+const { checkedEntryKeys } = require('../utils/shortsChallenge');
 
 // Endpoint to get shorts feed (original)
 router.get('/shorts', async (req, res) => {
@@ -691,17 +692,45 @@ router.get('/shortssorted', async (req, res) => {
                 ? [...candidateShorts].sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0))
                 : [...candidateShorts].sort((a, b) => b.sort_score - a.sort_score);
 
+            // This week's Shorts challenge entries the team has checked take the very
+            // first spots (owner 2026-12-08), ahead of the stories, in Discover and "My
+            // interests" (not the follow feed, the New rail or the watch page's topic
+            // rail), and only while the viewer has NOT watched them: a watched entry
+            // keeps its ranked slot, whatever the hide-watched setting. In score order,
+            // and like stories exempt from the same-author rule below. Only entries
+            // already in the ranked list count, so every feed filter still applies.
+            let challengeLead = [];
+            if (!topic && !followedBy && !chrono) {
+                const entryKeys = await checkedEntryKeys(db);
+                if (entryKeys.size) {
+                    challengeLead = scoreSorted.filter((s) => entryKeys.has(`${s.owner}/${s.permlink}`));
+                }
+                if (challengeLead.length && currentuser) {
+                    const idOf = (s) => `${currentuser}:${s.owner}:${getHivePermlink(s)}`;
+                    const seen = await db.collection('watch_history')
+                        .find({ _id: { $in: challengeLead.map(idOf) } }, { projection: { _id: 1 } })
+                        .toArray()
+                        .then((rows) => new Set(rows.map((w) => w._id)))
+                        .catch(() => null);
+                    // Watch history unreadable: no lead rather than a lead of watched ones.
+                    challengeLead = seen ? challengeLead.filter((s) => !seen.has(idOf(s))) : [];
+                }
+            }
+            const leadSet = new Set(challengeLead);
+
             // Live 24h stories (routes/stories.js) lead the feed, in every mode but the
             // watch page's topic rail: followed creators' stories first, then the
             // newest. They skip the same-author rule below, which DROPS a short rather
             // than moving it, so a creator's second story would vanish. Watched stories
             // still go to the back with everything else (the hideWatched freeze below).
             const isLiveStory = (s) => s.story === true && !isExpiredStory(s);
-            const stories = topic ? [] : scoreSorted.filter(isLiveStory);
+            const stories = topic ? [] : scoreSorted.filter((s) => isLiveStory(s) && !leadSet.has(s));
             const followsAuthor = (s) => (followSet && followSet.has(hiveAuthor(s)) ? 1 : 0);
             stories.sort((a, b) => (followsAuthor(b) - followsAuthor(a))
                 || (new Date(b.story_expires_at) - new Date(a.story_expires_at)));
-            const rest = stories.length ? scoreSorted.filter((s) => !isLiveStory(s)) : scoreSorted;
+            const pinned = [...challengeLead, ...stories];
+            const pinnedSet = new Set(pinned);
+            const rest = pinned.length ? scoreSorted.filter((s) => !pinnedSet.has(s)) : scoreSorted;
 
             // Store identifiers + content data for the cache
             const cacheEntry = (short) => ({
@@ -727,8 +756,8 @@ router.get('/shortssorted', async (req, res) => {
             });
 
             // Remove consecutive shorts by the same author (keep first, skip until a different author appears)
-            sortedShorts = stories.map(cacheEntry);
-            let lastOwner = stories.length ? stories[stories.length - 1].owner : null;
+            sortedShorts = pinned.map(cacheEntry);
+            let lastOwner = pinned.length ? pinned[pinned.length - 1].owner : null;
             for (const short of rest) {
                 if (short.owner !== lastOwner) {
                     sortedShorts.push(cacheEntry(short));

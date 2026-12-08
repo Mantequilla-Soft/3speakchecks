@@ -230,6 +230,42 @@ async function syncEntries(db, challenge, { force = false, now = Date.now() } = 
   return res.upsertedCount || 0;
 }
 
+// ── The Shorts feed's lead ───────────────────────────────────────────────────
+// This week's checked entries go first in the ranked Shorts feed (routes/shorts.js,
+// owner 2026-12-08). The feed asks on every rebuild of its cached list, so the set
+// is kept for a minute: a Short the team checks shows up at the front within that.
+const LEAD_TTL_MS = 60 * 1000;
+const LEAD_MAX = 1000;
+let leadMemo = null; // { week, at, keys }
+
+/**
+ * This week's checked entries as a Set of 'owner/permlink' (embed asset id, the
+ * feed's own key). Empty when there are none or Mongo fails: the feed then ranks
+ * as it did before.
+ */
+async function checkedEntryKeys(db, { now = new Date() } = {}) {
+  const week = weekIdOf(now);
+  const at = now.getTime();
+  if (leadMemo && leadMemo.week === week && at - leadMemo.at < LEAD_TTL_MS) return leadMemo.keys;
+  try {
+    const rows = await db.collection(ENTRIES)
+      .find({ week, checked: true }, { projection: { _id: 0, owner: 1, permlink: 1 } })
+      .limit(LEAD_MAX)
+      .toArray();
+    const keys = new Set(rows.map((r) => `${r.owner}/${r.permlink}`));
+    leadMemo = { week, at, keys };
+    return keys;
+  } catch (err) {
+    console.warn('[shorts-challenge] lead lookup failed:', err.message);
+    return new Set();
+  }
+}
+
+/** Forget the memoised lead (tests, and anything that must see a change at once). */
+function invalidateCheckedEntryKeys() {
+  leadMemo = null;
+}
+
 /** pending | checked | rejected, from an entry's flags. */
 function statusOf(entry) {
   if (entry.checked) return 'checked';
@@ -257,6 +293,8 @@ module.exports = {
   seedChallenges,
   fixWeekDates,
   syncEntries,
+  checkedEntryKeys,
+  invalidateCheckedEntryKeys,
   statusOf,
   statusFilter,
   _test: { lastSync, resetReady: () => { readyPromise = null; } },
