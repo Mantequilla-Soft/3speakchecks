@@ -330,6 +330,62 @@ describe('/shortssorted', () => {
     expect(res.body.shorts[0]).toMatchObject({ story: true });
   });
 
+  describe('this week\'s checked challenge entries', () => {
+    const { weekIdOf } = require('../../utils/shortsChallenge');
+    const entries = () => db().collection('shorts_challenge_entries');
+    const entry = (owner, permlink, over = {}) => ({ week: weekIdOf(new Date()), owner, permlink, checked: true, reviewed_at: F.hoursAgo(1), ...over });
+
+    beforeEach(async () => {
+      await addShorts(
+        F.shortVideo({ owner: 'popular', permlink: 'regular', createdAt: F.hoursAgo(0.1) }),
+        F.storyVideo({ owner: 'teller', permlink: 'story' }),
+        F.shortVideo({ owner: 'ann', permlink: 'entry-a' }),
+        F.shortVideo({ owner: 'ann', permlink: 'entry-b' }),
+        F.shortVideo({ owner: 'bo', permlink: 'entry-seen' }),
+        F.shortVideo({ owner: 'cy', permlink: 'pending' }),
+        F.shortVideo({ owner: 'dee', permlink: 'last-week' }),
+      );
+      await entries().insertMany([
+        entry('ann', 'entry-a'),
+        entry('ann', 'entry-b'),
+        entry('bo', 'entry-seen'),
+        entry('cy', 'pending', { checked: false, reviewed_at: null }),
+        entry('dee', 'last-week', { week: weekIdOf(F.daysAgo(7)) }),
+      ]);
+      await db().collection('watch_history').insertOne(F.watched('viewer', 'bo', 'snap-entry-seen'));
+    });
+
+    test('lead the feed, ahead of the stories, until the viewer has watched them', async () => {
+      const order = F.permlinks((await sorted({ currentuser: 'viewer', hidewatched: '0' }).expect(200)).body.shorts);
+
+      // Both of ann's entries stay (no same-author collapse), then the story.
+      expect(order.slice(0, 2).sort()).toEqual(['entry-a', 'entry-b']);
+      expect(order[2]).toBe('story');
+      // Watched, unchecked and last week's entries are ranked like any short.
+      expect(order).toEqual(expect.arrayContaining(['entry-seen', 'pending', 'last-week', 'regular']));
+      expect(order).toHaveLength(7);
+    });
+
+    test('a guest gets every checked entry first; with hide-watched the watched one goes to the back', async () => {
+      const guest = F.permlinks((await sorted().expect(200)).body.shorts);
+      expect(guest.slice(0, 3).sort()).toEqual(['entry-a', 'entry-b', 'entry-seen']);
+
+      const viewer = F.permlinks((await sorted({ currentuser: 'viewer' }).expect(200)).body.shorts);
+      expect(viewer.slice(0, 2).sort()).toEqual(['entry-a', 'entry-b']);
+      expect(viewer[viewer.length - 1]).toBe('entry-seen');
+    });
+
+    test('not in the follow feed or the New rail', async () => {
+      // The New rail: the story still leads, then newest first.
+      expect(F.permlinks((await sorted({ chrono: '1' }).expect(200)).body.shorts).slice(0, 2)).toEqual(['story', 'regular']);
+
+      hive.__state.following.set('fan', ['popular', 'ann']);
+      const follow = F.permlinks((await sorted({ followedby: 'fan' }).expect(200)).body.shorts);
+      expect(follow).toHaveLength(2);   // ann's two collapse to one: no lead here
+      expect(follow).toContain('regular');
+    });
+  });
+
   test('watched shorts move to the END, least recently watched first, rather than vanish', async () => {
     await addShorts(...['a', 'b', 'c'].map((o) => F.shortVideo({ owner: o, permlink: o })));
     await db().collection('watch_history').insertMany([
