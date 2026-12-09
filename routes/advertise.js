@@ -519,7 +519,11 @@ router.post('/apply', featureVisible, express.json({ limit: '64kb' }), async (re
     if (!CATEGORY_SET.has(category)) {
       return res.status(400).json({ success: false, error: 'category must be one of: ' + AD_CATEGORIES.join(', ') });
     }
-    if (creativeConcept.length < 20) {
+    // The pitch is only required when we are asked to MAKE the ad. Somebody bringing
+    // their own spot uploads it right after this step, and the reviewer looks at
+    // that file; making them describe it in prose first was a hoop, not a check.
+    // When we do make it, the pitch is what we work from, so the minimum stays.
+    if (productionRequested && creativeConcept.length < 20) {
       return res.status(400).json({ success: false, error: 'Tell us what you want to advertise (at least 20 characters)' });
     }
     if (website && !/^https?:\/\//i.test(website)) {
