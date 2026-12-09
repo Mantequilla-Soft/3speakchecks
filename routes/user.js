@@ -2,6 +2,7 @@ const express = require('express');
 const { hiddenSubset, hiddenListSync } = require('../utils/hiddenCreators');
 const { isNsfwEntry } = require('../utils/nsfwCreators');
 const { mutedSubset } = require('../utils/commentMutes');
+const hiveBlacklist = require('../utils/hiveBlacklist');
 const router = express.Router();
 const { acceptedPostsOf, attachCollaborators } = require('../utils/collabs');
 const { getDb } = require('../utils/db');
@@ -420,6 +421,15 @@ router.post('/check-hidden', async (req, res) => {
         console.error('check-hidden error:', error);
         res.status(500).json({ hidden: [], muted: [] }); // fail-open: hide nothing rather than break comments
     }
+});
+
+// GET /hive-blacklist → { observer, names: [...], source: 'hive'|'seed'|'off', updatedAt }
+// @hiveio's Hive blacklist as the checker applies it (utils/hiveBlacklist.js). The
+// 3Speak app hides these accounts in what it reads straight from Hive with this
+// list. Public data, read-only, unauth, never waits on Hive.
+router.get('/hive-blacklist', (req, res) => {
+    res.set('Cache-Control', 'public, max-age=300');
+    res.json(hiveBlacklist.snapshot());
 });
 
 // Endpoint to get hive username from user ID
