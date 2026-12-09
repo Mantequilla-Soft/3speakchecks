@@ -490,7 +490,12 @@ router.post('/apply', featureVisible, express.json({ limit: '64kb' }), async (re
     const category = str(b.category, 40).toLowerCase();
     const creativeConcept = str(b.creativeConcept, 4000);
     const website = str(b.website, 300);
-    const budgetHbd = Number.isFinite(Number(b.budgetHbd)) ? Math.max(0, Number(b.budgetHbd)) : null;
+    // Optional, and no longer asked for by the form: the price of the booking IS the
+    // budget. Still read when sent (older pages send it), and stored as null, never 0,
+    // when it is not, so "not stated" does not read as "a budget of nothing".
+    const budgetHbd = b.budgetHbd != null && b.budgetHbd !== '' && Number.isFinite(Number(b.budgetHbd))
+      ? Math.max(0, Number(b.budgetHbd))
+      : null;
     const marketsRaw = Array.isArray(b.markets)
       // Read whole, never cut to two letters first: "AUT" (Austria) cut to "AU" was
       // Australia. A code that is not ISO alpha-2 is refused below with the others.

@@ -191,6 +191,16 @@ describe('POST /advertise/apply', () => {
     await apply(form({ production: { requested: true, brief } })).expect(201);
   });
 
+  test('no budget is asked for any more: absent or blank is stored as not stated', async () => {
+    const { budgetHbd, ...noBudget } = form();
+    expect(budgetHbd).toBe(250);
+    const res = await apply(noBudget).expect(201);
+    expect((await advertisers().findOne({ reference: res.body.reference })).budgetHbd).toBeNull();
+    await advertisers().deleteMany({});
+    const blank = await apply(form({ budgetHbd: '' })).expect(201);
+    expect((await advertisers().findOne({ reference: blank.body.reference })).budgetHbd).toBeNull();
+  });
+
   test('a production request is kept with its brief, and money fields are cleaned', async () => {
     const brief = 'Show the app swapping two tokens in under a second.';
     const res = await apply(form({ production: { requested: true, brief }, budgetHbd: -40, markets: 'DE' })).expect(201);
