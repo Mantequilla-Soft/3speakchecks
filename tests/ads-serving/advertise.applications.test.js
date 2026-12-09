@@ -134,7 +134,9 @@ describe('POST /advertise/apply', () => {
     ['no project name', { projectName: ' ' }, /projectName is required/],
     ['no contact', { contact: '' }, /contact is required/],
     ['an unknown category', { category: 'casino' }, new RegExp(`one of: ${AD_CATEGORIES.join(', ')}`)],
-    ['a pitch under 20 characters', { creativeConcept: 'Buy tokens' }, /at least 20 characters/],
+    ['a pitch under 20 characters when we are asked to make the ad', {
+      creativeConcept: 'Buy tokens', production: { requested: true, brief: 'Show the app swapping two tokens fast.' },
+    }, /what you want to advertise \(at least 20 characters\)/],
     ['a website that is not a url', { website: 'meno.example' }, /must start with http/],
     ['a market that is not a country', { markets: ['DE', 'ZZ'] }, /Not a country code: ZZ/],
     ['a three-letter code, never cut to another country', { markets: ['AUT'] }, /Not a country code: AUT/],
@@ -171,6 +173,32 @@ describe('POST /advertise/apply', () => {
     const res = await apply(form({ projectName: 'Second product' })).expect(201);
     expect(await advertisers().findOne({ reference: res.body.reference }))
       .toMatchObject({ rates: { video_roll: 0.05 }, ratesSource: 'inherited', ratesFrom: newer.reference });
+  });
+
+  test('somebody bringing their own ad needs no pitch: blank or short, it is filed', async () => {
+    const blank = await apply(form({ creativeConcept: '' })).expect(201);
+    expect(await advertisers().findOne({ reference: blank.body.reference }))
+      .toMatchObject({ creativeConcept: '', production: null });
+    await advertisers().deleteMany({});
+    const short = await apply(form({ creativeConcept: 'Buy tokens' })).expect(201);
+    expect((await advertisers().findOne({ reference: short.body.reference })).creativeConcept).toBe('Buy tokens');
+  });
+
+  test('a production request still needs both the pitch and the brief', async () => {
+    const brief = 'Show the app swapping two tokens in under a second.';
+    const res = await apply(form({ creativeConcept: '', production: { requested: true, brief } })).expect(400);
+    expect(res.body.error).toMatch(/at least 20 characters/);
+    await apply(form({ production: { requested: true, brief } })).expect(201);
+  });
+
+  test('no budget is asked for any more: absent or blank is stored as not stated', async () => {
+    const { budgetHbd, ...noBudget } = form();
+    expect(budgetHbd).toBe(250);
+    const res = await apply(noBudget).expect(201);
+    expect((await advertisers().findOne({ reference: res.body.reference })).budgetHbd).toBeNull();
+    await advertisers().deleteMany({});
+    const blank = await apply(form({ budgetHbd: '' })).expect(201);
+    expect((await advertisers().findOne({ reference: blank.body.reference })).budgetHbd).toBeNull();
   });
 
   test('a production request is kept with its brief, and money fields are cleaned', async () => {

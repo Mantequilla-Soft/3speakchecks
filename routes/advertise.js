@@ -490,7 +490,12 @@ router.post('/apply', featureVisible, express.json({ limit: '64kb' }), async (re
     const category = str(b.category, 40).toLowerCase();
     const creativeConcept = str(b.creativeConcept, 4000);
     const website = str(b.website, 300);
-    const budgetHbd = Number.isFinite(Number(b.budgetHbd)) ? Math.max(0, Number(b.budgetHbd)) : null;
+    // Optional, and no longer asked for by the form: the price of the booking IS the
+    // budget. Still read when sent (older pages send it), and stored as null, never 0,
+    // when it is not, so "not stated" does not read as "a budget of nothing".
+    const budgetHbd = b.budgetHbd != null && b.budgetHbd !== '' && Number.isFinite(Number(b.budgetHbd))
+      ? Math.max(0, Number(b.budgetHbd))
+      : null;
     const marketsRaw = Array.isArray(b.markets)
       // Read whole, never cut to two letters first: "AUT" (Austria) cut to "AU" was
       // Australia. A code that is not ISO alpha-2 is refused below with the others.
@@ -519,7 +524,11 @@ router.post('/apply', featureVisible, express.json({ limit: '64kb' }), async (re
     if (!CATEGORY_SET.has(category)) {
       return res.status(400).json({ success: false, error: 'category must be one of: ' + AD_CATEGORIES.join(', ') });
     }
-    if (creativeConcept.length < 20) {
+    // The pitch is only required when we are asked to MAKE the ad. Somebody bringing
+    // their own spot uploads it right after this step, and the reviewer looks at
+    // that file; making them describe it in prose first was a hoop, not a check.
+    // When we do make it, the pitch is what we work from, so the minimum stays.
+    if (productionRequested && creativeConcept.length < 20) {
       return res.status(400).json({ success: false, error: 'Tell us what you want to advertise (at least 20 characters)' });
     }
     if (website && !/^https?:\/\//i.test(website)) {
