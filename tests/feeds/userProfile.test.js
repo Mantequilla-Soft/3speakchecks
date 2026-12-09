@@ -334,6 +334,21 @@ describe('POST /check-hidden', () => {
     expect(res.body.muted.sort()).toEqual(['ai-agent-hunter', 'spambot']);
     require('../../utils/commentMutes')._test.reset();
   });
+
+  test('GET /comment-mutes lists 3Speak\'s own mutelist (repo list + comment_mutes), names only', async () => {
+    require('../../utils/commentMutes')._test.reset();
+    await db().collection('comment_mutes').insertMany([
+      { _id: 'spambot', reason: 'internal note', at: new Date() },
+      { _id: 'Other.Bot' },
+      { _id: 'not a name' },
+    ]);
+    const res = await request(app).get('/comment-mutes').expect(200);
+    expect(res.headers['cache-control']).toBe('public, max-age=300');
+    expect(res.body.names).toEqual(['ai-agent-hunter', 'other.bot', 'spambot']);
+    expect(Date.parse(res.body.updatedAt)).not.toBeNaN();
+    expect(JSON.stringify(res.body)).not.toContain('internal note');
+    require('../../utils/commentMutes')._test.reset();
+  });
 });
 
 describe('legacy lookups', () => {

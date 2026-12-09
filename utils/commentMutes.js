@@ -91,6 +91,19 @@ async function getMutedSet(db) {
   }
 }
 
+/**
+ * 3Speak's own mutelist: the repo list + comment_mutes, WITHOUT @hiveio's Hive
+ * blacklist (GET /comment-mutes; the Hive list is GET /hive-blacklist). Same cache
+ * and TTL as getMutedSet, never throws. A copy, so callers can't change the cache.
+ */
+async function ownMutedSet(db) {
+  await getMutedSet(db);
+  return new Set(cache.base);
+}
+
+/** When comment_mutes was last read (ms), 0 before the first good read. */
+const ownLoadedAt = () => (cache.loaded ? cache.at : 0);
+
 /** Is this one account on the mutelist? */
 async function isMuted(db, username) {
   return (await getMutedSet(db)).has(String(username || '').trim().replace(/^@/, '').toLowerCase());
@@ -122,7 +135,7 @@ function reset() {
 }
 
 module.exports = {
-  getMutedSet, isMuted, mutedSubset, filterMuted, normalize, refresh,
+  getMutedSet, ownMutedSet, ownLoadedAt, isMuted, mutedSubset, filterMuted, normalize, refresh,
   repoList: () => [...REPO.values()],
   _test: { reset },
 };

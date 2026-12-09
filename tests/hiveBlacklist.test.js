@@ -181,6 +181,17 @@ describe('the comment mutelist includes the list', () => {
     expect(await mutes.filterMuted(db, [{ author: 'phisher' }, { author: 'fan' }])).toEqual([{ author: 'fan' }]);
   });
 
+  test('3Speak\'s own list (GET /comment-mutes) leaves the @hiveio names out', async () => {
+    hiveRpcCall.mockResolvedValue(answer('phisher'));
+    await blacklist.refresh();
+    const db = fakeDb({ muteRows: [{ _id: 'spambot' }] });
+    expect((await mutes.getMutedSet(db)).has('phisher')).toBe(true);
+    const own = await mutes.ownMutedSet(db);
+    expect([...own].sort()).toEqual(['ai-agent-hunter', 'spambot']);
+    own.add('changed');
+    expect((await mutes.ownMutedSet(db)).has('changed')).toBe(false);
+  });
+
   test('Mongo down: the repo list and the blacklisted are still muted', async () => {
     hiveRpcCall.mockResolvedValue(answer('phisher'));
     await blacklist.refresh();
