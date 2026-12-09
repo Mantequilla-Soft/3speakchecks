@@ -1,7 +1,7 @@
 const express = require('express');
 const { hiddenSubset, hiddenListSync } = require('../utils/hiddenCreators');
 const { isNsfwEntry } = require('../utils/nsfwCreators');
-const { mutedSubset } = require('../utils/commentMutes');
+const { mutedSubset, ownMutedSet, ownLoadedAt } = require('../utils/commentMutes');
 const hiveBlacklist = require('../utils/hiveBlacklist');
 const router = express.Router();
 const { acceptedPostsOf, attachCollaborators } = require('../utils/collabs');
@@ -430,6 +430,17 @@ router.post('/check-hidden', async (req, res) => {
 router.get('/hive-blacklist', (req, res) => {
     res.set('Cache-Control', 'public, max-age=300');
     res.json(hiveBlacklist.snapshot());
+});
+
+// GET /comment-mutes → { names: [...], updatedAt }
+// 3Speak's own comment mutelist (utils/commentMutes.js): the repo list plus the
+// comment_mutes collection, WITHOUT @hiveio's names (those are GET /hive-blacklist).
+// Names only, no reasons. Public, read-only, unauth, like /check-hidden.
+router.get('/comment-mutes', async (req, res) => {
+    const names = [...(await ownMutedSet())].sort();
+    const at = ownLoadedAt();
+    res.set('Cache-Control', 'public, max-age=300');
+    res.json({ names, updatedAt: at ? new Date(at).toISOString() : null });
 });
 
 // Endpoint to get hive username from user ID

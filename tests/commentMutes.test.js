@@ -70,6 +70,18 @@ describe('the union with comment_mutes', () => {
   });
 });
 
+describe('3Speak\'s own list', () => {
+  test('ownMutedSet: repo list + comment_mutes; before a good read the repo list alone, no read time', async () => {
+    const down = fakeDb([]);
+    down.fail = true;
+    expect([...(await mutes.ownMutedSet(down))]).toEqual(['ai-agent-hunter']);
+    expect(mutes.ownLoadedAt()).toBe(0);
+    const db = fakeDb([{ _id: 'spambot' }]);
+    expect([...(await mutes.ownMutedSet(db))].sort()).toEqual(['ai-agent-hunter', 'spambot']);
+    expect(mutes.ownLoadedAt()).toBeGreaterThan(0);
+  });
+});
+
 describe('the cache', () => {
   test('read once per TTL; a newly added bot shows up after it', async () => {
     jest.useFakeTimers({ now: new Date('2026-11-15T12:00:00Z'), doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] });
