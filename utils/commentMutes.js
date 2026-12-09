@@ -15,6 +15,8 @@
  *      Lowercase Hive name, no '@'. Picked up within COMMENT_MUTES_TTL_MS (5 min) on
  *      every checker process. No index beyond _id is needed. A name in the repo file
  *      stays muted whatever the collection says; remove it from the file to unmute.
+ *   3. @hiveio's Hive blacklist (utils/hiveBlacklist.js). Those accounts are hidden
+ *      creators as well (utils/hiddenCreators.js); here their comments go too.
  *
  * Same "stale beats broken" cache as utils/hiddenCreators.js: one in-process Set per
  * TTL; a failed Mongo read keeps the previous set (or, on the very first load, the
@@ -22,6 +24,7 @@
  * Names are lowercased and must be valid Hive account names; anything else is dropped.
  */
 const { getDb } = require('./db');
+const hiveBlacklist = require('./hiveBlacklist');
 const { COMMENT_MUTES_COLLECTION, COMMENT_MUTES_TTL_MS } = require('./config');
 
 const HIVE_RE = /^[a-z][a-z0-9.-]{2,15}$/;
@@ -50,30 +53,41 @@ function loadRepoList() {
 
 const REPO = loadRepoList();
 
-let cache = { set: new Set(REPO.keys()), at: 0, loaded: false };
+// base: the repo list + comment_mutes. set: base + the Hive blacklist, rebuilt when
+// either changes (bl = the blacklist version it was built from).
+const fresh = () => ({ base: new Set(REPO.keys()), set: new Set(), bl: -1, at: 0, loaded: false });
+let cache = fresh();
+
+/** The muted set as of now: rebuilt first if the Hive blacklist changed. */
+function current() {
+  const names = hiveBlacklist.blacklistedSet();
+  const v = hiveBlacklist.version();
+  if (cache.bl !== v) cache = { ...cache, set: new Set([...cache.base, ...names]), bl: v };
+  return cache.set;
+}
 
 async function refresh(db) {
   const rows = await (db || getDb()).collection(COMMENT_MUTES_COLLECTION)
     .find({}, { projection: { _id: 1 } })
     .limit(MAX_ROWS)
     .toArray();
-  const set = new Set(REPO.keys());
+  const base = new Set(REPO.keys());
   for (const r of rows) {
     const u = normalize(r && r._id);
-    if (u) set.add(u);
+    if (u) base.add(u);
   }
-  cache = { set, at: Date.now(), loaded: true };
-  return set;
+  cache = { base, set: new Set(), bl: -1, at: Date.now(), loaded: true };
+  return current();
 }
 
 /** The cached Set of muted usernames (lowercased). Refreshes past the TTL, never throws. */
 async function getMutedSet(db) {
-  if (cache.loaded && Date.now() - cache.at < COMMENT_MUTES_TTL_MS) return cache.set;
+  if (cache.loaded && Date.now() - cache.at < COMMENT_MUTES_TTL_MS) return current();
   try {
     return await refresh(db);
   } catch (e) {
     console.warn('[commentMutes] refresh failed, using stale set:', e && e.message);
-    return cache.set;
+    return current();
   }
 }
 
@@ -104,7 +118,7 @@ async function filterMuted(db, rows, key = 'author') {
 
 /** Test hook: forget the Mongo part of the cache. */
 function reset() {
-  cache = { set: new Set(REPO.keys()), at: 0, loaded: false };
+  cache = fresh();
 }
 
 module.exports = {

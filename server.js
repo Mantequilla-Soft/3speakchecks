@@ -204,6 +204,9 @@ async function startServer() {
     // request is already filtered (the sync accessors otherwise warm lazily on the
     // first hit, leaving a sub-second fail-open window after a restart).
     require('./utils/hiddenCreators').getHiddenSet().catch(() => {});
+    // @hiveio's Hive blacklist, part of that set: read it from Hive now and keep it
+    // fresh (utils/hiveBlacklist.js). Until Hive answers, its seed list applies.
+    require('./utils/hiveBlacklist').start();
 
     // Build the trending / new / shorts candidate pools now and keep them fresh, so
     // no viewer waits on a cold one (each costs seconds of Mongo + Hive to build).

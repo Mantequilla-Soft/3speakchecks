@@ -15,33 +15,50 @@
  * FAIL-OPEN by construction: if the very first load fails the set is empty, so feeds
  * show everything rather than break. Hiding a creator is not safety-critical enough to
  * risk taking feeds down over a transient Mongo hiccup.
+ *
+ * The set handed out is these Mongo rows PLUS @hiveio's Hive blacklist
+ * (utils/hiveBlacklist.js), so every place that hides a hidden creator hides those
+ * accounts too. The blacklist part never waits on Hive and survives a failed Mongo read.
  */
 const { getDb } = require('./db');
+const hiveBlacklist = require('./hiveBlacklist');
 
 const TTL = parseInt(process.env.HIDDEN_CREATORS_TTL_MS, 10) || 5 * 60 * 1000;
 
-let cache = { set: new Set(), at: 0, loaded: false };
+// base: the hidden creators from Mongo. set: base + the Hive blacklist, rebuilt when
+// either changes (bl = the blacklist version it was built from).
+let cache = { base: new Set(), set: new Set(), bl: -1, at: 0, loaded: false };
+
+/** The hidden set as of now: rebuilt first if the Hive blacklist changed. */
+function current() {
+  const names = hiveBlacklist.blacklistedSet();
+  const v = hiveBlacklist.version();
+  if (cache.bl !== v) cache = { ...cache, set: new Set([...cache.base, ...names]), bl: v };
+  return cache.set;
+}
 
 async function refresh(db) {
   const rows = await (db || getDb()).collection('contentcreators')
     .find({ hidden: true }, { projection: { username: 1, _id: 0 } })
     .toArray();
   cache = {
-    set: new Set(rows.map((r) => String(r.username || '').toLowerCase()).filter(Boolean)),
+    base: new Set(rows.map((r) => String(r.username || '').toLowerCase()).filter(Boolean)),
+    set: new Set(),
+    bl: -1,
     at: Date.now(),
     loaded: true,
   };
-  return cache.set;
+  return current();
 }
 
 /** The cached Set of hidden usernames (lowercased). Refreshes past the TTL. */
 async function getHiddenSet(db) {
-  if (cache.loaded && Date.now() - cache.at < TTL) return cache.set;
+  if (cache.loaded && Date.now() - cache.at < TTL) return current();
   try {
     return await refresh(db);
   } catch (e) {
     console.warn('[hidden] refresh failed, using stale set:', e.message);
-    return cache.set; // stale (or empty on first-load failure) — never throw
+    return current(); // stale (or only the Hive blacklist on first-load failure), never throw
   }
 }
 
@@ -96,13 +113,13 @@ function startWarmer() {
 /** Current hidden usernames (lowercased) as an array, no await. Starts the warmer. */
 function hiddenListSync() {
   startWarmer();
-  return [...cache.set];
+  return [...current()];
 }
 
 /** Sync membership check against the warm cache (no await). */
 function isHiddenSync(username) {
   startWarmer();
-  return cache.set.has(String(username || '').toLowerCase());
+  return current().has(String(username || '').toLowerCase());
 }
 
 module.exports = {

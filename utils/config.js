@@ -1071,6 +1071,12 @@ module.exports = {
     COMMENT_MUTES_COLLECTION: process.env.COMMENT_MUTES_COLLECTION || 'comment_mutes',
     COMMENT_MUTES_TTL_MS: parseIntMin(process.env.COMMENT_MUTES_TTL_MS, 5 * 60 * 1000, 1000),
 
+    // @hiveio's Hive blacklist (utils/hiveBlacklist.js): those accounts are hidden
+    // like hidden creators and their comments removed. Whose 'blacklisted' list is
+    // read ('' turns it off), and how often it is read again.
+    HIVE_BLACKLIST_OBSERVER: String(process.env.HIVE_BLACKLIST_OBSERVER ?? 'hiveio').trim().replace(/^@/, '').toLowerCase(),
+    HIVE_BLACKLIST_TTL_MS: parseIntMin(process.env.HIVE_BLACKLIST_TTL_MS, 60 * 60 * 1000, 60 * 1000),
+
     // Earnings over time (routes/creatorEarnings.js): one answer per account and
     // range is kept this many minutes.
     CREATOR_EARNINGS_CACHE_MIN: parseIntMin(process.env.CREATOR_EARNINGS_CACHE_MIN, 15, 0),
