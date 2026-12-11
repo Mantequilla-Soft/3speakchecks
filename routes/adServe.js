@@ -57,6 +57,7 @@ const { formatOf } = require('../utils/adFormats');
 const { burnSegment } = require('../services/adBurner');
 const { isDatacenterIp } = require('../utils/datacenterIp');
 const { isCrawlerUa } = require('../utils/crawlerUa');
+const { videoExists } = require('../utils/adVideoExists');
 const {
   AUDIO_TICKER_ENABLED, AUDIO_TICKER_ALLOWED_OWNERS, audioTickerAllowedOn, readyRendersFor, ttsFilePath,
 } = require('../utils/adTts');
@@ -1309,6 +1310,12 @@ router.post('/session', express.json({ limit: '8kb' }), async (req, res) => {
     // neither is asked for one.
     if (surface === 'watch' && !/^https:\/\//i.test(contentManifestUrl)) {
       return res.status(400).json({ error: 'manifestUrl must be an https URL' });
+    }
+    /* The video must exist (utils/adVideoExists.js): owner and permlink come from the
+     * request, and an impression pays whoever `owner` names. Unknown (the chain could
+     * not be asked) serves as before; settlement checks the chain again before paying. */
+    if ((surface === 'watch' || surface === 'shorts') && (await videoExists(owner, permlink)) === false) {
+      return res.json({ ad: null, reason: 'unknown_video' });
     }
     /* One ad per address per video per day (see repeatKeyOf). Not the upload gate:
      * it has no video yet and its own per-account cap. A response that places

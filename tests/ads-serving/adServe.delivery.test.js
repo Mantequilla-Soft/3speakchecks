@@ -16,6 +16,7 @@ const { ObjectId } = require('mongodb');
 const fx = require('./_fixtures');
 
 jest.mock('child_process', () => require('./_fixtures').childProcessMock());
+jest.mock('../../utils/adVideoExists', () => ({ videoExists: jest.fn(async () => true), clearVideoExistsCache: jest.fn() }));
 jest.mock('../../utils/adGateways', () => ({ ...jest.requireActual('../../utils/adGateways'), startGatewayProbe: jest.fn() }));
 jest.mock('../../services/adBurner', () => ({ ...jest.requireActual('../../services/adBurner'), burnSegment: jest.fn() }));
 const env = fx.useAdEnv();

@@ -490,9 +490,30 @@ describe('the community split', () => {
     expect(contentCalls()).toEqual([]);
   });
 
-  test('a post the chain says does not exist has no community', async () => {
+  test('no row of ours and no post on chain: the impression earns nobody', async () => {
     await share(25);
     hiveRpcBatch.mockImplementation(F.contentChain({ [`${CREATOR}/video`]: null }));
+    const c = await F.seedCampaign(db(), period);
+    await F.seedImpressions(db(), c, 1, { owner: CREATOR, period });
+    await F.seedImpressions(db(), c, 1, { owner: CREATOR, permlink: 'real', period });
+    await P.settlePeriod(db(), period);
+    const paid = await F.payoutsOf(db(), period.key);
+    // Still counted in the rate (25 each), so the real video earns what it would anyway.
+    expect(paid[CREATOR].hbd).toBe(25);
+    expect(paid[CREATOR].kind).toBe('creator');
+  });
+
+  test('a live room has no post and its host is still paid', async () => {
+    hiveRpcBatch.mockImplementation(F.contentChain({ [`${CREATOR}/room-1`]: null }));
+    const c = await F.seedCampaign(db(), period);
+    await F.seedImpressions(db(), c, 1, { owner: CREATOR, permlink: 'room-1', period, extra: { live: true } });
+    await P.settlePeriod(db(), period);
+    expect((await F.payoutsOf(db(), period.key))[CREATOR]).toMatchObject({ hbd: 50, kind: 'streamer' });
+  });
+
+  test('an upload of ours whose Hive post the chain does not have is still paid', async () => {
+    hiveRpcBatch.mockImplementation(F.contentChain({ [`${CREATOR}/hv-gone`]: null }));
+    await F.cols(db()).embedVideo.insertOne({ owner: CREATOR, permlink: 'video', hive_author: CREATOR, hive_permlink: 'hv-gone' });
     const c = await F.seedCampaign(db(), period);
     await F.seedImpressions(db(), c, 1, { owner: CREATOR, period });
     await P.settlePeriod(db(), period);

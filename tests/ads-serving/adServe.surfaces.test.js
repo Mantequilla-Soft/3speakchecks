@@ -14,6 +14,7 @@ const { ObjectId } = require('mongodb');
 const fx = require('./_fixtures');
 
 jest.mock('child_process', () => require('./_fixtures').childProcessMock());
+jest.mock('../../utils/adVideoExists', () => ({ videoExists: jest.fn(async () => true), clearVideoExistsCache: jest.fn() }));
 jest.mock('../../utils/adGateways', () => ({ ...jest.requireActual('../../utils/adGateways'), startGatewayProbe: jest.fn() }));
 jest.mock('../../utils/warmupAudio', () => ({ warmupAudio: jest.fn() }));
 // The streaming server, asked whether a room is live (utils/liveRoom.js has its own tests).
