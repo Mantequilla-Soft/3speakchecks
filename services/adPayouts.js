@@ -48,6 +48,7 @@ const { STATES } = require('../utils/adModel');
 // The chain is the authority on which community a post was published to — see
 // resolveCommunities() for why a Mongo read alone was not enough.
 const { hiveRpcBatch } = require('../utils/hive');
+const { isNoSuchPost } = require('../utils/adVideoExists');
 
 const ACTIVE_KEY = (process.env.AD_PAYOUT_ACTIVE_KEY || '').trim();
 const SOURCE_ACCOUNT = (process.env.AD_PAYOUT_SOURCE || AD_PAYMENT_ACCOUNT || '').trim();
@@ -581,7 +582,9 @@ async function resolveCommunities(db, pairs) {
         // The RPC answered and has no such post. That is a real answer: an upload
         // whose Hive post was deleted or never landed has no community.
         map.set(s.key, null);
-        if (s.noRow) missing.add(s.key);
+        // Withheld only on the explicit answer: an error that is not "does not exist"
+        // must never cost a real post its earnings.
+        if (s.noRow && isNoSuchPost(res[n])) missing.add(s.key);
         return;
       }
       const chain = isCommunity(post.category) ? String(post.category) : null;

@@ -503,6 +503,26 @@ describe('the community split', () => {
     expect(paid[CREATOR].kind).toBe('creator');
   });
 
+  test("the nodes' own answer for a missing post (an assertion error) withholds too; any other error does not", async () => {
+    const chain = F.contentChain();
+    hiveRpcBatch.mockImplementation(async (batch) => {
+      if (batch[0]?.method !== 'condenser_api.get_content') return chain(batch);
+      return batch.map((r) => {
+        const [author, permlink] = r.params;
+        if (permlink === 'gone') return { id: r.id, error: { code: -32602, message: `Assert Exception:Post ${author}/${permlink} does not exist` } };
+        if (permlink === 'hiccup') return { id: r.id, error: { code: -32003, message: 'Unable to acquire database lock' } };
+        return { id: r.id, result: { author, permlink, category: 'general' } };
+      });
+    });
+    const c = await F.seedCampaign(db(), period);
+    await F.seedImpressions(db(), c, 1, { owner: CREATOR, permlink: 'gone', period });
+    await F.seedImpressions(db(), c, 1, { owner: 'other-creator', permlink: 'hiccup', period });
+    await P.settlePeriod(db(), period);
+    const paid = await F.payoutsOf(db(), period.key);
+    expect(paid[CREATOR]).toBeUndefined();
+    expect(paid['other-creator'].hbd).toBe(25);
+  });
+
   test('a live room has no post and its host is still paid', async () => {
     hiveRpcBatch.mockImplementation(F.contentChain({ [`${CREATOR}/room-1`]: null }));
     const c = await F.seedCampaign(db(), period);

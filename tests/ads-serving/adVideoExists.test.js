@@ -55,6 +55,13 @@ describe('no row of ours: the chain decides', () => {
     expect(await videoExists('mallory', 'made-up')).toBe(false);
   });
 
+  test("no such post, as today's nodes say it (an assertion error): false", async () => {
+    hiveRpcBatch.mockImplementation(async (batch) => batch.map((r) => ({
+      id: r.id, error: { code: -32602, message: `Assert Exception:Post ${r.params[0]}/${r.params[1]} does not exist` },
+    })));
+    expect(await videoExists('mallory', 'made-up')).toBe(false);
+  });
+
   test.each([
     ['every endpoint failed', async () => []],
     ['an error answer', async (batch) => batch.map((r) => ({ id: r.id, error: { code: -32000, message: 'busy' } }))],

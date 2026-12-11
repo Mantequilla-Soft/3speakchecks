@@ -35,6 +35,17 @@ function remember(key, known) {
   cache.set(key, { known, until: Date.now() + (known ? FOUND_TTL_MS : MISSING_TTL_MS) });
 }
 
+/**
+ * Does one condenser_api.get_content answer say there is no such post? The nodes
+ * answer that with an assertion error ("Post a/b does not exist"); older ones with an
+ * empty author. Any other error is NOT that answer: it is a node that could not say.
+ */
+function isNoSuchPost(answer) {
+  if (!answer || typeof answer !== 'object') return false;
+  if (answer.result && typeof answer.result === 'object' && answer.result.author === '') return true;
+  return /\bdoes not exist\b/i.test(String(answer.error?.message || ''));
+}
+
 async function onChain(owner, permlink) {
   let res;
   try {
@@ -42,8 +53,10 @@ async function onChain(owner, permlink) {
   } catch (_) {
     return null;
   }
-  // [] (every endpoint failed) or an error answer is "could not ask", not "no post".
-  if (!Array.isArray(res) || res.length !== 1 || !res[0] || res[0].error || !res[0].result) return null;
+  // [] (every endpoint failed) or any other error is "could not ask", not "no post".
+  if (!Array.isArray(res) || res.length !== 1) return null;
+  if (isNoSuchPost(res[0])) return false;
+  if (!res[0] || res[0].error || !res[0].result) return null;
   return !!res[0].result.author;
 }
 
@@ -68,4 +81,4 @@ async function videoExists(owner, permlink) {
 
 function clearVideoExistsCache() { cache.clear(); }
 
-module.exports = { videoExists, clearVideoExistsCache };
+module.exports = { videoExists, clearVideoExistsCache, isNoSuchPost };
