@@ -39,6 +39,27 @@ describe('the app key', () => {
   });
 });
 
+describe("the owner's proof (VIDEO_OWNER_PROOF=enforce)", () => {
+  afterEach(() => { delete process.env.VIDEO_OWNER_PROOF; });
+
+  test.each([
+    ['put', '/video/thumbnail', { thumbnail: 'https://img.example/x.jpg' }],
+    ['put', '/video/openpod', { room: 'r' }],
+    ['put', '/video/listing', { listed: false }],
+    ['put', '/video/nsfw', { nsfw: true }],
+    ['post', '/video/reinstate', {}],
+  ])('%s %s with the app key alone is refused, and nothing changes', async (method, path, extra) => {
+    process.env.VIDEO_OWNER_PROOF = 'enforce';
+    jest.spyOn(console, 'warn').mockImplementation(() => {});
+    await videos().insertOne(F.legacyVideo({ owner: 'vic', permlink: 'v1' }));
+    const before = await videos().findOne({ owner: 'vic', permlink: 'v1' });
+    const r = await request(app)[method](path).set(apiKeyHeader()).send({ owner: 'vic', permlink: 'v1', ...extra }).expect(403);
+    expect(r.body).toMatchObject({ code: 'owner_proof_required' });
+    expect(await videos().findOne({ owner: 'vic', permlink: 'v1' })).toEqual(before);
+    console.warn.mockRestore();
+  });
+});
+
 describe('PATCH /api/video/:owner/:permlink/reusable', () => {
   const patch = (token, body) => request(app).patch('/api/video/leg/v/reusable')
     .set('Authorization', `Bearer ${token}`).send(body);
