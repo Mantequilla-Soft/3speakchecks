@@ -1073,9 +1073,10 @@ module.exports = {
 
     // @hiveio's Hive blacklist (utils/hiveBlacklist.js): those accounts are hidden
     // like hidden creators and their comments removed. Whose 'blacklisted' list is
-    // read ('' turns it off), and how often it is read again.
+    // read ('' turns it off), and how often it is read again: every 5 minutes, so
+    // an account @hiveio adds is hidden within minutes (one small Hive call).
     HIVE_BLACKLIST_OBSERVER: String(process.env.HIVE_BLACKLIST_OBSERVER ?? 'hiveio').trim().replace(/^@/, '').toLowerCase(),
-    HIVE_BLACKLIST_TTL_MS: parseIntMin(process.env.HIVE_BLACKLIST_TTL_MS, 60 * 60 * 1000, 60 * 1000),
+    HIVE_BLACKLIST_TTL_MS: parseIntMin(process.env.HIVE_BLACKLIST_TTL_MS, 5 * 60 * 1000, 60 * 1000),
 
     // Earnings over time (routes/creatorEarnings.js): one answer per account and
     // range is kept this many minutes.
