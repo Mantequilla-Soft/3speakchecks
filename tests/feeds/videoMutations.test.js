@@ -108,6 +108,20 @@ describe('PUT /video/listing', () => {
     await put('/video/listing', { owner: 'a', permlink: 'b', listed: false }).expect(404);
   });
 
+  test.each([
+    ['/video/listing', { listed: false }],
+    ['/video/nsfw', { nsfw: true }],
+    ['/video/thumbnail', { thumbnail: 'https://x.example/t.jpg' }],
+    ['/video/openpod', {}],
+  ])('%s refuses operator objects for owner/permlink', async (path, extra) => {
+    await embeds().insertOne(F.embedVideo({ owner: 'cr', permlink: 'keep' }));
+    await put(path, { owner: { $ne: null }, permlink: { $ne: null }, ...extra }).expect(400);
+    const doc = await embeds().findOne({ owner: 'cr' });
+    expect(doc.listed_on_3speak).not.toBe(false);
+    expect(doc).not.toHaveProperty('isNsfwContent', true);
+    expect(doc).not.toHaveProperty('is_openpod_stream');
+  });
+
   test('unlisting takes a video out of the feeds, relisting brings it back', async () => {
     await embeds().insertOne(F.embedVideo({ owner: 'cr', permlink: 'flip' }));
     expect((await request(app).get('/feeds/new').expect(200)).body.total).toBe(1);
@@ -164,6 +178,15 @@ describe('POST /video/reinstate', () => {
     expect(doc).not.toHaveProperty('unavailableAt');
     expect(await db().collection('video-unavailable').countDocuments()).toBe(0);
     expect((await request(app).get('/feeds/new').expect(200)).body.total).toBe(1);
+  });
+
+  test('operator objects in place of owner/permlink are refused and undelete nothing', async () => {
+    await embeds().insertOne(F.embedVideo({ owner: 'cr', permlink: 'gone', status: 'deleted' }));
+    await videos().insertOne(F.legacyVideo({ owner: 'cr', permlink: 'gone2', status: 'deleted' }));
+    await request(app).post('/video/reinstate').set(apiKeyHeader())
+      .send({ owner: { $exists: true }, permlink: { $exists: true } }).expect(400);
+    expect(await embeds().countDocuments({ status: 'deleted' })).toBe(1);
+    expect(await videos().countDocuments({ status: 'deleted' })).toBe(1);
   });
 
   test('is idempotent: nothing flagged, nothing to clear', async () => {

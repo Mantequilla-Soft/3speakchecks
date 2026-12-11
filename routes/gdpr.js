@@ -25,6 +25,7 @@ const express = require('express');
 const router = express.Router();
 const crypto = require('crypto');
 const { getDb } = require('../utils/db');
+const { resolvePointsUser } = require('../utils/pointsAuth');
 
 const COLLECTION = 'gdpr-requests';
 const HIVE_RE = /^[a-z][a-z0-9.-]{2,15}$/;
@@ -106,6 +107,13 @@ router.post('/gdpr-request', async (req, res) => {
       });
     }
 
+    // Who sent it: the session vouch the settings form sends (pointsAuth.js). The
+    // form only works signed in, but the route itself is open, so a request without
+    // a vouch for `username` is kept as unproven, and must never be fulfilled before
+    // the account holder confirms it some other way (a memo, a signed message).
+    const vouched = await resolvePointsUser(req).catch(() => null);
+    const proven = vouched === username;
+
     const now = new Date();
     const row = {
       ref: crypto.randomBytes(6).toString('hex'),
@@ -113,6 +121,7 @@ router.post('/gdpr-request', async (req, res) => {
       type,
       contact,
       message,
+      proven,
       status: 'open',
       createdAt: now,
       // Art. 12(3): one month to respond. Stored so it can be sorted/alerted on

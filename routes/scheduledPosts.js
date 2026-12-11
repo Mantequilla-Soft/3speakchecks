@@ -29,8 +29,8 @@
  * API signs for them once it has verified the session, as it does for the ad
  * preferences. That grant is required anyway: without it the cron cannot publish.
  *
- * Enforced when SCHEDULED_POSTS_REQUIRE_SIGNATURE=true. Until the app sends the
- * signature, an unsigned write is still taken (the old app-key model) and logged
+ * Enforced unless SCHEDULED_POSTS_REQUIRE_SIGNATURE=false. That switch is only a
+ * rollback: with it, an unsigned write is taken (the old app-key model) and logged
  * once per owner and action.
  *
  * Daily publish limit (utils/publishQuota.js): create (not a draft), update
@@ -94,7 +94,9 @@ function audioFields(body) {
     return out;
 }
 
-const signatureRequired = () => String(process.env.SCHEDULED_POSTS_REQUIRE_SIGNATURE || '').trim().toLowerCase() === 'true';
+// Enforced unless SCHEDULED_POSTS_REQUIRE_SIGNATURE is explicitly 'false' (the
+// rollback switch): the app has signed every write since the signing shipped.
+const signatureRequired = () => String(process.env.SCHEDULED_POSTS_REQUIRE_SIGNATURE || '').trim().toLowerCase() !== 'false';
 
 /**
  * Does the body carry a signature for `buildMessage(timestamp)` under `owner`'s
@@ -136,7 +138,7 @@ async function signedByOwner(req, res, action, owner, buildMessage) {
     if (!loggedUnsigned.has(key)) {
         if (loggedUnsigned.size >= 5000) loggedUnsigned.clear();
         loggedUnsigned.add(key);
-        console.warn(`[scheduledPosts] ${action} for @${owner} without a valid owner signature (${why}); SCHEDULED_POSTS_REQUIRE_SIGNATURE is off`);
+        console.warn(`[scheduledPosts] ${action} for @${owner} without a valid owner signature (${why}); SCHEDULED_POSTS_REQUIRE_SIGNATURE=false`);
     }
     return true;
 }

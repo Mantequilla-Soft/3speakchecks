@@ -124,6 +124,19 @@ describe('GET /videodetails/:author/:permlink', () => {
     await request(app).get('/videodetails/someone/a7').expect(404);
   });
 
+  test('private fields (guest list, source file, uploader hashes, pinning, reviewer) are never returned', async () => {
+    await embeds().insertOne(F.embedVideo({
+      owner: 'em', permlink: 'gated1', gated: true, allowlist: ['friend'], input_cid: 'QmSource',
+      uploader_ip_hash: 'h1', uploader_net_hash: 'h2', ipfs_pin_endpoint: 'http://pin', local_filename: '/tmp/x.mp4',
+      warmup_reviewed_by: 'mod',
+    }));
+    const body = (await request(app).get('/videodetails/em/gated1').expect(200)).body;
+    expect(body).toMatchObject({ owner: 'em', permlink: 'gated1', gated: true });
+    for (const f of ['allowlist', 'input_cid', 'uploader_ip_hash', 'uploader_net_hash', 'ipfs_pin_endpoint', 'local_filename', 'warmup_reviewed_by']) {
+      expect(body).not.toHaveProperty(f);
+    }
+  });
+
   test('a banned video is not found', async () => {
     await videos().insertOne(F.legacyVideo({ owner: 'leg', permlink: 'banned', banned: true }));
     expect((await request(app).get('/videodetails/leg/banned').expect(404)).body).toEqual({ error: 'Video not found' });

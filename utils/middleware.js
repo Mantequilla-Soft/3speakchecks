@@ -27,7 +27,7 @@ function validateApiKey(req, res, next) {
 
     const providedKey = parts[1];
 
-    if (providedKey !== API_SECRET_KEY) {
+    if (!API_SECRET_KEY || !safeEqual(providedKey, API_SECRET_KEY)) {
         return res.status(401).json({
             success: false,
             error: 'Unauthorized',
@@ -63,4 +63,12 @@ function validatePulseKey(req, res, next) {
     next();
 }
 
-module.exports = { validateApiKey, validatePulseKey };
+/** Constant-time string compare; false for anything that is not two non-empty strings. */
+function safeEqual(provided, expected) {
+    if (typeof provided !== 'string' || typeof expected !== 'string' || !provided || !expected) return false;
+    const a = Buffer.from(provided);
+    const b = Buffer.from(expected);
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+module.exports = { validateApiKey, validatePulseKey, safeEqual };

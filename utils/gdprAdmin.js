@@ -302,7 +302,43 @@ async function exportUser(db, usernameRaw) {
     'keys. You can read them directly from any Hive API node, e.g.',
     `https://api.hive.blog  (account: ${username})`,
     'We cannot delete blockchain records, and neither can anyone else.',
+    'Keys, stream keys and other secrets are left out: they still work, so they never',
+    'leave our database; replace them in your settings instead.',
   ].join(' ');
+  out.data = redactSecrets(out.data);
+  return out;
+}
+
+// Credentials never leave in an export: it goes by email to whoever filed the
+// request. Per collection, the fields known to hold one (stream keys, API keys and
+// their encrypted or hashed forms, automation env); everywhere, any field whose name
+// says it is a secret.
+const SECRET_FIELDS = {
+  'stream-secrets': ['enc', 'hash', 'dockEnc', 'dockHash'],
+  'embed-api-keys': ['key'],
+  livestreams: ['streamkey'],
+  automations: ['env'],
+  'import-auto': ['env'],
+  users: ['password', 'hash', 'salt'],
+  'push-subscriptions': ['keys', 'endpoint'],
+};
+const SECRET_NAME_RE = /(secret|token|password|passwd|apikey|api_key|privatekey|private_key|streamkey|stream_key|wif)$/i;
+
+function redactValue(value, exact) {
+  if (Array.isArray(value)) return value.map((v) => redactValue(v, exact));
+  if (!value || typeof value !== 'object' || value instanceof Date || value._bsontype) return value;
+  const out = {};
+  for (const [k, v] of Object.entries(value)) {
+    out[k] = k !== '_id' && (exact.has(k) || SECRET_NAME_RE.test(k)) ? '[redacted]' : redactValue(v, new Set());
+  }
+  return out;
+}
+
+function redactSecrets(data) {
+  const out = {};
+  for (const [coll, rows] of Object.entries(data)) {
+    out[coll] = redactValue(rows, new Set(SECRET_FIELDS[coll] || []));
+  }
   return out;
 }
 

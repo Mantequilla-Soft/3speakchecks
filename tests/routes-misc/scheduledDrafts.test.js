@@ -43,6 +43,8 @@ beforeEach(() => {
   });
   jest.spyOn(console, 'warn').mockImplementation(() => {});
   jest.spyOn(console, 'log').mockImplementation(() => {});
+  // Unsigned writes unless a test switches the owner signature on.
+  process.env.SCHEDULED_POSTS_REQUIRE_SIGNATURE = 'false';
 });
 afterEach(() => {
   jest.useRealTimers();

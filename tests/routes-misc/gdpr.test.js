@@ -11,6 +11,7 @@ const testDb = require('../helpers/db');
 const { buildApp } = require('../helpers/app');
 const { pinClock, NOW } = require('./_fixtures');
 const gdprUtil = require('../../utils/gdprAdmin');
+const { hiveAccount, fakeHiveChain } = require('../helpers/hive');
 
 const app = buildApp(['/', require('../../routes/gdpr')], ['/gdpr-admin', require('../../routes/gdprAdmin')]);
 const db = testDb.use();
@@ -110,6 +111,28 @@ describe('POST /gdpr-request: recording a request', () => {
       status: 'open', notified: false, createdAt: NOW, dueAt: new Date(NOW.getTime() + 30 * DAY),
     });
     expect(await countFor('alice')).toBe(before);
+  });
+
+  test('without a session vouch for the account the request is kept, marked unproven', async () => {
+    const res = await request(app).post('/gdpr-request').send(valid).expect(200);
+    expect(await db().collection('gdpr-requests').findOne({ ref: res.body.ref })).toMatchObject({ proven: false });
+  });
+
+  test('a session vouch for the account marks it proven; one for another account does not', async () => {
+    const threespeak = hiveAccount('threespeak');
+    fakeHiveChain([threespeak]);
+    const vouch = (user) => {
+      const ts = Date.now();
+      return {
+        'X-Points-User': user,
+        'X-Points-Signature': threespeak.sign(`3speak-podcasts|progress-vouch|${user}|session|${ts}`),
+        'X-Points-Timestamp': String(ts),
+      };
+    };
+    const mine = await request(app).post('/gdpr-request').set(vouch('alice')).send(valid).expect(200);
+    expect(await db().collection('gdpr-requests').findOne({ ref: mine.body.ref })).toMatchObject({ proven: true });
+    const theirs = await request(app).post('/gdpr-request').set(vouch('mallory')).send({ ...valid, type: 'delete' }).expect(200);
+    expect(await db().collection('gdpr-requests').findOne({ ref: theirs.body.ref })).toMatchObject({ proven: false });
   });
 
   test('a long message is cut at 2000 characters', async () => {
@@ -248,6 +271,18 @@ describe('GET /gdpr-admin/export/:username (Art. 15)', () => {
     ]);
     const res = await request(app).get('/gdpr-admin/export/a.b').set(admin()).expect(200);
     expect(res.body.export.data.watch_history.map((r) => r._id)).toEqual(['a.b:owner:v1']);
+  });
+
+  test('keys, stream keys and other secrets are blanked in the export', async () => {
+    await db().collection('stream-secrets').insertOne({ owner: 'alice', enc: 'ciphertext', hash: 'h', dockEnc: 'c2', dockHash: 'h2', createdAt: NOW });
+    await db().collection('embed-api-keys').insertOne({ owner: 'alice', key: 'sk_live', app_name: 'my app' });
+    await db().collection('livestreams').insertOne({ channel: 'alice', streamkey: 'live_123', title: 'My stream' });
+    const out = (await request(app).get('/gdpr-admin/export/alice').set(admin()).expect(200)).body.export;
+    expect(out.data['stream-secrets'][0]).toMatchObject({ owner: 'alice', enc: '[redacted]', hash: '[redacted]', dockEnc: '[redacted]', dockHash: '[redacted]' });
+    expect(out.data['embed-api-keys'][0]).toMatchObject({ key: '[redacted]', app_name: 'my app' });
+    expect(out.data.livestreams[0]).toMatchObject({ streamkey: '[redacted]', title: 'My stream' });
+    expect(JSON.stringify(out)).not.toMatch(/ciphertext|sk_live|live_123/);
+    expect(out.note).toMatch(/secrets are left out/);
   });
 
   test('an account with nothing stored exports an empty data object', async () => {
