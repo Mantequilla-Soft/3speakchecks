@@ -205,7 +205,7 @@ describe('GET /hive-blacklist', () => {
     await blacklist.refresh();
     const app = buildApp(['/', require('../routes/user')]);
     const res = await request(app).get('/hive-blacklist').expect(200);
-    expect(res.headers['cache-control']).toBe('public, max-age=300');
+    expect(res.headers['cache-control']).toBe('public, max-age=60');
     expect(res.body).toEqual({
       observer: 'hiveio', names: ['airdrop.scam', 'phisher'], source: 'hive', updatedAt: '2026-12-09T12:00:00.000Z',
     });
@@ -229,5 +229,33 @@ describe('turned off', () => {
       expect([...(await hiddenOff.getHiddenSet(fakeDb({ hiddenRows: [{ username: 'moderated' }] })))]).toEqual(['moderated']);
     });
     process.env.HIVE_BLACKLIST_OBSERVER = 'hiveio';
+  });
+});
+
+describe('default schedule', () => {
+  test('without HIVE_BLACKLIST_TTL_MS, Hive is read again 5 minutes after the last answer', async () => {
+    const saved = process.env.HIVE_BLACKLIST_TTL_MS;
+    delete process.env.HIVE_BLACKLIST_TTL_MS;
+    try {
+      await jest.isolateModulesAsync(async () => {
+        expect(require('../utils/config').HIVE_BLACKLIST_TTL_MS).toBe(5 * 60 * 1000);
+        const fresh = require('../utils/hiveBlacklist');
+        const { hiveRpcCall: rpc } = require('../utils/hive');
+        rpc.mockReset();
+        rpc.mockResolvedValue(answer('phisher'));
+        fresh.start();
+        await flush();
+        expect(rpc).toHaveBeenCalledTimes(1);
+        jest.advanceTimersByTime(4 * 60 * 1000);
+        await flush();
+        expect(rpc).toHaveBeenCalledTimes(1);
+        jest.advanceTimersByTime(60 * 1000);
+        await flush();
+        expect(rpc).toHaveBeenCalledTimes(2);
+        fresh._test.reset();
+      });
+    } finally {
+      process.env.HIVE_BLACKLIST_TTL_MS = saved;
+    }
   });
 });

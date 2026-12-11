@@ -428,7 +428,7 @@ router.post('/check-hidden', async (req, res) => {
 // 3Speak app hides these accounts in what it reads straight from Hive with this
 // list. Public data, read-only, unauth, never waits on Hive.
 router.get('/hive-blacklist', (req, res) => {
-    res.set('Cache-Control', 'public, max-age=300');
+    res.set('Cache-Control', 'public, max-age=60');
     res.json(hiveBlacklist.snapshot());
 });
 
