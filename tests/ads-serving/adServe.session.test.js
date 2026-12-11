@@ -15,6 +15,7 @@ const request = require('supertest');
 const fx = require('./_fixtures');
 
 jest.mock('child_process', () => require('./_fixtures').childProcessMock());
+jest.mock('../../utils/adVideoExists', () => ({ videoExists: jest.fn(async () => true), clearVideoExistsCache: jest.fn() }));
 jest.mock('../../utils/adGateways', () => ({ ...jest.requireActual('../../utils/adGateways'), startGatewayProbe: jest.fn() }));
 jest.mock('../../utils/warmupAudio', () => ({ warmupAudio: jest.fn(async () => ({ owners: [], allowed: [] })) }));
 fx.useAdEnv();
@@ -204,6 +205,31 @@ describe('which campaign is chosen', () => {
     test('an unknown length is not evidence of a match', async () => {
       await fx.seed(db(), fx.placement(targeted).all);
       expect((await open()).body.reason).toBe('no_eligible_campaign');
+    });
+  });
+
+  describe('the video must exist', () => {
+    const { videoExists } = require('../../utils/adVideoExists');
+    afterEach(() => videoExists.mockImplementation(async () => true));
+
+    test('no row and no post on chain: no ad, and the check was asked about this video', async () => {
+      await fx.seed(db(), fx.placement().all);
+      videoExists.mockImplementation(async () => false);
+      expect((await open().expect(200)).body).toEqual({ ad: null, reason: 'unknown_video' });
+      expect(videoExists).toHaveBeenLastCalledWith('creator1', 'vid-1');
+    });
+
+    test('the shorts surface asks too', async () => {
+      await fx.seed(db(), fx.placement({ format: 'shorts_roll', campaign: { slotPercent: null } }).all);
+      videoExists.mockImplementation(async () => false);
+      const res = await open({ surface: 'shorts', permlink: 'short-1', shortsWatched: 5, manifestUrl: undefined }).expect(200);
+      expect(res.body).toEqual({ ad: null, reason: 'unknown_video' });
+    });
+
+    test('when the chain cannot be asked the ad is served as before', async () => {
+      await fx.seed(db(), fx.placement().all);
+      videoExists.mockImplementation(async () => null);
+      expect((await open().expect(200)).body.ad).not.toBeNull();
     });
   });
 

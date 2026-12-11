@@ -48,6 +48,7 @@ const { STATES } = require('../utils/adModel');
 // The chain is the authority on which community a post was published to — see
 // resolveCommunities() for why a Mongo read alone was not enough.
 const { hiveRpcBatch } = require('../utils/hive');
+const { isNoSuchPost } = require('../utils/adVideoExists');
 
 const ACTIVE_KEY = (process.env.AD_PAYOUT_ACTIVE_KEY || '').trim();
 const SOURCE_ACCOUNT = (process.env.AD_PAYOUT_SOURCE || AD_PAYMENT_ACCOUNT || '').trim();
@@ -497,7 +498,10 @@ const isCommunity = (cat) => /^hive-\d+$/.test(String(cat || ''));
 async function resolveCommunities(db, pairs) {
   const map = new Map();
   const unresolved = [];
-  if (!pairs.length) return { map, unresolved };
+  // Videos we hold no row for whose post the chain says does not exist: nothing
+  // backs those impressions, so settlement pays nobody for them.
+  const missing = new Set();
+  if (!pairs.length) return { map, unresolved, missing };
 
   const parsed = pairs.map((key) => {
     const i = key.indexOf('/');
@@ -547,7 +551,7 @@ async function resolveCommunities(db, pairs) {
     //
     // A legacy row's own category is a plain tag ("general", "crypto") and never a
     // community, so consulting it could only ever produce a wrong answer anyway.
-    needChain.push({ ...p, author: p.owner, hivePermlink: p.permlink, stored: null });
+    needChain.push({ ...p, author: p.owner, hivePermlink: p.permlink, stored: null, noRow: true });
   }
 
   // Batched, in chunks, so one settlement cannot build a single enormous request.
@@ -578,6 +582,9 @@ async function resolveCommunities(db, pairs) {
         // The RPC answered and has no such post. That is a real answer: an upload
         // whose Hive post was deleted or never landed has no community.
         map.set(s.key, null);
+        // Withheld only on the explicit answer: an error that is not "does not exist"
+        // must never cost a real post its earnings.
+        if (s.noRow && isNoSuchPost(res[n])) missing.add(s.key);
         return;
       }
       const chain = isCommunity(post.category) ? String(post.category) : null;
@@ -600,7 +607,7 @@ async function resolveCommunities(db, pairs) {
       + `${unresolved.length ? `, ${unresolved.length} unresolved` : ''}`,
     );
   }
-  return { map, unresolved };
+  return { map, unresolved, missing };
 }
 
 /**
@@ -1037,7 +1044,7 @@ async function settlePeriod(db, period, deps = {}) {
   // and marks its impressions paid, so a wrong split here is never revisited. Better
   // to leave the period unsettled and pick it up on the next run — the money is not
   // going anywhere, and the impressions keep `payoutId: null` so the walk retries.
-  const { map: communityCache, unresolved } = await resolveCommunities(
+  const { map: communityCache, unresolved, missing } = await resolveCommunities(
     db,
     [...new Set(impressions.filter((i) => i.owner).map((i) => `${i.owner}/${i.permlink}`))],
   );
@@ -1081,6 +1088,14 @@ async function settlePeriod(db, period, deps = {}) {
     // No creator (an ad on an outside podcast episode, routes/adServe.js): the
     // impression counts in `rate` but credits nobody, so its share stays with the platform.
     if (!owner) continue;
+    // No video behind it (no row of ours, no post on chain): counted in `rate` like a
+    // blocked account's impression, credited to nobody. A live room never has a post
+    // and is checked against the streaming server when its ad is served instead.
+    if (imp.live !== true && missing.has(`${owner}/${imp.permlink}`)) {
+      withheld.push(owner);
+      withheldHbd += rate;
+      continue;
+    }
     if (!prefCache.has(owner)) prefCache.set(owner, await communitySharePctOf(db, owner));
     const communityPct = prefCache.get(owner);
 
@@ -1193,7 +1208,7 @@ async function settlePeriod(db, period, deps = {}) {
 
   const total = payable.reduce((a, r) => a + r.hbd, 0);
   if (withheld.length) {
-    console.log(`[adPayout] period ${period.key}: withheld from ${[...new Set(withheld)].map((a) => `@${a}`).join(', ')} (reward disabled)`);
+    console.log(`[adPayout] period ${period.key}: withheld from ${[...new Set(withheld)].map((a) => `@${a}`).join(', ')} (reward disabled, or no video behind the impression)`);
   }
   console.log(
     `[adPayout] period ${period.key}: ${fmt3(pool)} HBD pool / ${impressions.length} impressions `

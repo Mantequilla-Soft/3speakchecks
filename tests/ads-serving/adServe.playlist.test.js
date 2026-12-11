@@ -14,6 +14,7 @@ const request = require('supertest');
 const fx = require('./_fixtures');
 
 jest.mock('child_process', () => require('./_fixtures').childProcessMock());
+jest.mock('../../utils/adVideoExists', () => ({ videoExists: jest.fn(async () => true), clearVideoExistsCache: jest.fn() }));
 jest.mock('../../utils/adGateways', () => ({ ...jest.requireActual('../../utils/adGateways'), startGatewayProbe: jest.fn() }));
 const env = fx.useAdEnv();
 const { execFile } = require('child_process');

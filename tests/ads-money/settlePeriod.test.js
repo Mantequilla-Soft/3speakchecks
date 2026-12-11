@@ -490,9 +490,50 @@ describe('the community split', () => {
     expect(contentCalls()).toEqual([]);
   });
 
-  test('a post the chain says does not exist has no community', async () => {
+  test('no row of ours and no post on chain: the impression earns nobody', async () => {
     await share(25);
     hiveRpcBatch.mockImplementation(F.contentChain({ [`${CREATOR}/video`]: null }));
+    const c = await F.seedCampaign(db(), period);
+    await F.seedImpressions(db(), c, 1, { owner: CREATOR, period });
+    await F.seedImpressions(db(), c, 1, { owner: CREATOR, permlink: 'real', period });
+    await P.settlePeriod(db(), period);
+    const paid = await F.payoutsOf(db(), period.key);
+    // Still counted in the rate (25 each), so the real video earns what it would anyway.
+    expect(paid[CREATOR].hbd).toBe(25);
+    expect(paid[CREATOR].kind).toBe('creator');
+  });
+
+  test("the nodes' own answer for a missing post (an assertion error) withholds too; any other error does not", async () => {
+    const chain = F.contentChain();
+    hiveRpcBatch.mockImplementation(async (batch) => {
+      if (batch[0]?.method !== 'condenser_api.get_content') return chain(batch);
+      return batch.map((r) => {
+        const [author, permlink] = r.params;
+        if (permlink === 'gone') return { id: r.id, error: { code: -32602, message: `Assert Exception:Post ${author}/${permlink} does not exist` } };
+        if (permlink === 'hiccup') return { id: r.id, error: { code: -32003, message: 'Unable to acquire database lock' } };
+        return { id: r.id, result: { author, permlink, category: 'general' } };
+      });
+    });
+    const c = await F.seedCampaign(db(), period);
+    await F.seedImpressions(db(), c, 1, { owner: CREATOR, permlink: 'gone', period });
+    await F.seedImpressions(db(), c, 1, { owner: 'other-creator', permlink: 'hiccup', period });
+    await P.settlePeriod(db(), period);
+    const paid = await F.payoutsOf(db(), period.key);
+    expect(paid[CREATOR]).toBeUndefined();
+    expect(paid['other-creator'].hbd).toBe(25);
+  });
+
+  test('a live room has no post and its host is still paid', async () => {
+    hiveRpcBatch.mockImplementation(F.contentChain({ [`${CREATOR}/room-1`]: null }));
+    const c = await F.seedCampaign(db(), period);
+    await F.seedImpressions(db(), c, 1, { owner: CREATOR, permlink: 'room-1', period, extra: { live: true } });
+    await P.settlePeriod(db(), period);
+    expect((await F.payoutsOf(db(), period.key))[CREATOR]).toMatchObject({ hbd: 50, kind: 'streamer' });
+  });
+
+  test('an upload of ours whose Hive post the chain does not have is still paid', async () => {
+    hiveRpcBatch.mockImplementation(F.contentChain({ [`${CREATOR}/hv-gone`]: null }));
+    await F.cols(db()).embedVideo.insertOne({ owner: CREATOR, permlink: 'video', hive_author: CREATOR, hive_permlink: 'hv-gone' });
     const c = await F.seedCampaign(db(), period);
     await F.seedImpressions(db(), c, 1, { owner: CREATOR, period });
     await P.settlePeriod(db(), period);
