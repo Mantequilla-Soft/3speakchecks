@@ -33,8 +33,13 @@ beforeEach(() => {
   }]);
 });
 afterEach(() => jest.useRealTimers());
-// Unsigned writes are still taken while SCHEDULED_POSTS_REQUIRE_SIGNATURE is off, and logged.
-beforeEach(() => jest.spyOn(console, 'warn').mockImplementation(() => {}));
+// Most tests here exercise the routes with the signature switched off ('false',
+// the rollback switch): unsigned writes are then taken and logged. The tests that
+// check enforcement switch it back on.
+beforeEach(() => {
+  jest.spyOn(console, 'warn').mockImplementation(() => {});
+  process.env.SCHEDULED_POSTS_REQUIRE_SIGNATURE = 'false';
+});
 afterEach(() => { delete process.env.SCHEDULED_POSTS_REQUIRE_SIGNATURE; });
 
 const create = (body, headers = apiKeyHeader()) => request(app).post('/scheduled-posts/create').set(headers)
@@ -157,8 +162,14 @@ describe('the owner signature (SCHEDULED_POSTS_REQUIRE_SIGNATURE=true)', () => {
     expect(await queue().findOne()).toMatchObject({ title: 'x', status: 'cancelled' });
   });
 
-  test('while the switch is off an unsigned write still works, logged once per owner and action', async () => {
+  test('unset means enforced: an unsigned create is refused', async () => {
     delete process.env.SCHEDULED_POSTS_REQUIRE_SIGNATURE;
+    await create({}).expect(401);
+    expect(await queue().countDocuments()).toBe(0);
+  });
+
+  test('while the switch is off an unsigned write still works, logged once per owner and action', async () => {
+    process.env.SCHEDULED_POSTS_REQUIRE_SIGNATURE = 'false';
     // An owner no earlier test wrote for (the log is once per process).
     chain.addAccount(hiveAccount('dora', { postingDelegates: ['threespeak'] }));
     await create({ owner: 'dora' }).expect(201);

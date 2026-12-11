@@ -34,6 +34,13 @@ describe('GET /api/my-videos', () => {
     expect((await myVideos({}).expect(400)).body).toEqual({ success: false, error: 'Username is required' });
   });
 
+  test('an operator in place of the username is not a query over every channel', async () => {
+    await videos().insertOne(F.legacyVideo({ owner: 'someone', permlink: 'p' }));
+    await embeds().insertOne(F.embedVideo({ owner: 'someone', permlink: 'e' }));
+    const res = await request(app).get('/api/my-videos?username[$ne]=x').expect(400);
+    expect(res.body).toEqual({ success: false, error: 'Username is required' });
+  });
+
   test('legacy and linked embed videos, newest first, one card per Hive post (the embed row wins)', async () => {
     await videos().insertMany([
       F.legacyVideo({ owner: 'cre', permlink: 'legacy-old', created: F.daysAgo(3), duration: 30 }),

@@ -9,7 +9,8 @@ const { nsfwFilter, nsfwFilterTags, nsfwFilterHiveTags, BANNED_FILTER } = requir
 const { hiddenListSync, isHiddenSync } = require('../utils/hiddenCreators');
 const { hiveRpcBatch } = require('../utils/hive');
 const { getCachedViews, setCachedViews } = require('../utils/cache');
-const { validateApiKey } = require('../utils/middleware');
+const { validateApiKey, safeEqual } = require('../utils/middleware');
+const { asText } = require('../utils/input');
 const { ENABLE_MONGO_WRITES, RETENTION_FOLLOW_HALFLIFE_H } = require('../utils/config');
 const { rankFeed } = require('../utils/feedRank');
 const { getTranscriptionTags, fetchAiFlagsBatch } = require('../utils/transcriptionTags');
@@ -461,7 +462,7 @@ router.patch('/api/video/:owner/:permlink/reusable', async (req, res) => {
         const token = authHeader && authHeader.startsWith('Bearer ') ? authHeader.split(' ')[1] : null;
         const UPLOAD_SECRET_TOKEN = process.env.UPLOAD_SECRET_TOKEN;
 
-        if (!UPLOAD_SECRET_TOKEN || token !== UPLOAD_SECRET_TOKEN) {
+        if (!UPLOAD_SECRET_TOKEN || !token || !safeEqual(token, UPLOAD_SECRET_TOKEN)) {
             return res.status(401).json({ success: false, error: 'Unauthorized' });
         }
         if (!ENABLE_MONGO_WRITES) {
@@ -517,9 +518,10 @@ router.post('/views', async (req, res) => {
             });
         }
 
-        // Validate each video has required fields
+        // Validate each video has required fields. Plain strings only: an object
+        // here would reach the Mongo filter as an operator.
         for (const video of videos) {
-            if (!video.author || !video.permlink) {
+            if (!video || typeof video.author !== 'string' || typeof video.permlink !== 'string' || !video.author || !video.permlink) {
                 return res.status(400).json({
                     success: false,
                     error: 'Invalid request body',
@@ -599,7 +601,10 @@ router.put('/video/thumbnail', validateApiKey, async (req, res) => {
         });
     }
     try {
-        const { owner, permlink, thumbnail } = req.body;
+        // Plain strings only: an object would reach the Mongo filters as an operator.
+        const owner = asText(req.body?.owner).trim();
+        const permlink = asText(req.body?.permlink).trim();
+        const thumbnail = asText(req.body?.thumbnail).trim();
 
         // Validate required fields
         if (!owner || !permlink || !thumbnail) {
@@ -720,7 +725,9 @@ router.put('/video/openpod', validateApiKey, async (req, res) => {
         return res.status(503).json({ success: false, error: 'Writes disabled', message: 'MongoDB writes are currently disabled' });
     }
     try {
-        const { owner, permlink, room } = req.body;
+        const owner = asText(req.body?.owner).trim();
+        const permlink = asText(req.body?.permlink).trim();
+        const room = asText(req.body?.room).trim().slice(0, 200);
         if (!owner || !permlink) {
             return res.status(400).json({ success: false, error: 'Invalid request', message: 'owner and permlink are required' });
         }
@@ -755,7 +762,9 @@ router.put('/video/listing', validateApiKey, async (req, res) => {
         return res.status(503).json({ success: false, error: 'Writes disabled', message: 'MongoDB writes are currently disabled' });
     }
     try {
-        const { owner, permlink, listed } = req.body;
+        const owner = asText(req.body?.owner).trim();
+        const permlink = asText(req.body?.permlink).trim();
+        const listed = req.body?.listed;
         if (!owner || !permlink || typeof listed !== 'boolean') {
             return res.status(400).json({ success: false, error: 'Invalid request', message: 'owner, permlink and a boolean `listed` are required' });
         }
@@ -800,7 +809,8 @@ router.post('/video/reinstate', validateApiKey, async (req, res) => {
         return res.status(503).json({ success: false, error: 'Writes disabled', message: 'MongoDB writes are currently disabled' });
     }
     try {
-        const { owner, permlink } = req.body;
+        const owner = asText(req.body?.owner).trim();
+        const permlink = asText(req.body?.permlink).trim();
         if (!owner || !permlink) {
             return res.status(400).json({ success: false, error: 'Invalid request', message: 'owner and permlink are required' });
         }
@@ -823,7 +833,9 @@ router.put('/video/nsfw', validateApiKey, async (req, res) => {
         return res.status(503).json({ success: false, error: 'Writes disabled', message: 'MongoDB writes are currently disabled' });
     }
     try {
-        const { owner, permlink, nsfw } = req.body;
+        const owner = asText(req.body?.owner).trim();
+        const permlink = asText(req.body?.permlink).trim();
+        const nsfw = req.body?.nsfw;
         if (!owner || !permlink || typeof nsfw !== 'boolean') {
             return res.status(400).json({ success: false, error: 'Invalid request', message: 'owner, permlink and a boolean `nsfw` are required' });
         }
@@ -857,6 +869,12 @@ router.put('/video/nsfw', validateApiKey, async (req, res) => {
         res.status(500).json({ success: false, error: 'Internal server error', message: 'Failed to update NSFW flag' });
     }
 });
+
+// Fields /videodetails never returns (see there).
+const PRIVATE_VIDEO_FIELDS = [
+    'allowlist', 'input_cid', 'uploader_ip_hash', 'uploader_net_hash',
+    'ipfs_pin_endpoint', 'local_filename', 'warmup_reviewed_by',
+];
 
 // Endpoint to get extended video details by author/permlink
 router.get('/videodetails/:author/:permlink', async (req, res) => {
@@ -905,6 +923,11 @@ router.get('/videodetails/:author/:permlink', async (req, res) => {
         if (video.mantecurated === undefined) {
             video.mantecurated = false;
         }
+
+        // Anyone can read this route, so nothing that belongs to the owner or to us:
+        // a gated video's guest list and source file, the uploader's network hashes
+        // (they link accounts), pinning internals and the reviewer's name.
+        for (const field of PRIVATE_VIDEO_FIELDS) delete video[field];
 
         res.json(video);
 

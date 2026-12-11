@@ -395,6 +395,24 @@ describe('GET /subtitle-proxy/:cid', () => {
     expect(fetched.slice(1)).toEqual([CDN, PUBLIC]);
   });
 
+  test('a file over the size cap is refused, not read into memory, and no other source is asked', async () => {
+    // A stream that never ends: only the cap can stop reading it.
+    const endless = () => new Response(new ReadableStream({
+      pull(c) { c.enqueue(new Uint8Array(1024 * 1024)); },
+    }), { status: 200 });
+    gateway[CDN] = endless;
+    gateway[PUBLIC] = () => new Response('from public', { status: 200 });
+    const res = await request(app).get(`/subtitle-proxy/${CID}`).expect(502);
+    expect(res.body.lastStatus).toBe(413);
+    expect(fetched.slice(1)).toEqual([CDN]);
+  });
+
+  test('a declared Content-Length over the cap is refused before reading', async () => {
+    gateway[CDN] = () => new Response('small', { status: 200, headers: { 'content-length': String(64 * 1024 * 1024) } });
+    const res = await request(app).get(`/subtitle-proxy/${CID}`).expect(502);
+    expect(res.body.lastStatus).toBe(413);
+  });
+
   test('502 with the last status when every source fails', async () => {
     gateway[CDN] = () => new Response('', { status: 500 });
     gateway[PUBLIC] = () => new Response('', { status: 404 });

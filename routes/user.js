@@ -11,6 +11,7 @@ const { ObjectId } = require('mongodb');
 const { COLLECTION_NAME } = require('../utils/config');
 const { BANNED_FILTER } = require('../utils/filters');
 const { validateApiKey } = require('../utils/middleware');
+const { asText } = require('../utils/input');
 const { ENABLE_MONGO_WRITES } = require('../utils/config');
 const { isStreamVod } = require('../utils/streamVod');
 
@@ -556,8 +557,10 @@ router.get('/api/my-videos', async (req, res) => {
         // Extract query parameters
         const limit = Math.min(Math.max(parseInt(req.query.limit) || 20, 1), 100);
         const offset = Math.max(parseInt(req.query.offset) || 0, 0);
-        const statusFilter = req.query.status || 'all';
-        const username = req.query.username;
+        // Plain strings only: `?username[$ne]=x` would otherwise reach the filter
+        // as an operator and load every video of every creator into memory.
+        const statusFilter = asText(req.query.status).trim() || 'all';
+        const username = asText(req.query.username).trim().toLowerCase();
         // When the owner views their OWN profile the frontend sets this so
         // unlisted videos still appear (badged) and can be re-listed. Every
         // other surface keeps the default listed_on_3speak:true filter.

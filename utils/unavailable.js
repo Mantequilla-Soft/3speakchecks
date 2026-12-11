@@ -230,6 +230,9 @@ async function unavailableCount() {
  * rebuild. Returns whether anything was actually changed.
  */
 async function reinstateVideo(db, owner, permlink) {
+  // One video, named by plain strings. Anything else (an operator object from a
+  // request body) would turn the updateMany calls below into a mass update.
+  if (typeof owner !== 'string' || typeof permlink !== 'string' || !owner || !permlink) return false;
   const now = new Date();
   const eMatch = { $or: [{ owner, permlink }, { hive_author: owner, hive_permlink: permlink }] };
   const liftBan = { $set: { unavailable: false, reinstatedAt: now }, $unset: { unavailableAt: '' } };

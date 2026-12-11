@@ -33,11 +33,43 @@ const FETCH_TIMEOUT_MS = 4000;
 // local API needs no CORS and no propagation.
 const LOCAL_IPFS_API = (process.env.IPFS_API_URL || 'http://127.0.0.1:5001').replace(/\/$/, '');
 
-async function fetchWithTimeout(url, method = 'GET') {
+// A subtitle or transcript file is a few hundred KB at most. Anyone can name any
+// CID here, so a video's CID must not be read into memory whole.
+const MAX_TEXT_BYTES = 4 * 1024 * 1024;
+
+/**
+ * GET (or POST) `url` and read its body as text, within FETCH_TIMEOUT_MS for the
+ * whole exchange and MAX_TEXT_BYTES. { text } on success, { status } otherwise;
+ * throws (AbortError on the deadline) when the request itself fails.
+ */
+async function fetchTextCapped(url, method = 'GET') {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
   try {
-    return await fetch(url, { method, signal: controller.signal });
+    const res = await fetch(url, { method, signal: controller.signal });
+    if (!res.ok) {
+      controller.abort();
+      return { status: res.status };
+    }
+    if (Number(res.headers.get('content-length')) > MAX_TEXT_BYTES) {
+      controller.abort();
+      return { status: 413 };
+    }
+    if (!res.body || typeof res.body.getReader !== 'function') return { text: await res.text() };
+    const reader = res.body.getReader();
+    const chunks = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > MAX_TEXT_BYTES) {
+        controller.abort();
+        return { status: 413 };
+      }
+      chunks.push(Buffer.from(value));
+    }
+    return { text: Buffer.concat(chunks).toString('utf8') };
   } finally {
     clearTimeout(timer);
   }
@@ -59,8 +91,10 @@ async function fetchSubtitleText(cid) {
   // asked. That latency is what kept the transcript out of the prerendered page
   // for crawlers, which give up long before 8s.
   try {
-    const local = await fetchWithTimeout(`${LOCAL_IPFS_API}/api/v0/cat?arg=${encodeURIComponent(cid)}`, 'POST');
-    if (local.ok) return { text: await local.text() };
+    const local = await fetchTextCapped(`${LOCAL_IPFS_API}/api/v0/cat?arg=${encodeURIComponent(cid)}`, 'POST');
+    if (local.text != null) return local;
+    // Too big here is too big everywhere: the gateways would serve the same bytes.
+    if (local.status === 413) return local;
     lastStatus = local.status;
   } catch (err) {
     lastStatus = err.name === 'AbortError' ? 504 : 502;
@@ -68,9 +102,10 @@ async function fetchSubtitleText(cid) {
 
   for (const base of GATEWAYS) {
     try {
-      const upstream = await fetchWithTimeout(`${base}/${cid}`);
-      if (!upstream.ok) { lastStatus = upstream.status; continue; }
-      return { text: await upstream.text() };
+      const upstream = await fetchTextCapped(`${base}/${cid}`);
+      if (upstream.text != null) return upstream;
+      if (upstream.status === 413) return upstream;
+      lastStatus = upstream.status;
     } catch (err) {
       lastStatus = err.name === 'AbortError' ? 504 : 502;
     }

@@ -38,6 +38,8 @@ beforeEach(() => {
   pinClock();
   fakeHiveChain([badadib, fan]);
   for (const k of ENV) delete process.env[k];
+  // The quota is what is under test here, not the owner signature.
+  process.env.SCHEDULED_POSTS_REQUIRE_SIGNATURE = 'false';
   warmupAudio._test.ownerCache.clear();
   call.mockReset();
   call.mockResolvedValue({ status: 404, body: { error: 'not found' } }); // a Hive account
@@ -48,6 +50,7 @@ beforeEach(() => {
 afterEach(() => {
   jest.useRealTimers();
   for (const k of ENV) delete process.env[k];
+  delete process.env.SCHEDULED_POSTS_REQUIRE_SIGNATURE;
 });
 
 /** An upload; `hive` = the Hive permlink it was published under (null = not on Hive). */
