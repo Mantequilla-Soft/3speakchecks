@@ -64,7 +64,7 @@ const rateLimit = require('express-rate-limit');
 const { ObjectId } = require('mongodb');
 const { getDb, getLinksCollection } = require('../utils/db');
 const { verifyHiveAuthority, verifyDelegateVouch } = require('../utils/hiveAuth');
-const { proveProgressUser, PROGRESS_VOUCH_MAX_AGE_MS } = require('../utils/progressVouch');
+const { proveProgressUser, proveFeedReader, PROGRESS_VOUCH_MAX_AGE_MS } = require('../utils/progressVouch');
 const { SIGNATURE_TIMESTAMP_TOLERANCE_MS, AD_SIGNING_DELEGATES } = require('../utils/config');
 const { Transform, pipeline } = require('stream');
 const { checkUrl, safeFetch, safeStream, splitCredentials } = require('../utils/safeFetch');
@@ -146,11 +146,29 @@ async function readerOf(req) {
   const key = `${user}|${String(q.vts).slice(0, 20)}|${String(q.vsig).slice(0, 200)}`;
   const until = readers.get(key);
   if (until && until > Date.now()) return user;
-  const ok = await proveProgressUser({ user: q.vu, signature: String(q.vsig), timestamp: q.vts });
+  const proof = { user: q.vu, signature: String(q.vsig), timestamp: q.vts };
+  // The site's URLs carry the feed vouch. Pages from before it carry the
+  // session vouch, which also spends points: accepted until
+  // PODCAST_URL_SESSION_VOUCH=refuse, and counted so we know when they are gone.
+  let ok = await proveFeedReader(proof);
+  if (!ok && process.env.PODCAST_URL_SESSION_VOUCH !== 'refuse') {
+    ok = await proveProgressUser(proof);
+    if (ok) noteSessionVouchInUrl();
+  }
   if (!ok) return null;
   readers.set(key, parseInt(q.vts, 10) + PROGRESS_VOUCH_MAX_AGE_MS);
   if (readers.size > 2000) readers.delete(readers.keys().next().value);
   return ok;
+}
+
+let sessionVouchUrls = 0;
+let sessionVouchLoggedAt = 0;
+function noteSessionVouchInUrl() {
+  sessionVouchUrls += 1;
+  if (Date.now() - sessionVouchLoggedAt < 10 * 60 * 1000) return;
+  console.warn(`[podcasts] private feed read with the session vouch in its URL (an old page): ${sessionVouchUrls} since the last note`);
+  sessionVouchUrls = 0;
+  sessionVouchLoggedAt = Date.now();
 }
 
 const hexOf = (id) => (typeof id === 'string' ? id : id.toHexString());
