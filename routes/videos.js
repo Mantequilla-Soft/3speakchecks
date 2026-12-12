@@ -15,6 +15,7 @@ const { ENABLE_MONGO_WRITES, RETENTION_FOLLOW_HALFLIFE_H } = require('../utils/c
 const { rankFeed } = require('../utils/feedRank');
 const { getTranscriptionTags, fetchAiFlagsBatch } = require('../utils/transcriptionTags');
 const { buildFollowFeed } = require('../utils/followFeed');
+const { videoOwnerGate } = require('../utils/videoOwnerProof');
 
 // Cache whether hive_tags_lower has been backfilled
 // Once true it stays true. If false, re-check periodically so a backfill
@@ -591,7 +592,7 @@ router.post('/views', async (req, res) => {
 });
 
 // Endpoint to update video thumbnail
-router.put('/video/thumbnail', validateApiKey, async (req, res) => {
+router.put('/video/thumbnail', validateApiKey, videoOwnerGate('thumbnail'), async (req, res) => {
     const db = getDb();
     if (!ENABLE_MONGO_WRITES) {
         return res.status(503).json({
@@ -719,7 +720,7 @@ router.put('/video/thumbnail', validateApiKey, async (req, res) => {
 // studio uploads the VOD for a finished session (the asset permlink IS the room
 // id, so this mostly stamps provenance). Lets the profile's Streams tab select
 // these without guessing from filenames.
-router.put('/video/openpod', validateApiKey, async (req, res) => {
+router.put('/video/openpod', validateApiKey, videoOwnerGate('openpod'), async (req, res) => {
     const db = getDb();
     if (!ENABLE_MONGO_WRITES) {
         return res.status(503).json({ success: false, error: 'Writes disabled', message: 'MongoDB writes are currently disabled' });
@@ -756,7 +757,7 @@ router.put('/video/openpod', validateApiKey, async (req, res) => {
 // Endpoint to list / unlist a video — sets `listed_on_3speak`, which every feed
 // query filters on, so an unlisted video disappears from the UI feeds/search
 // while staying playable by direct link. Same app-key auth as /video/thumbnail.
-router.put('/video/listing', validateApiKey, async (req, res) => {
+router.put('/video/listing', validateApiKey, videoOwnerGate('listing'), async (req, res) => {
     const db = getDb();
     if (!ENABLE_MONGO_WRITES) {
         return res.status(503).json({ success: false, error: 'Writes disabled', message: 'MongoDB writes are currently disabled' });
@@ -803,7 +804,7 @@ router.put('/video/listing', validateApiKey, async (req, res) => {
 // is replaced with a fresh, playable one (see the Replace-video flow). Same
 // app-key auth as the other /video/* mutations. Idempotent: a no-op if the video
 // wasn't flagged.
-router.post('/video/reinstate', validateApiKey, async (req, res) => {
+router.post('/video/reinstate', validateApiKey, videoOwnerGate('reinstate'), async (req, res) => {
     const db = getDb();
     if (!ENABLE_MONGO_WRITES) {
         return res.status(503).json({ success: false, error: 'Writes disabled', message: 'MongoDB writes are currently disabled' });
@@ -827,7 +828,7 @@ router.post('/video/reinstate', validateApiKey, async (req, res) => {
 // nsfw filters exclude from feeds/search unless ?nsfw=true. The canonical signal
 // is the Hive `nsfw` tag (synced into hive_tags); this gives an immediate effect
 // before the Hive→Mongo sync catches up. Same app-key auth as /video/thumbnail.
-router.put('/video/nsfw', validateApiKey, async (req, res) => {
+router.put('/video/nsfw', validateApiKey, videoOwnerGate('nsfw'), async (req, res) => {
     const db = getDb();
     if (!ENABLE_MONGO_WRITES) {
         return res.status(503).json({ success: false, error: 'Writes disabled', message: 'MongoDB writes are currently disabled' });
