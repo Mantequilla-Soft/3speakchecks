@@ -69,8 +69,8 @@ const digest = (urls) => crypto.createHash('sha256').update(urls.join('\n'), 'ut
 const signed = (signer, action, user, payload, ts = Date.now()) => ({ user, timestamp: ts, signature: signer.sign(message(action, user, payload, ts)) });
 const ownSig = (user, action, payload, ts) => signed(ACCOUNTS[user], action, user, payload, ts);
 const vouchSig = (user, action, payload, ts) => signed(threespeak, `${action}-vouch`, user, payload, ts);
-/** The query string of a progress/session vouch for private reads. */
-const readerVouch = (user, ts = Date.now()) => `vu=${encodeURIComponent(user)}&vts=${ts}&vsig=${threespeak.sign(message('progress-vouch', user, 'session', ts))}`;
+/** The query string of the vouch for private reads: the site's feed vouch, or (old pages) the session vouch. */
+const readerVouch = (user, ts = Date.now(), kind = 'feed') => `vu=${encodeURIComponent(user)}&vts=${ts}&vsig=${threespeak.sign(message(`${kind}-vouch`, user, 'session', ts))}`;
 const progressVouch = (user, ts = Date.now()) => ({ user, timestamp: ts, signature: threespeak.sign(message('progress-vouch', user, 'session', ts)) });
 
 // ─── Data ─────────────────────────────────────────────────────────────────────
@@ -446,6 +446,24 @@ describe('the listener lists: subscriptions, latest, notifications', () => {
     expect(res.body.subscriptions).toHaveLength(2);
   });
 
+  test('an old page\'s session vouch in the URL still reads, noted, until PODCAST_URL_SESSION_VOUCH=refuse', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const old = await request(app).get(`/podcasts/subscriptions?user=alice&${readerVouch('alice', Date.now() - 1000, 'progress')}`).expect(200);
+      expect(old.body.subscriptions).toHaveLength(3);
+      expect(warn.mock.calls.some(([m]) => String(m).includes('session vouch in its URL'))).toBe(true);
+
+      process.env.PODCAST_URL_SESSION_VOUCH = 'refuse';
+      const refused = await request(app).get(`/podcasts/subscriptions?user=alice&${readerVouch('alice', Date.now() - 2000, 'progress')}`).expect(200);
+      expect(refused.body.subscriptions).toHaveLength(2);
+      const feed = await request(app).get(`/podcasts/subscriptions?user=alice&${readerVouch('alice', Date.now() - 3000)}`).expect(200);
+      expect(feed.body.subscriptions).toHaveLength(3);
+    } finally {
+      delete process.env.PODCAST_URL_SESSION_VOUCH;
+      warn.mockRestore();
+    }
+  });
+
   test('latest: newest episodes of everything followed, with a card per show, paged by before', async () => {
     const res = await request(app).get('/podcasts/latest?user=alice&limit=2').expect(200);
     expect(res.body.episodes.map((e) => e.title)).toEqual(['Episode 1', 'Episode 2']);
@@ -788,6 +806,7 @@ describe('listening progress', () => {
     ['a vouch over 24 hours old', progressVouch('alice', NOW.getTime() - 25 * 3600 * 1000)],
     ['a vouch for another user', { ...progressVouch('bob'), user: 'alice' }],
     ['a malformed user', { ...progressVouch('alice'), user: 'Not Valid' }],
+    ['the feed vouch a URL carries', { user: 'alice', timestamp: NOW.getTime(), signature: threespeak.sign(message('feed-vouch', 'alice', 'session', NOW.getTime())) }],
   ])('saving is refused (401) with %s', async (_label, proof) => {
     await save('alice', [{ id: EP, pos: 1, dur: 2 }], proof).expect(401);
     for (const path of ['/podcasts/progress/recent', '/podcasts/progress/hide']) {

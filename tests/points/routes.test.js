@@ -67,6 +67,12 @@ describe('who asks', () => {
         await get('/points', { 'x-points-internal': 'wrong', 'x-points-user': 'fan', ...vouchHeaders('fan') }).expect(401);
         await get('/points', INTERNAL).expect(401);
         await get('/points', asUser('NOT a name')).expect(401);
+        // The feed vouch the site puts in podcast URLs reads private feeds, never points.
+        const ts = Date.now();
+        const feedSig = threespeak.sign(`3speak-podcasts|feed-vouch|alice|session|${ts}`);
+        ctx.points.balances.set('alice', 2000);
+        await post('/points/transfer', { to: 'bob', amount: 5, user: 'alice', signature: feedSig, timestamp: ts }).expect(401);
+        await get('/points', { 'X-Points-User': 'alice', 'X-Points-Signature': feedSig, 'X-Points-Timestamp': String(ts) }).expect(401);
     });
 
     test('POINTS_ENABLED off: the routes are not there', async () => {
