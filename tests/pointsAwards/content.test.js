@@ -159,10 +159,52 @@ describe('remixedAwards', () => {
             { kind: 'clip', author: 'clp', permlink: 'r5', source_author: 'orig', source_permlink: 'v1', created: hoursAgo(1) },
             { kind: 'remix', author: 'old', permlink: 'r6', source_author: 'orig', source_permlink: 'v1', created: hoursAgo(100) },
         ]);
+        await db().collection('embed-video').insertMany([
+            upload('rem', { hive_permlink: 'r1' }),
+            upload('rea', { short: true, hive_permlink: 'r2' }),
+            upload('spam', { hive_permlink: 'r4' }),
+            upload('clp', { hive_permlink: 'r5' }),
+            upload('old', { hive_permlink: 'r6' }),
+        ]);
         expect(await c.remixedAwards(ctx({ hidden: new Set(['spam']) }))).toEqual([
             { id: 'remixed:rem/r1', user: 'orig', kind: 'remixed', ref: 'orig/v1' },
             { id: 'remixed:rea/r2', user: 'orig', kind: 'remixed', ref: 'orig/v1' },
         ]);
+    });
+
+    test('only remixes that are published 3Speak uploads (video or audio) of the account that posted them', async () => {
+        const remix = (author, permlink) => ({ kind: 'remix', author, permlink, source_author: 'orig', source_permlink: 'v1', created: hoursAgo(1) });
+        await db().collection('derived-content').insertMany([
+            remix('vid', 'by-hive-permlink'),
+            remix('asset', 'k-asset'),
+            remix('pod', 'ep-remix'),
+            remix('pod2', 'ep-remix-2'),
+            remix('nobody', 'not-uploaded'),
+            remix('drafty', 'still-encoding'),
+            remix('thief', 'someone-elses'),
+            remix('gone', 'deleted-one'),
+        ]);
+        await db().collection('embed-video').insertMany([
+            upload('vid', { hive_permlink: 'by-hive-permlink' }),
+            upload('asset', { permlink: 'k-asset', hive_permlink: 'other-post' }),
+            upload('drafty', { hive_permlink: 'still-encoding', status: 'encoding' }),
+            upload('victim', { hive_permlink: 'someone-elses' }),
+            upload('gone', { hive_permlink: 'deleted-one', status: 'deleted' }),
+        ]);
+        await db().collection('embed-audio').insertMany([
+            { owner: 'pod', permlink: 'a9', post_permlink: 'ep-remix', status: 'published', createdAt: hoursAgo(2) },
+            { owner: 'pod2', permlink: 'a10', post_permlink: 'pod2/ep-remix-2', status: 'published', createdAt: hoursAgo(2) },
+        ]);
+        expect((await c.remixedAwards(ctx())).map((a) => a.id)).toEqual([
+            'remixed:vid/by-hive-permlink',
+            'remixed:asset/k-asset',
+            'remixed:pod/ep-remix',
+            'remixed:pod2/ep-remix-2',
+        ]);
+    });
+
+    test('no derived rows: no upload lookups', async () => {
+        expect(await c.remixedAwards(ctx())).toEqual([]);
     });
 });
 

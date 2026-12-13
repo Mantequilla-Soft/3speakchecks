@@ -13,7 +13,9 @@
  *                (`story_posted_at`) or a day frozen with points
  *                (story_streak_freezes), counting days from the launch on
  *   challenge    a Shorts challenge entry the team approved (`checked: true`)
- *   remixed      a remix or reaction of your post by someone else, to you
+ *   remixed      a remix or reaction of your post by someone else, to you, when
+ *                the remix is a published 3Speak upload (embed-video or
+ *                embed-audio) of the account that posted it
  *   tip          a tip sent from 3Speak (`supports`: Hive and Lightning), to the
  *                tipper, units = its value in milli-HBD
  *   upload       every published video (50) or Short (25), to its author; stories
@@ -144,17 +146,53 @@ async function challengeAwards({ db, now, launch }) {
     }).filter(Boolean);
 }
 
-/** Remixes and reactions of someone's post by someone else, to the original creator. */
+/**
+ * The `author/permlink` keys of `posts` that are published 3Speak uploads of
+ * that author: an embed-video row (Hive permlink or asset permlink) or an
+ * embed-audio row (post_permlink, sometimes stored as "author/permlink", or
+ * asset permlink), owner = the author, status published.
+ */
+async function publishedUploads(db, posts) {
+    if (!posts.length) return new Set();
+    const owners = [...new Set(posts.map((p) => p.author))];
+    const permlinks = [...new Set(posts.map((p) => p.permlink))];
+    const full = posts.map((p) => `${p.author}/${p.permlink}`);
+    const [videos, audios] = await Promise.all([
+        db.collection('embed-video').find(
+            { owner: { $in: owners }, status: 'published', $or: [{ hive_permlink: { $in: permlinks } }, { permlink: { $in: permlinks } }] },
+            { projection: { _id: 0, owner: 1, permlink: 1, hive_permlink: 1 } },
+        ).toArray(),
+        db.collection('embed-audio').find(
+            { owner: { $in: owners }, status: 'published', $or: [{ post_permlink: { $in: [...permlinks, ...full] } }, { permlink: { $in: permlinks } }] },
+            { projection: { _id: 0, owner: 1, permlink: 1, post_permlink: 1 } },
+        ).toArray(),
+    ]);
+    const keys = new Set();
+    const add = (owner, permlink) => {
+        if (typeof permlink !== 'string' || !permlink) return;
+        keys.add(permlink.includes('/') ? permlink : `${owner}/${permlink}`);
+    };
+    for (const v of videos) { add(v.owner, v.hive_permlink); add(v.owner, v.permlink); }
+    for (const a of audios) { add(a.owner, a.post_permlink); add(a.owner, a.permlink); }
+    return keys;
+}
+
+/**
+ * Remixes and reactions of someone's post by someone else, to the original
+ * creator. Only remixes that are published 3Speak uploads of their maker count.
+ */
 async function remixedAwards({ db, now, launch, hidden = new Set() }) {
-    const rows = await db.collection('derived-content')
+    const rows = (await db.collection('derived-content')
         .find({ kind: { $in: REMIX_KINDS }, created: { $gte: windowStart(now, launch) } },
             { projection: { _id: 0, author: 1, permlink: 1, source_author: 1, source_permlink: 1 } })
         .sort({ created: 1 })
         .limit(2000)
-        .toArray();
-    return rows
+        .toArray())
         .filter((r) => r.author && r.permlink && r.source_author && r.source_permlink
-            && r.author !== r.source_author && !hidden.has(r.author))
+            && r.author !== r.source_author && !hidden.has(r.author));
+    const uploaded = await publishedUploads(db, rows);
+    return rows
+        .filter((r) => uploaded.has(`${r.author}/${r.permlink}`))
         .map((r) => ({
             id: `remixed:${r.author}/${r.permlink}`,
             user: r.source_author,

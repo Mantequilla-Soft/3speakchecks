@@ -80,6 +80,8 @@ function perMinute(c, per, max) {
  *   perMinute  scaled: points per unit (minute), `max` the most one award pays
  *   perHbd     scaled: points per HBD of value, `max` the most one award pays
  *   perDay     awards of the kind per account per UTC day
+ *   perRefPerDay  awards of the kind per account and ref per UTC day (a tip:
+ *              one a day per giver and receiver)
  *   ever       awards of the kind per account, ever
  *   oncePerRef once per ref per account (a remix: once per source post)
  *   tiers      amounts by milestone (the ref), instead of `points`
@@ -205,9 +207,10 @@ const KINDS = {
         from: 'checker', id: re(`community:(${U}):(hive-\\d{1,10})`), points: 10, ever: 5,
         check: (c) => (mine(c, c.m[1]) ? { ref: c.m[2] } : 'invalid'),
     },
-    // A tip (Lightning or HBD) to a creator; units = its value in milli-HBD.
+    // A tip (Lightning or HBD) to a creator; units = its value in milli-HBD;
+    // ref = the creator. At most one a day for each creator tipped.
     tip: {
-        from: 'checker', id: re('tip:([A-Za-z0-9_.-]{6,128})'), points: 100, perHbd: 100, max: 2000,
+        from: 'checker', id: re('tip:([A-Za-z0-9_.-]{6,128})'), points: 100, perHbd: 100, max: 2000, perDay: 10, perRefPerDay: 1,
         check: (c) => {
             const s = refAccount(c);
             if (!s || !c.units || c.units < 1) return 'invalid';
@@ -215,9 +218,10 @@ const KINDS = {
         },
     },
     // Someone else remixed the user's post: to the ORIGINAL creator, once per
-    // derived post; ref = the source post.
+    // derived post; ref = the source post. The finder counts only remixes that
+    // are published 3Speak uploads of their maker.
     remixed: {
-        from: 'checker', id: re(`remixed:((${U})/${PERMLINK})`), points: 50,
+        from: 'checker', id: re(`remixed:((${U})/${PERMLINK})`), points: 50, perDay: 5,
         check: (c) => {
             if (!c.ref || !POST_RE.test(c.ref) || !mine(c, author(c.ref))) return 'invalid';
             return mine(c, c.m[2]) ? 'own' : { ref: c.ref };
@@ -286,6 +290,7 @@ function awardsConfig() {
         else c.amount = s.points;
         if (s.perHbd !== undefined) Object.assign(c, { perHbd: s.perHbd, max: s.max });
         if (s.perDay !== undefined) c.perDay = s.perDay;
+        if (s.perRefPerDay !== undefined) c.perRefPerDay = s.perRefPerDay;
         if (s.ever !== undefined) c.maxEver = s.ever;
         if (kind === 'reach') c.minViewers = REACH_MIN_VIEWERS_SHOWN;
         const keys = Object.keys(c);
@@ -462,6 +467,8 @@ async function awardPoints(items, now = Date.now(), { external = false } = {}) {
         }
         if (spec.oncePerRef && ref !== undefined && await store.count({ user, kind, ref }) > 0) { out.push({ id, awarded: false, reason: 'already' }); continue; }
         if (spec.perDay !== undefined && await store.count({ user, kind, since: utcMidnight(now) }) >= spec.perDay) { out.push({ id, awarded: false, reason: 'limit' }); continue; }
+        if (spec.perRefPerDay !== undefined && ref !== undefined
+            && await store.count({ user, kind, ref, since: utcMidnight(now) }) >= spec.perRefPerDay) { out.push({ id, awarded: false, reason: 'limit' }); continue; }
         if (spec.ever !== undefined && await store.count({ user, kind }) >= spec.ever) { out.push({ id, awarded: false, reason: 'limit' }); continue; }
         if (!(await store.insert({ id, user, kind, ...(ref ? { ref } : {}), ...(units !== undefined ? { units } : {}), amount, at: now }))) {
             out.push({ id, awarded: false, reason: 'already' });
