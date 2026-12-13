@@ -42,6 +42,10 @@ function credit({ trx = 'trx1', to = 'alice', sats = 1000, memo, hash = SPEC_HAS
   }];
 }
 const payment = (from, memo = SPEC_INVOICE) => [2, { op: ['transfer', { from, to: 'v4vapp', amount: '1.000 HIVE', memo }] }];
+/** A payer's transfer at a block (the credit above is in block 100). */
+const paymentIn = (from, block, index = block) => [index, {
+  block, trx_in_block: 0, op_in_trx: 0, op: ['transfer', { from, to: 'v4vapp', amount: '1.000 HIVE', memo: SPEC_INVOICE }],
+}];
 
 let service;
 let hive;
@@ -88,6 +92,21 @@ describe('recording a tip', () => {
     transfers = [payment('tibfox')];
     await service.runOnce();
     expect((await supports().findOne({ trx_id: 'trx1' })).tipper).toBeNull();
+  });
+
+  test('the first transfer naming the invoice is the payer; a later copy of the invoice never is', async () => {
+    credits = [credit()];
+    transfers = [paymentIn('copycat', 99), paymentIn('tibfox', 98)];
+    await service.runOnce();
+    expect((await supports().findOne({ trx_id: 'trx1' })).tipper).toBe('tibfox');
+  });
+
+  test('a transfer after the credit does not name the payer: the tip stays anonymous', async () => {
+    credits = [credit()];
+    transfers = [paymentIn('copycat', 101)];
+    await service.runOnce();
+    const row = await supports().findOne({ trx_id: 'trx1' });
+    expect(row).toMatchObject({ author: 'alice', amount: 1000, tipper: null });
   });
 
   test('a short is recorded with kind "short"', async () => {

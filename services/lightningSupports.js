@@ -14,8 +14,10 @@
  *
  * Who paid: Lightning doesn't say. A viewer who paid from Hive through v4v.app
  * sent @v4vapp a transfer whose memo is the invoice, and that invoice's payment
- * hash is the credit's `parent_id`; that account is the tipper. Anyone else is
- * anonymous (`tipper: null`).
+ * hash is the credit's `parent_id`; that account is the tipper. Anyone can put a
+ * copy of an invoice in a memo once it is on chain, so only the FIRST transfer
+ * naming a payment hash counts (chain order: block, then position), and only when
+ * it comes at or before the credit. Anyone else is anonymous (`tipper: null`).
  *
  * Rows: `amount` in sats, `currency: 'SATS'`, `hbd_value: 0` (sats are shown as
  * sats, never converted), `trx_id` = the credit's, so a re-read never counts twice.
@@ -58,6 +60,25 @@ const enabled = () => ENABLED;
 const tsMs = (raw) => Date.parse(`${raw}Z`);
 
 /**
+ * Where an account history entry sits on chain: block, then the transaction and
+ * operation within it, then the history index (both lists here are @v4vapp's
+ * history, so the index orders them too).
+ */
+function chainPos(entry) {
+    const e = entry?.[1] || {};
+    return [e.block, e.trx_in_block, e.op_in_trx, entry?.[0]].map((n) => (Number.isFinite(Number(n)) ? Number(n) : 0));
+}
+
+/** < 0 when position `a` comes before `b` on chain, 0 when they are the same. */
+function comparePos(a, b) {
+    for (let i = 0; i < Math.max(a.length, b.length); i += 1) {
+        const d = (a[i] || 0) - (b[i] || 0);
+        if (d) return d;
+    }
+    return 0;
+}
+
+/**
  * v4v.app memos read "<account> | <comment> #v4vapp #lightningaddress". Only the
  * comment is the tipper's; the rest is v4v.app's bookkeeping.
  */
@@ -84,6 +105,7 @@ function creditsFrom(entries) {
         out.push({
             trx_id: e.trx_id,
             block: e.block,
+            pos: chainPos(entry),
             timestamp: e.timestamp,
             to,
             sats: Math.round(sats),
@@ -94,16 +116,30 @@ function creditsFrom(entries) {
     return out;
 }
 
-/** payment hash → Hive account that paid that invoice from Hive through v4v.app. */
+/**
+ * payment hash → { payer, pos }: the Hive account whose transfer to @v4vapp first
+ * named that invoice, and where that transfer is on chain. A later transfer with
+ * the same invoice never replaces it (history pages do not come in chain order).
+ */
 function payersFrom(entries) {
     const payers = new Map();
     for (const entry of entries) {
         const op = entry?.[1]?.op;
         if (!op || op[0] !== 'transfer' || op[1].to !== V4V_ACCOUNT) continue;
         const hash = paymentHash(findInvoice(op[1].memo));
-        if (hash) payers.set(hash, String(op[1].from).toLowerCase());
+        if (!hash) continue;
+        const pos = chainPos(entry);
+        const prev = payers.get(hash);
+        if (!prev || comparePos(pos, prev.pos) < 0) payers.set(hash, { payer: String(op[1].from).toLowerCase(), pos });
     }
     return payers;
+}
+
+/** Who paid credit `c`: the first payer of its invoice, if that transfer is at or before the credit; else null. */
+function payerFor(payers, c) {
+    const p = payers.get(c.hash);
+    if (!p) return null;
+    return comparePos(p.pos, c.pos || []) <= 0 ? p.payer : null;
 }
 
 async function runOnce() {
@@ -150,7 +186,7 @@ async function runOnce() {
         for (const t of fresh) {
             const content = await supports.findContent(db, t.to, t.permlink);
             if (!content) continue;
-            const payer = payers.get(t.hash) || null;
+            const payer = payerFor(payers, t);
             if (payer === t.to) continue; // a creator paying themselves is no support
             const kind = boostKind(t.memo);
             if (kind === 'stream') {
@@ -222,4 +258,4 @@ async function recordStream(coll, t, payer, kind) {
     }
 }
 
-module.exports = { enabled, runOnce, INTERVAL_MIN, _test: { creditsFrom, payersFrom, commentOf, recordStream, LINK_RE } };
+module.exports = { enabled, runOnce, INTERVAL_MIN, _test: { creditsFrom, payersFrom, payerFor, chainPos, comparePos, commentOf, recordStream, LINK_RE } };
