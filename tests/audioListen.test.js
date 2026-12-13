@@ -53,6 +53,40 @@ describe('a beat', () => {
   test('a silly playback rate is not averaged in', () => {
     expect(L.applyBeat(session(), { now: T0 + 10000, position: 10, rate: 50 }).state.rateBeats).toBe(0);
   });
+
+  test('the 12 s floor only from half a beat interval after the last beat', () => {
+    // With 4 s beats the floor matters: 2 s x 2.75 is under 12 s.
+    const prev = process.env.LISTEN_TRACK_BEAT_SECONDS;
+    process.env.LISTEN_TRACK_BEAT_SECONDS = '4';
+    try {
+      jest.isolateModules(() => {
+        const { _test: Q } = require('../routes/audioListen');
+        expect(Q.applyBeat(session(), { now: T0 + 2000, position: 12, rate: 1 }).counted).toBe(true);
+        expect(Q.applyBeat(session(), { now: T0 + 1900, position: 12, rate: 1 }).counted).toBe(false);
+        // Right after the last beat: what the elapsed time allows still counts.
+        const quick = Q.applyBeat(session(), { now: T0 + 1000, position: 2, rate: 1 });
+        expect(quick.counted).toBe(true);
+        expect(quick.stats).toMatchObject({ listenedSeconds: 1, contentSeconds: 2 });
+      });
+    } finally {
+      if (prev === undefined) delete process.env.LISTEN_TRACK_BEAT_SECONDS;
+      else process.env.LISTEN_TRACK_BEAT_SECONDS = prev;
+    }
+  });
+
+  test('back-to-back beats cannot each claim 12 s of audio', () => {
+    let s = session();
+    let at = T0;
+    let pos = 0;
+    for (let i = 0; i < 5; i += 1) {
+      at += 500;
+      pos += 12;
+      const b = L.applyBeat(s, { now: at, position: pos, rate: 1 });
+      expect(b.counted).toBe(false);
+      s = { ...s, ...b.state };
+    }
+    expect(s.contentMs).toBe(0);
+  });
 });
 
 describe('helpers', () => {
@@ -122,7 +156,7 @@ describe('listener rewards (recording only)', () => {
 
     test('writes one row per listener and item, only ever raised', async () => {
       const db = fakeDb();
-      await L.recordListenerReward(db, s, { listenedPct: 60, contentSeconds: 700 }, now);
+      await L.recordListenerReward(db, s, { listenedPct: 60, contentSeconds: 700, listenedSeconds: 720 }, now);
       expect(db.writes).toHaveLength(1);
       const { q, u } = db.writes[0];
       expect(q).toEqual({ listener: 'alice', kind: 'audio', id: 'abc' });
@@ -132,11 +166,26 @@ describe('listener rewards (recording only)', () => {
 
     test('nothing for someone who did not agree to listening, or with today used up', async () => {
       const off = fakeDb({ listenEnabled: false });
-      await L.recordListenerReward(off, s, { listenedPct: 90, contentSeconds: 700 }, now);
+      await L.recordListenerReward(off, s, { listenedPct: 90, contentSeconds: 700, listenedSeconds: 700 }, now);
       const full = fakeDb({ todayOthers: 4 * 3600 });
-      await L.recordListenerReward(full, s, { listenedPct: 90, contentSeconds: 700 }, now);
+      await L.recordListenerReward(full, s, { listenedPct: 90, contentSeconds: 700, listenedSeconds: 700 }, now);
       expect(off.writes).toHaveLength(0);
       expect(full.writes).toHaveLength(0);
+    });
+
+    test('credits wall-clock listening, never more than the audio heard', async () => {
+      // 2x speed: 700 s of audio in 350 s is 350 s.
+      const fast = fakeDb();
+      await L.recordListenerReward(fast, s, { listenedPct: 90, contentSeconds: 700, listenedSeconds: 350 }, now);
+      expect(fast.writes[0].u.$max.seconds).toBe(350);
+      // More time than audio (a slow rate): the audio heard.
+      const slow = fakeDb();
+      await L.recordListenerReward(slow, s, { listenedPct: 90, contentSeconds: 300, listenedSeconds: 600 }, now);
+      expect(slow.writes[0].u.$max.seconds).toBe(300);
+      // No wall-clock time known: nothing.
+      const none = fakeDb();
+      await L.recordListenerReward(none, s, { listenedPct: 90, contentSeconds: 700 }, now);
+      expect(none.writes).toHaveLength(0);
     });
   });
 });

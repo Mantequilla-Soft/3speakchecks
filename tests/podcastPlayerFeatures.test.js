@@ -650,8 +650,9 @@ describe('listen credit at higher speeds', () => {
     expect(L.applyBeat(session(), { now: T0 + 10000, position: 25 }).counted).toBe(true);
   });
 
-  test('the 12 s floor stays for quick beats', () => {
-    expect(L.applyBeat(session(), { now: T0 + 1000, position: 12, rate: 1 }).counted).toBe(true);
+  test('a beat right after another gets no 12 s floor: only what its own time allows', () => {
+    expect(L.applyBeat(session(), { now: T0 + 1000, position: 12, rate: 1 }).counted).toBe(false);
+    expect(L.applyBeat(session(), { now: T0 + 1000, position: 2, rate: 1 }).counted).toBe(true);
     expect(L.MAX_CONTIGUOUS_RATE).toBe(4);
   });
 });
