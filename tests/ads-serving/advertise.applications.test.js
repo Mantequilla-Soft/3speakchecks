@@ -159,10 +159,42 @@ describe('POST /advertise/apply', () => {
     await apply(form({ hiveAccount: 'alice' })).expect(201);
   });
 
-  test('one application under review at a time', async () => {
+  test('one application under review at a time; its reference goes back only to the proven account', async () => {
     const first = await apply(form()).expect(201);
     const second = await apply(form({ projectName: 'Another thing' })).expect(409);
-    expect(second.body).toMatchObject({ reference: first.body.reference, status: 'pending' });
+    expect(second.body).toMatchObject({ success: false, status: 'pending' });
+    expect(second.body.reference).toBeUndefined();
+    const someoneElse = await request(app).post('/advertise/apply').set('X-Real-IP', fx.freshIp()).set(vouchHeaders('alice'))
+      .send(form({ projectName: 'Another thing' })).expect(409);
+    expect(someoneElse.body.reference).toBeUndefined();
+    const own = await request(app).post('/advertise/apply').set('X-Real-IP', fx.freshIp()).set(vouchHeaders('meno'))
+      .send(form({ projectName: 'Another thing' })).expect(409);
+    expect(own.body).toMatchObject({ reference: first.body.reference, status: 'pending' });
+  });
+
+  describe('proof of the applying account (CLAIMED_USER_PROOF)', () => {
+    const applyAs = (body, headers) => request(app).post('/advertise/apply').set('X-Real-IP', fx.freshIp()).set(headers).send(body);
+
+    test('log (the default): an unsigned, unproven application is filed and logged', async () => {
+      await withProofMode(undefined, async (lines) => {
+        await apply(form()).expect(201);
+        expect(lines()).toEqual(['[claimed-user] POST /advertise/apply as @meno without proof (logged)']);
+      });
+    });
+
+    test('enforce: unsigned and unproven is a 401; the session vouch or a signature files it', async () => {
+      await withProofMode('enforce', async (lines) => {
+        expect((await apply(form()).expect(401)).body.code).toBe('proof_required');
+        await applyAs(form(), vouchHeaders('alice')).expect(401);
+        expect(await advertisers().countDocuments()).toBe(0);
+
+        await applyAs(form(), vouchHeaders('meno')).expect(201);
+        await advertisers().deleteMany({});
+        const timestamp = Date.now();
+        await apply(form({ timestamp, signature: meno.sign(`3speak-ads|apply|meno|${timestamp}`) })).expect(201);
+        expect(lines()).toEqual(['[claimed-user] POST /advertise/apply as @meno without proof (refused)']);
+      });
+    });
   });
 
   test('an approved advertiser may open another product, which inherits their current deal', async () => {

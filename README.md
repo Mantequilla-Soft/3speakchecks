@@ -502,7 +502,7 @@ a request body counts as payment.
 | GET | `/advertise/access/:account` | | Whether an account may use the ad surfaces yet |
 | GET | `/advertise/has-product/:account` | | Whether an account is an advertiser |
 | GET | `/advertise/inventory` | | Audience figures and deliverable slots |
-| POST | `/advertise/apply` | `signed` | Apply as an advertiser; returns a reference |
+| POST | `/advertise/apply` | `signed` or `user` | Apply as an advertiser; returns a reference (on a 409, only to the proven account) |
 | GET | `/advertise/application/:reference` | `reference` | Application status |
 | POST | `/advertise/mine` | `signed` or `vouch` | All applications of an account |
 | POST | `/advertise/branding` | `reference` and `user` | Set the advertiser's name, logo and slogan (a self-promo product always needs the vouch of its channel) |

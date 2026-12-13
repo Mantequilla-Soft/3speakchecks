@@ -548,6 +548,12 @@ router.post('/apply', featureVisible, express.json({ limit: '64kb' }), async (re
       });
     }
 
+    // Who is applying: a signed application is judged by its signature below; an
+    // unsigned one by the session vouch (utils/claimedUser.js), which
+    // CLAIMED_USER_PROOF=log still lets go without and logs.
+    const signed = HIVE_AUTH_REQUIRED && !!str(b.signature, 200) && !!stamp(b.timestamp);
+    if (!signed && !(await claimedUserOk(req, res, hiveAccount))) return undefined;
+
     const db = getDb();
     const coll = db.collection(ADVERTISERS_COLLECTION);
 
@@ -569,10 +575,13 @@ router.post('/apply', featureVisible, express.json({ limit: '64kb' }), async (re
       { projection: { status: 1, reference: 1 } },
     );
     if (pendingAlready) {
+      // The reference opens the product (branding, uploads, discard), so it goes
+      // back only to a caller who proved the account; anyone else is told only
+      // that there is one. POST /mine lists it for the account itself.
       return res.status(409).json({
         success: false,
         error: 'You already have an application under review. We will come back to you on that one first.',
-        reference: pendingAlready.reference,
+        ...(req.claimedUserProven === true ? { reference: pendingAlready.reference } : {}),
         status: pendingAlready.status,
       });
     }
