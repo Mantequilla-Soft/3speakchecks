@@ -1,12 +1,14 @@
 /**
  * Per-user feed suppression API — "not interested" and "don't show this creator".
  *
- * Auth model matches the existing per-user state on this platform (watch-history
- * is written the same way): the caller supplies its own username, there is no
- * token. These are personal, low-stakes preferences that only ever *remove*
- * content from the caller's own feeds — nothing here can affect another user's
- * experience or mutate content. Do NOT extend this pattern to anything that
- * writes public state.
+ * The caller names its own account (`username`). These lists only ever remove
+ * content from that account's own feeds, but they are that account's own state:
+ * reading or changing them needs proof of the account (utils/claimedUser.js, the
+ * site's session vouch). CLAIMED_USER_PROOF=log still takes an unproven request
+ * and logs it; enforce refuses it.
+ *
+ * Each list holds at most MAX_HIDDEN_PER_LIST rows per account, so a feed never
+ * reads more than that for one viewer.
  *
  * Route names deliberately avoid words ad-blockers filter on (no "ads", "track",
  * "analytics"). Everything is idempotent so a double-tap is harmless.
@@ -15,10 +17,31 @@ const express = require('express');
 const router = express.Router();
 const { getDb } = require('../utils/db');
 const {
-  HIDDEN_VIDEOS, HIDDEN_CREATORS, normUser, getUserFilters,
+  HIDDEN_VIDEOS, HIDDEN_CREATORS, MAX_HIDDEN_PER_LIST, normUser,
 } = require('../utils/userFilters');
+const { claimedUserOk } = require('../utils/claimedUser');
 
 const bad = (res, msg) => res.status(400).json({ success: false, error: msg });
+
+// An account (a `~handle` too: warm-up accounts), and a video's permlink.
+const NAME_RE = /^~?[a-z0-9][a-z0-9.-]{1,31}$/;
+const PERMLINK_RE = /^[a-z0-9][a-z0-9._-]{0,254}$/i;
+const namesOk = (...names) => names.every((n) => NAME_RE.test(n));
+
+/**
+ * Upsert one row of `username`'s list unless the list is full. False (and a
+ * 409 sent) when it is full and the row is new.
+ */
+async function addCapped(res, coll, username, _id, doc) {
+  const col = getDb().collection(coll);
+  const held = await col.countDocuments({ username }, { limit: MAX_HIDDEN_PER_LIST });
+  if (held >= MAX_HIDDEN_PER_LIST && !(await col.findOne({ _id }, { projection: { _id: 1 } }))) {
+    res.status(409).json({ success: false, error: `You can hide at most ${MAX_HIDDEN_PER_LIST} here. Unhide some first.`, code: 'limit' });
+    return false;
+  }
+  await col.updateOne({ _id }, { $set: doc, $setOnInsert: { createdAt: new Date() } }, { upsert: true });
+  return true;
+}
 
 // ── "Not interested" — hide ONE video from every feed ────────────────────────
 router.post('/user/hide-video', async (req, res) => {
@@ -27,12 +50,10 @@ router.post('/user/hide-video', async (req, res) => {
     const owner = normUser(req.body.owner || req.body.author);
     const permlink = String(req.body.permlink || '').trim();
     if (!username || !owner || !permlink) return bad(res, 'username, owner and permlink are required');
+    if (!namesOk(username, owner) || !PERMLINK_RE.test(permlink)) return bad(res, 'invalid username, owner or permlink');
+    if (!(await claimedUserOk(req, res, username))) return undefined;
 
-    await getDb().collection(HIDDEN_VIDEOS).updateOne(
-      { _id: `${username}:${owner}:${permlink}` },
-      { $set: { username, owner, permlink }, $setOnInsert: { createdAt: new Date() } },
-      { upsert: true }
-    );
+    if (!(await addCapped(res, HIDDEN_VIDEOS, username, `${username}:${owner}:${permlink}`, { username, owner, permlink }))) return undefined;
     res.json({ success: true, hidden: true });
   } catch (e) {
     console.error('hide-video failed:', e && e.message);
@@ -46,6 +67,7 @@ router.delete('/user/hide-video', async (req, res) => {
     const owner = normUser(req.body.owner || req.body.author);
     const permlink = String(req.body.permlink || '').trim();
     if (!username || !owner || !permlink) return bad(res, 'username, owner and permlink are required');
+    if (!(await claimedUserOk(req, res, username))) return undefined;
 
     await getDb().collection(HIDDEN_VIDEOS).deleteOne({ _id: `${username}:${owner}:${permlink}` });
     res.json({ success: true, hidden: false });
@@ -62,12 +84,10 @@ router.post('/user/hide-creator', async (req, res) => {
     const creator = normUser(req.body.creator);
     if (!username || !creator) return bad(res, 'username and creator are required');
     if (username === creator) return bad(res, 'you cannot hide yourself');
+    if (!namesOk(username, creator)) return bad(res, 'invalid username or creator');
+    if (!(await claimedUserOk(req, res, username))) return undefined;
 
-    await getDb().collection(HIDDEN_CREATORS).updateOne(
-      { _id: `${username}:${creator}` },
-      { $set: { username, creator }, $setOnInsert: { createdAt: new Date() } },
-      { upsert: true }
-    );
+    if (!(await addCapped(res, HIDDEN_CREATORS, username, `${username}:${creator}`, { username, creator }))) return undefined;
     res.json({ success: true, hidden: true });
   } catch (e) {
     console.error('hide-creator failed:', e && e.message);
@@ -80,6 +100,7 @@ router.delete('/user/hide-creator', async (req, res) => {
     const username = normUser(req.body.username);
     const creator = normUser(req.body.creator);
     if (!username || !creator) return bad(res, 'username and creator are required');
+    if (!(await claimedUserOk(req, res, username))) return undefined;
 
     await getDb().collection(HIDDEN_CREATORS).deleteOne({ _id: `${username}:${creator}` });
     res.json({ success: true, hidden: false });
@@ -95,6 +116,7 @@ router.get('/user/hidden/:username', async (req, res) => {
     const db = getDb();
     const username = normUser(req.params.username);
     if (!username) return bad(res, 'username is required');
+    if (!(await claimedUserOk(req, res, username))) return undefined;
 
     const [vids, creators] = await Promise.all([
       db.collection(HIDDEN_VIDEOS).find({ username }, { projection: { owner: 1, permlink: 1, createdAt: 1 } })

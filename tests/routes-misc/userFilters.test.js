@@ -1,15 +1,17 @@
 /**
  * routes/userFilters.js: "not interested" (one video) and "don't show this creator".
  *
- * By design these take the caller's own username without a token (see the file
- * header): they only ever remove content from the caller's own feeds. The tests pin
- * that contract: normalised keys, idempotent writes, scoping per user, and 400s.
+ * The caller names its own account and proves it with the session vouch
+ * (utils/claimedUser.js; CLAIMED_USER_PROOF=log still takes it unproven). The tests
+ * pin normalised keys, idempotent writes, scoping per user, the per-list cap, 400s,
+ * and who may read or change a list.
  */
 const request = require('supertest');
 const testDb = require('../helpers/db');
 const { buildApp } = require('../helpers/app');
-const { HIDDEN_VIDEOS, HIDDEN_CREATORS } = require('../../utils/userFilters');
+const { HIDDEN_VIDEOS, HIDDEN_CREATORS, MAX_HIDDEN_PER_LIST, getUserFilters } = require('../../utils/userFilters');
 const { pinClock, NOW } = require('./_fixtures');
+const { trustThreespeak, vouchHeaders, withProofMode } = require('../helpers/vouch');
 
 const db = testDb.use();
 const app = buildApp(['/', require('../../routes/userFilters')]);
@@ -135,17 +137,103 @@ describe('listing what a user dismissed', () => {
   });
 });
 
+describe('names, permlinks and how many rows one account keeps', () => {
+  test.each([
+    ['/user/hide-video', { username: 'alice', owner: 'bob', permlink: 'has space' }, 'invalid username, owner or permlink'],
+    ['/user/hide-video', { username: 'alice', owner: 'bob', permlink: 'p'.repeat(256) }, 'invalid username, owner or permlink'],
+    ['/user/hide-video', { username: 'x'.repeat(40), owner: 'bob', permlink: 'p' }, 'invalid username, owner or permlink'],
+    ['/user/hide-creator', { username: 'alice', creator: 'not a name' }, 'invalid username or creator'],
+  ])('%s refuses %j with a 400', async (path, body, error) => {
+    const res = await request(app).post(path).send(body).expect(400);
+    expect(res.body.error).toBe(error);
+    expect(await db().collection(HIDDEN_VIDEOS).countDocuments() + await db().collection(HIDDEN_CREATORS).countDocuments()).toBe(0);
+  });
+
+  test('a warm-up account (~handle) and a dotted permlink are fine', async () => {
+    await request(app).post('/user/hide-video').send({ username: '~warm1', owner: 'bob', permlink: 'Abc_1.x-y' }).expect(200);
+  });
+
+  test('a full list refuses a new row with 409 but takes a repeat and an unhide', async () => {
+    const rows = Array.from({ length: MAX_HIDDEN_PER_LIST }, (_, i) => ({ _id: `alice:c${i}`, username: 'alice', creator: `c${i}` }));
+    await db().collection(HIDDEN_CREATORS).insertMany(rows);
+    const res = await request(app).post('/user/hide-creator').send({ username: 'alice', creator: 'newone' }).expect(409);
+    expect(res.body).toMatchObject({ success: false, code: 'limit' });
+    await request(app).post('/user/hide-creator').send({ username: 'alice', creator: 'c7' }).expect(200);
+    await request(app).delete('/user/hide-creator').send({ username: 'alice', creator: 'c7' }).expect(200);
+    await request(app).post('/user/hide-creator').send({ username: 'alice', creator: 'newone' }).expect(200);
+    // Somebody else's list is their own.
+    await request(app).post('/user/hide-creator').send({ username: 'carol', creator: 'newone' }).expect(200);
+  });
+
+  test('a feed reads at most the cap for one viewer', async () => {
+    const rows = Array.from({ length: MAX_HIDDEN_PER_LIST + 5 }, (_, i) => ({ _id: `alice:x:v${i}`, username: 'alice', owner: 'x', permlink: `v${i}` }));
+    await db().collection(HIDDEN_VIDEOS).insertMany(rows);
+    expect((await getUserFilters(db(), 'alice')).videos.size).toBe(MAX_HIDDEN_PER_LIST);
+  });
+});
+
+describe('who may read or change a list (CLAIMED_USER_PROOF)', () => {
+  beforeEach(() => trustThreespeak());
+
+  const calls = [
+    ['post', '/user/hide-video', { username: 'alice', owner: 'bob', permlink: 'p' }],
+    ['delete', '/user/hide-video', { username: 'alice', owner: 'bob', permlink: 'p' }],
+    ['post', '/user/hide-creator', { username: 'alice', creator: 'bob' }],
+    ['delete', '/user/hide-creator', { username: 'alice', creator: 'bob' }],
+    ['get', '/user/hidden/alice', undefined],
+  ];
+  const send = (method, path, body, headers = {}) => request(app)[method](path).set(headers).send(body);
+
+  test('log (the default): every route still answers without proof and logs one line each', async () => {
+    await withProofMode(undefined, async (lines) => {
+      for (const [method, path, body] of calls) await send(method, path, body).expect(200);
+      expect(lines()).toEqual([
+        '[claimed-user] POST /user/hide-video as @alice without proof (logged)',
+        '[claimed-user] DELETE /user/hide-video as @alice without proof (logged)',
+        '[claimed-user] POST /user/hide-creator as @alice without proof (logged)',
+        '[claimed-user] DELETE /user/hide-creator as @alice without proof (logged)',
+        '[claimed-user] GET /user/hidden/:username as @alice without proof (logged)',
+      ]);
+    });
+  });
+
+  test('enforce: without the vouch, or with someone else\'s, every route is a 401 and nothing changes', async () => {
+    await db().collection(HIDDEN_CREATORS).insertOne({ _id: 'alice:bob', username: 'alice', creator: 'bob' });
+    await withProofMode('enforce', async () => {
+      for (const [method, path, body] of calls) {
+        for (const headers of [{}, vouchHeaders('mallory')]) {
+          const res = await send(method, path, body, headers).expect(401);
+          expect(res.body.code).toBe('proof_required');
+        }
+      }
+    });
+    expect(await db().collection(HIDDEN_CREATORS).distinct('_id')).toEqual(['alice:bob']);
+    expect(await db().collection(HIDDEN_VIDEOS).countDocuments()).toBe(0);
+  });
+
+  test('enforce: the account\'s own vouch reads and changes its lists', async () => {
+    await withProofMode('enforce', async (lines) => {
+      await send('post', '/user/hide-creator', { username: 'alice', creator: 'bob' }, vouchHeaders('alice')).expect(200);
+      const res = await send('get', '/user/hidden/alice', undefined, vouchHeaders('alice')).expect(200);
+      expect(res.body.creators).toEqual([expect.objectContaining({ creator: 'bob' })]);
+      await send('delete', '/user/hide-creator', { username: 'alice', creator: 'bob' }, vouchHeaders('alice')).expect(200);
+      expect(lines()).toEqual([]);
+    });
+    expect(await db().collection(HIDDEN_CREATORS).countDocuments()).toBe(0);
+  });
+});
+
 describe('when the database fails', () => {
   // The routes hold their own reference to getDb, so the failure is injected one
   // level down, in the driver every route shares.
   const { Collection } = require('mongodb');
 
   test.each([
-    ['post', '/user/hide-video', { username: 'a', owner: 'b', permlink: 'p' }, 'updateOne'],
-    ['delete', '/user/hide-video', { username: 'a', owner: 'b', permlink: 'p' }, 'deleteOne'],
-    ['post', '/user/hide-creator', { username: 'a', creator: 'b' }, 'updateOne'],
-    ['delete', '/user/hide-creator', { username: 'a', creator: 'b' }, 'deleteOne'],
-    ['get', '/user/hidden/a', undefined, 'find'],
+    ['post', '/user/hide-video', { username: 'alice', owner: 'bob', permlink: 'p' }, 'updateOne'],
+    ['delete', '/user/hide-video', { username: 'alice', owner: 'bob', permlink: 'p' }, 'deleteOne'],
+    ['post', '/user/hide-creator', { username: 'alice', creator: 'bob' }, 'updateOne'],
+    ['delete', '/user/hide-creator', { username: 'alice', creator: 'bob' }, 'deleteOne'],
+    ['get', '/user/hidden/alice', undefined, 'find'],
   ])('%s %s answers a generic 500 without leaking the error', async (method, path, body, op) => {
     jest.spyOn(Collection.prototype, op).mockImplementation(() => { throw new Error('mongo exploded at 10.0.0.1'); });
     jest.spyOn(console, 'error').mockImplementation(() => {});

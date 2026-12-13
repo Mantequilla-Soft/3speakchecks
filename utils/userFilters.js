@@ -10,6 +10,9 @@
  */
 const HIDDEN_VIDEOS = 'user-hidden-videos';
 const HIDDEN_CREATORS = 'user-hidden-creators';
+// The most rows one account may keep in each list (routes/userFilters.js refuses
+// more), and so the most a feed ever reads for one viewer.
+const MAX_HIDDEN_PER_LIST = 2000;
 
 /** Usernames/authors are stored lowercased and @-stripped so lookups can't miss. */
 function normUser(s) {
@@ -34,8 +37,8 @@ async function getUserFilters(db, username) {
   if (!user) return empty;
   try {
     const [vids, creators] = await Promise.all([
-      db.collection(HIDDEN_VIDEOS).find({ username: user }, { projection: { owner: 1, permlink: 1 } }).toArray(),
-      db.collection(HIDDEN_CREATORS).find({ username: user }, { projection: { creator: 1 } }).toArray(),
+      db.collection(HIDDEN_VIDEOS).find({ username: user }, { projection: { owner: 1, permlink: 1 }, limit: MAX_HIDDEN_PER_LIST }).toArray(),
+      db.collection(HIDDEN_CREATORS).find({ username: user }, { projection: { creator: 1 }, limit: MAX_HIDDEN_PER_LIST }).toArray(),
     ]);
     return {
       videos: new Set(vids.map((v) => `${normUser(v.owner)}/${v.permlink}`)),
@@ -115,7 +118,7 @@ async function excludeHiddenCreators(db, query, username, field = 'owner') {
 }
 
 module.exports = {
-  HIDDEN_VIDEOS, HIDDEN_CREATORS,
+  HIDDEN_VIDEOS, HIDDEN_CREATORS, MAX_HIDDEN_PER_LIST,
   normUser, ensureUserFilterIndexes, getUserFilters, applyUserFilters, applyUserFilterQuery,
   hiddenCreatorsOf, excludeHiddenCreators,
 };

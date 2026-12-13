@@ -290,7 +290,7 @@ in `routes/`.
 | POST | `/check-hidden` | | Which of these accounts are hidden or muted |
 | POST, DELETE | `/user/hide-video` | `user` | "Not interested": hide one video from the caller's feeds |
 | POST, DELETE | `/user/hide-creator` | `user` | Hide every video by a creator from the caller's feeds |
-| GET | `/user/hidden/:username` | | What an account has hidden |
+| GET | `/user/hidden/:username` | `user` | What an account has hidden |
 | POST | `/viewer-tag` | `user` | Record a viewer's topic tag for a video |
 | GET | `/viewer-tag/mine/:username/:author/:permlink` | | Whether this viewer already tagged the video |
 | GET | `/viewer-tags/:author/:permlink` | | Combined topic tags of a video |
