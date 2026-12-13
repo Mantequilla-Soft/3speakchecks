@@ -5,6 +5,7 @@ const { ObjectId } = require('mongodb');
 const { ENABLE_MONGO_WRITES } = require('../utils/config');
 const { artToken } = require('../utils/podcastArt');
 const { isStreamVod } = require('../utils/streamVod');
+const { checkPrivateRead, refuse } = require('../utils/privateReads');
 
 /* ────────────────────────────────────────────────────────────────────
  * GET /feeds/watched/:username?type=videos|shorts&since=<unix s>&page=&limit=
@@ -21,8 +22,8 @@ const { isStreamVod } = require('../utils/streamVod');
  * already renders.
  *
  * Read only. Recording and deleting history stay with the playlists service.
- * Public like the playlists endpoint it replaces for reading: history is not
- * gated there either.
+ * A viewer's history is theirs alone: the read takes their session vouch
+ * (utils/privateReads.js, PRIVATE_READS_PROOF).
  *
  * `type`: shorts = `short: true`; audio = `audio: true` (3Speak audio the player
  * recorded once it was really listened to); videos = everything else, because
@@ -243,6 +244,7 @@ router.get('/watched/:username', async (req, res) => {
     if (!username || username.length > 64) {
       return res.status(400).json({ success: false, error: 'Invalid username' });
     }
+    if ((await checkPrivateRead(req, username)) === 'refused') return refuse(res);
     const type = ['videos', 'shorts', 'audio'].includes(req.query.type) ? req.query.type : '';
     const since = Math.max(0, parseInt(req.query.since, 10) || 0);
     const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
