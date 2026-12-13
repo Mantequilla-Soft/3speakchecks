@@ -835,6 +835,44 @@ describe('listening progress', () => {
     await request(app).get('/podcasts/progress?user=alice&feed=zzz').expect(400);
   });
 
+  describe('reading it back is for the listener only (utils/privateReads.js)', () => {
+    const vouchHeaders = (user) => {
+      const v = progressVouch(user);
+      return { 'X-Points-User': v.user, 'X-Points-Signature': v.signature, 'X-Points-Timestamp': String(v.timestamp) };
+    };
+    const read = (user, headers = {}) => request(app).get(`/podcasts/progress?user=${user}&ids=${EP}`).set(headers);
+    beforeEach(async () => {
+      require('../../utils/privateReads')._test.reset();
+      await save('alice', [{ id: EP, pos: 10, dur: 600 }]).expect(200);
+      await save('~warm', [{ id: EP, pos: 20, dur: 600 }]).expect(200);
+    });
+    afterEach(() => { delete process.env.PRIVATE_READS_PROOF; });
+
+    test('enforced: no vouch, or another listener\'s, is a 401 and shows nothing', async () => {
+      process.env.PRIVATE_READS_PROOF = 'enforce';
+      for (const headers of [{}, vouchHeaders('bob')]) {
+        const res = await read('alice', headers).expect(401);
+        expect(res.body).toEqual({ message: expect.any(String), code: 'proof_required' });
+      }
+    });
+
+    test('enforced: the listener\'s own vouch reads it, a warm-up handle too', async () => {
+      process.env.PRIVATE_READS_PROOF = 'enforce';
+      expect((await read('Alice', vouchHeaders('alice')).expect(200)).body.progress).toEqual({ [EP]: { pos: 10, dur: 600, done: false } });
+      expect((await read('~warm', vouchHeaders('~warm')).expect(200)).body.progress[EP].pos).toBe(20);
+    });
+
+    test('logged (the default): answered as before, and logged', async () => {
+      expect((await read('alice').expect(200)).body.progress[EP].pos).toBe(10);
+      expect(console.warn).toHaveBeenCalledWith('[private-read] GET /podcasts/progress for @alice without proof (logged)');
+    });
+
+    test('a malformed user is still a 400 first', async () => {
+      process.env.PRIVATE_READS_PROOF = 'enforce';
+      await request(app).get('/podcasts/progress?user=Not%20Valid').expect(400);
+    });
+  });
+
   test('an empty or malformed item list is a 400', async () => {
     await save('alice', []).expect(400);
     await save('alice', [{ id: '../../etc', pos: 1 }]).expect(400);
