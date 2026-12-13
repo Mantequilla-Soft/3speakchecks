@@ -16,7 +16,7 @@
  */
 const crypto = require('crypto');
 const rateLimit = require('express-rate-limit');
-const { proveProgressUser } = require('./progressVouch');
+const { proveProgressUser, proveSpendUser } = require('./progressVouch');
 const { clientIp } = require('./clientIp');
 const { getDb } = require('./db');
 const { pointsEnabled } = require('../services/points/config');
@@ -57,19 +57,57 @@ async function resolvePointsUser(req) {
         req.pointsInternal = true;
         return user;
     }
+    const b = vouchFrom(req);
+    if (!b) return null;
+    const user = await proveProgressUser(b);
+    return user && ACCOUNT_RE.test(user) ? user : null;
+}
+
+/** The vouch a site request carries: the X-Points-* headers, else the JSON body. */
+function vouchFrom(req) {
     const fromHeaders = header(req, 'x-points-user') && header(req, 'x-points-signature');
     const b = fromHeaders
         ? { user: header(req, 'x-points-user'), signature: header(req, 'x-points-signature'), timestamp: header(req, 'x-points-timestamp') }
         : (req.body && typeof req.body === 'object' ? req.body : null);
-    if (!b || !b.user || !b.signature) return null;
-    const user = await proveProgressUser(b);
-    return user && ACCOUNT_RE.test(user) ? user : null;
+    return b && b.user && b.signature ? b : null;
 }
 
 /** A signed-in account, or 401. Sets req.pointsUser. */
 async function requirePointsUser(req, res, next) {
     const user = await resolvePointsUser(req);
     if (!user) return res.status(401).json({ message: 'Unauthorized' });
+    req.pointsUser = user;
+    return next();
+}
+
+/**
+ * 'enforce' or 'log' (the default): POINTS_SPEND_PROOF. Read per request, so a
+ * change needs no restart of anything but the env.
+ */
+const spendProofMode = () => (String(process.env.POINTS_SPEND_PROOF || '').trim().toLowerCase() === 'enforce' ? 'enforce' : 'log');
+
+/**
+ * For routes that spend or send points: as requirePointsUser, but a site user
+ * brings the short spend vouch the site asks for right before the spend
+ * (utils/progressVouch.js proveSpendUser, minutes old). The day-long session
+ * vouch rides along with every progress save, so it should not move points.
+ * Until every page sends the spend vouch (POINTS_SPEND_PROOF unset = 'log'), the
+ * day-long one is still taken and logged as `[points-spend]`; with 'enforce' it
+ * gets 401 with code 'spend_proof'. Hangouts (internal secret) is judged as before.
+ */
+async function requirePointsSpender(req, res, next) {
+    if (header(req, 'x-points-internal')) return requirePointsUser(req, res, next);
+    const b = vouchFrom(req);
+    const spender = b ? await proveSpendUser(b) : null;
+    if (spender && ACCOUNT_RE.test(spender)) {
+        req.pointsUser = spender;
+        return next();
+    }
+    const user = await resolvePointsUser(req);
+    if (!user) return res.status(401).json({ message: 'Unauthorized' });
+    const mode = spendProofMode();
+    console.warn(`[points-spend] ${req.method} ${req.route?.path || req.path} by @${user} with the day-long session vouch (${mode === 'enforce' ? 'refused' : 'logged'})`);
+    if (mode === 'enforce') return res.status(401).json({ message: 'Please confirm it is you again.', code: 'spend_proof' });
     req.pointsUser = user;
     return next();
 }
@@ -119,6 +157,6 @@ function pointsLimiter(max, windowMs = 60 * 1000) {
 }
 
 module.exports = {
-    requirePointsUser, optionalPointsUser, requirePointsInternal, checkPointsBan, pointsGate, pointsLimiter,
+    requirePointsUser, requirePointsSpender, optionalPointsUser, requirePointsInternal, checkPointsBan, pointsGate, pointsLimiter,
     resolvePointsUser, internalOk,
 };

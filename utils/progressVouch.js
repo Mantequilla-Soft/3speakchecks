@@ -20,13 +20,14 @@ const vouchMessage = (user, timestamp, kind = 'progress') => ['3speak-podcasts',
  * The same day-long session vouch with its own action word: `kind` 'feed' is
  * the one the site puts in URLs (reading a private podcast feed), so a URL
  * that ends up in a log proves nothing anywhere else (points, progress).
+ * `maxAgeMs` is how old it may be (a day unless said otherwise).
  */
-async function proveSessionVouch(b, kind) {
+async function proveSessionVouch(b, kind, maxAgeMs = PROGRESS_VOUCH_MAX_AGE_MS) {
   const user = String((b && b.user) || '').trim().toLowerCase().replace(/^@/, '');
   if (!USER_RE.test(user)) return null;
   const signature = typeof b.signature === 'string' ? b.signature.slice(0, 200) : '';
   const timestamp = parseInt(b.timestamp, 10);
-  if (!signature || !Number.isFinite(timestamp) || Math.abs(Date.now() - timestamp) > PROGRESS_VOUCH_MAX_AGE_MS) return null;
+  if (!signature || !Number.isFinite(timestamp) || Math.abs(Date.now() - timestamp) > maxAgeMs) return null;
   try {
     const v = await verifyDelegateVouch({ message: vouchMessage(user, timestamp, kind), signature, delegates: AD_SIGNING_DELEGATES });
     return v.ok ? user : null;
@@ -35,7 +36,16 @@ async function proveSessionVouch(b, kind) {
   }
 }
 
+/**
+ * Spending points (utils/pointsAuth.js requirePointsSpender): the site asks for
+ * this one right before a spend (`3speak-podcasts|spend-vouch|<user>|session|<ms>`),
+ * so it is good for minutes, not a day. The day-long session vouch travels with
+ * every progress save and could otherwise send points away for a whole day.
+ */
+const SPEND_VOUCH_MAX_AGE_MS = 15 * 60 * 1000;
+
 const proveProgressUser = (b) => proveSessionVouch(b, 'progress');
 const proveFeedReader = (b) => proveSessionVouch(b, 'feed');
+const proveSpendUser = (b) => proveSessionVouch(b, 'spend', SPEND_VOUCH_MAX_AGE_MS);
 
-module.exports = { proveProgressUser, proveFeedReader, PROGRESS_VOUCH_MAX_AGE_MS };
+module.exports = { proveProgressUser, proveFeedReader, proveSpendUser, PROGRESS_VOUCH_MAX_AGE_MS, SPEND_VOUCH_MAX_AGE_MS };

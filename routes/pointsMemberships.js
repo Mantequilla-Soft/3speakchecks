@@ -14,7 +14,7 @@
  * Paying needs the 3SP token live (409 token_required) and memberships on (404 off).
  */
 const express = require('express');
-const { pointsGate, requirePointsUser, optionalPointsUser, checkPointsBan, pointsLimiter } = require('../utils/pointsAuth');
+const { pointsGate, requirePointsSpender, optionalPointsUser, checkPointsBan, pointsLimiter } = require('../utils/pointsAuth');
 const { sendSpendError } = require('../services/points/http');
 const { PointsSpendError, tokenLive } = require('../services/points/token');
 const { activeSettings, memberDiscountPct, memberLook, membershipsEnabled } = require('../services/points/memberships');
@@ -76,7 +76,7 @@ router.get('/channels/:owner/membership', pointsGate, pointsLimiter(60), optiona
 });
 
 /** One of the three payments: check the body, plan it, pay it, answer. */
-const payRoute = (check, plan, messages) => [pointsGate, pointsLimiter(10), requirePointsUser, checkPointsBan, async (req, res) => {
+const payRoute = (check, plan, messages) => [pointsGate, pointsLimiter(10), requirePointsSpender, checkPointsBan, async (req, res) => {
     const b = body(req);
     const why = check(b);
     if (why) return bad(res, why);

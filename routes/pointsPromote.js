@@ -7,7 +7,7 @@
  *        201 { promotedUntil, balance }; 202 { pending, spendId } (poll GET /points/spends/:id)
  */
 const express = require('express');
-const { pointsGate, requirePointsUser, checkPointsBan, pointsLimiter } = require('../utils/pointsAuth');
+const { pointsGate, requirePointsSpender, checkPointsBan, pointsLimiter } = require('../utils/pointsAuth');
 const { sendSpendError, sendSpendPending } = require('../services/points/http');
 const { PointsSpendError } = require('../services/points/token');
 const { PROMOTE_MAX_DAYS, PromoteError, promoteQuote, promoteWithPoints } = require('../services/points/promote');
@@ -20,7 +20,7 @@ router.get('/points/promote/quote', pointsGate, (_req, res) => {
     return res.json(promoteQuote());
 });
 
-router.post('/points/promote', pointsGate, pointsLimiter(10), requirePointsUser, checkPointsBan, async (req, res) => {
+router.post('/points/promote', pointsGate, pointsLimiter(10), requirePointsSpender, checkPointsBan, async (req, res) => {
     const b = req.body && typeof req.body === 'object' ? req.body : {};
     if (typeof b.author !== 'string' || !/^[a-z][a-z0-9.-]{2,15}$/.test(b.author)) return res.status(400).json({ message: 'author must be a Hive account' });
     if (typeof b.permlink !== 'string' || !/^[a-z0-9-]{1,255}$/.test(b.permlink)) return res.status(400).json({ message: 'permlink is not a permlink' });

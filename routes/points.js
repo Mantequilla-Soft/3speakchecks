@@ -31,7 +31,7 @@
 const express = require('express');
 const { getDb } = require('../utils/db');
 const {
-    checkPointsBan, pointsGate, pointsLimiter, requirePointsInternal, requirePointsUser,
+    checkPointsBan, pointsGate, pointsLimiter, requirePointsInternal, requirePointsUser, requirePointsSpender,
 } = require('../utils/pointsAuth');
 const {
     BATTLE_POINTS, BOOST_POINTS_BASE, BOOST_POINTS_MAX, BOOST_POINTS_PER_HBD, CHAT_POINTS_PER_MIN_MAX, POINTS_BOOST_MIN,
@@ -170,7 +170,7 @@ router.get('/users/:account/points/history', pointsGate, pointsLimiter(60), asyn
 
 // Send points to another account (services/points/transfer.js): from the
 // wallet, or as a points tip on one of the receiver's posts (`post`).
-router.post('/points/transfer', pointsGate, pointsLimiter(10), requirePointsUser, checkPointsBan, writable, async (req, res) => {
+router.post('/points/transfer', pointsGate, pointsLimiter(10), requirePointsSpender, checkPointsBan, writable, async (req, res) => {
     const from = pointsAccount(req.pointsUser);
     if (!from) return bad(res, 'Not a Hive account.');
     const b = plainObject(req.body) || {};

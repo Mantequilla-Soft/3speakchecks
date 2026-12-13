@@ -233,5 +233,5 @@ module.exports = {
     http: { sendSpendError, sendSpendPending },
     timers: { registerPointsTimer },
     awards: { utcDay, utcMidnight, isoWeekStart, isoWeek, loginDays, setStreakFreezes },
-    auth: { pointsGate, requirePointsUser, optionalPointsUser, requirePointsInternal, checkPointsBan, pointsLimiter, internalOk },
+    auth: { pointsGate, requirePointsUser, requirePointsSpender: requirePointsUser, optionalPointsUser, requirePointsInternal, checkPointsBan, pointsLimiter, internalOk },
 };

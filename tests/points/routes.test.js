@@ -75,6 +75,33 @@ describe('who asks', () => {
         await get('/points', { 'X-Points-User': 'alice', 'X-Points-Signature': feedSig, 'X-Points-Timestamp': String(ts) }).expect(401);
     });
 
+    test('spending takes the short spend vouch; the day-long one is logged until POINTS_SPEND_PROOF=enforce', async () => {
+        const spendVouch = (user, ts = Date.now()) => ({ user, signature: threespeak.sign(`3speak-podcasts|spend-vouch|${user}|session|${ts}`), timestamp: ts });
+        const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+        const spendLines = () => warn.mock.calls.map(([m]) => String(m)).filter((m) => m.startsWith('[points-spend]'));
+        try {
+            ctx.points.balances.set('alice', 2000);
+            await post('/points/transfer', { to: 'bob', amount: 5, ...spendVouch('alice') }).expect(201);
+            expect(spendLines()).toEqual([]);
+            // The day-long session vouch still moves points while in log mode, and says so.
+            await post('/points/transfer', { to: 'bob', amount: 5, ...vouch('alice') }).expect(201);
+            expect(spendLines()).toEqual(['[points-spend] POST /points/transfer by @alice with the day-long session vouch (logged)']);
+            process.env.POINTS_SPEND_PROOF = 'enforce';
+            const refused = await post('/points/transfer', { to: 'bob', amount: 5, ...vouch('alice') }).expect(401);
+            expect(refused.body.code).toBe('spend_proof');
+            await post('/points/transfer', { to: 'bob', amount: 5, ...spendVouch('alice') }).expect(201);
+            // Older than 15 minutes, or made out to someone else: not a spend vouch.
+            await post('/points/transfer', { to: 'bob', amount: 5, ...spendVouch('alice', Date.now() - 16 * 60 * 1000) }).expect(401);
+            await post('/points/transfer', { to: 'bob', amount: 5, ...spendVouch('bob'), user: 'alice' }).expect(401);
+            // Reading needs no spend vouch, and hangouts' internal secret is judged as before.
+            await get('/points', vouchHeaders('alice')).expect(200);
+            await post('/points/transfer', { to: 'bob', amount: 5 }, asUser('alice')).expect(201);
+        } finally {
+            delete process.env.POINTS_SPEND_PROOF;
+            warn.mockRestore();
+        }
+    });
+
     test('POINTS_ENABLED off: the routes are not there', async () => {
         process.env.POINTS_ENABLED = 'false';
         await get('/points', asUser('fan')).expect(404);
