@@ -71,6 +71,68 @@ describe('GET /api/my-videos', () => {
     expect(own.body.data.videos[0]).toMatchObject({ permlink: 'hive-private', unlisted: true, listed_on_3speak: false });
   });
 
+  test('a legacy upload marked unlisted is left out too, and badged in the owner\'s view', async () => {
+    await videos().insertMany([
+      F.legacyVideo({ owner: 'cre', permlink: 'old-unlisted', listed_on_3speak: false }),
+      F.legacyVideo({ owner: 'cre', permlink: 'old-listed', created: F.daysAgo(2) }),
+    ]);
+    expect(F.permlinks((await myVideos({ username: 'cre', status: 'published' }).expect(200)).body.data.videos)).toEqual(['old-listed']);
+    const own = await myVideos({ username: 'cre', include_unlisted: '1' }).expect(200);
+    expect(own.body.data.videos.map((v) => [v.permlink, v.unlisted, v.listed_on_3speak]))
+      .toEqual([['old-unlisted', true, false], ['old-listed', false, true]]);
+  });
+
+  describe('the owner\'s own view is only for the owner (utils/privateReads.js)', () => {
+    const { hiveAccount, fakeHiveChain } = require('../helpers/hive');
+    const threespeak = hiveAccount('threespeak');
+    const vouchFor = (user, ts = Date.now()) => ({
+      'X-Points-User': user,
+      'X-Points-Signature': threespeak.sign(`3speak-podcasts|progress-vouch|${user}|session|${ts}`),
+      'X-Points-Timestamp': String(ts),
+    });
+    const list = (query, headers = {}) => get('/api/my-videos', { username: 'cre', ...query }).set(headers);
+    let warn;
+    beforeEach(async () => {
+      fakeHiveChain([threespeak]);
+      warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+      require('../../utils/privateReads')._test.reset();
+      await embeds().insertMany([
+        F.embedVideo({ owner: 'cre', permlink: 'open', createdAt: F.daysAgo(1) }),
+        F.embedVideo({ owner: 'cre', permlink: 'secret', listed_on_3speak: false, createdAt: F.daysAgo(2) }),
+        F.embedVideo({ owner: 'cre', permlink: 'stuck', status: 'processing', createdAt: F.daysAgo(3) }),
+      ]);
+      await videos().insertOne(F.legacyVideo({ owner: 'cre', permlink: 'draft', status: 'uploaded', created: F.daysAgo(4) }));
+    });
+    afterEach(() => { delete process.env.PRIVATE_READS_PROOF; });
+
+    test('enforced: without the owner\'s vouch, unlisted or unpublished uploads are left out (the public part)', async () => {
+      process.env.PRIVATE_READS_PROOF = 'enforce';
+      for (const headers of [{}, vouchFor('other'), apiKeyHeader()]) {
+        for (const query of [{ include_unlisted: '1', status: 'all' }, {}, { status: 'uploaded' }]) {
+          expect(F.permlinks((await list(query, headers).expect(200)).body.data.videos)).toEqual(['hive-open']);
+        }
+      }
+    });
+
+    test('enforced: the owner\'s own vouch gets the whole view', async () => {
+      process.env.PRIVATE_READS_PROOF = 'enforce';
+      const res = await list({ include_unlisted: '1', status: 'all' }, vouchFor('cre')).expect(200);
+      expect(F.permlinks(res.body.data.videos)).toEqual(['hive-open', 'hive-secret', 'hive-stuck', 'draft']);
+    });
+
+    test('a public read (published, listed) needs no proof and is not logged', async () => {
+      process.env.PRIVATE_READS_PROOF = 'enforce';
+      expect(F.permlinks((await list({ status: 'published' }).expect(200)).body.data.videos)).toEqual(['hive-open']);
+      expect(warn).not.toHaveBeenCalled();
+    });
+
+    test('logged (the default): answered as before, and logged', async () => {
+      const res = await list({ include_unlisted: '1', status: 'all' }).expect(200);
+      expect(res.body.data.total).toBe(4);
+      expect(warn).toHaveBeenCalledWith('[private-read] GET /api/my-videos for @cre without proof (logged)');
+    });
+  });
+
   test('a video hidden from FEEDS stays public on the channel', async () => {
     await embeds().insertOne(F.embedVideo({ owner: 'cre', permlink: 'quiet', hiddenFromFeed: true }));
     expect(F.permlinks((await myVideos({ username: 'cre' }).expect(200)).body.data.videos)).toEqual(['hive-quiet']);

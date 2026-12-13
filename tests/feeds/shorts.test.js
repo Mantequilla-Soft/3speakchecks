@@ -198,6 +198,43 @@ describe('/shorts/:username', () => {
     expect(own.body.shorts[0]).toMatchObject({ permlink: 'hidden-one', listed_on_3speak: false, unlisted: true });
   });
 
+  describe('include_unlisted is only for the owner (utils/privateReads.js)', () => {
+    const { hiveAccount, fakeHiveChain } = require('../helpers/hive');
+    const threespeak = hiveAccount('threespeak');
+    const vouchFor = (user, ts = Date.now()) => ({
+      'X-Points-User': user,
+      'X-Points-Signature': threespeak.sign(`3speak-podcasts|progress-vouch|${user}|session|${ts}`),
+      'X-Points-Timestamp': String(ts),
+    });
+    let warn;
+    beforeEach(async () => {
+      fakeHiveChain([threespeak]);
+      warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+      require('../../utils/privateReads')._test.reset();
+      await addShorts(
+        F.shortVideo({ owner: 'cr', permlink: 'listed-one' }),
+        F.shortVideo({ owner: 'cr', permlink: 'hidden-one', listed_on_3speak: false }),
+      );
+    });
+    afterEach(() => { delete process.env.PRIVATE_READS_PROOF; });
+
+    test('enforced: without the owner\'s vouch the listed shorts only; with it, the unlisted too', async () => {
+      process.env.PRIVATE_READS_PROOF = 'enforce';
+      for (const headers of [{}, vouchFor('other')]) {
+        expect(F.permlinks((await get('/shorts/cr', { include_unlisted: '1' }).set(headers).expect(200)).body.shorts)).toEqual(['listed-one']);
+      }
+      const own = await get('/shorts/cr', { include_unlisted: '1' }).set(vouchFor('cr')).expect(200);
+      expect(F.permlinks(own.body.shorts).sort()).toEqual(['hidden-one', 'listed-one']);
+    });
+
+    test('logged (the default): answered as before, and logged; the public list is not logged', async () => {
+      await get('/shorts/cr').expect(200);
+      expect(warn).not.toHaveBeenCalled();
+      expect((await get('/shorts/cr', { include_unlisted: '1' }).expect(200)).body.total).toBe(2);
+      expect(warn).toHaveBeenCalledWith('[private-read] GET /shorts/:username for @cr without proof (logged)');
+    });
+  });
+
   test('live stories are listed with their badge; expired ones drop out; story=1 is the live stories alone', async () => {
     await addShorts(
       F.shortVideo({ owner: 'cr', permlink: 'plain' }),
