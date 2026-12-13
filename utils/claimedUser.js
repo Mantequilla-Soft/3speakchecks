@@ -10,6 +10,8 @@
  *                with pointsAuthHeaders(user) (src/utils/pointsApi.js).
  *   Hangouts     POINTS_INTERNAL_SECRET in x-points-internal, naming the
  *                account in x-points-user.
+ *   Warm-up      a `~handle` with the same session vouch (the points routes
+ *                take Hive accounts only, so it is checked here).
  *
  * A proof for a different account than the one named counts as no proof.
  *
@@ -21,6 +23,7 @@
  * Some routes refuse without proof whatever the switch says (`always`).
  */
 const { resolvePointsUser } = require('./pointsAuth');
+const { proveProgressUser } = require('./progressVouch');
 
 const LOG_EVERY_MS = 60 * 60 * 1000;
 const LOG_KEYS_MAX = 5000;
@@ -50,9 +53,21 @@ function refuseUnproven(res) {
     return res.status(401).json({ success: false, message: PROOF_MESSAGE, error: PROOF_MESSAGE, code: 'proof_required' });
 }
 
+const header = (req, name) => {
+    const v = req.get ? req.get(name) : req.headers?.[name];
+    return typeof v === 'string' ? v : '';
+};
+
 /** The account the request proves, or null. Never throws. */
 async function provenUser(req) {
-    return resolvePointsUser(req).catch(() => null);
+    const user = await resolvePointsUser(req).catch(() => null);
+    if (user || header(req, 'x-points-internal')) return user;
+    // A warm-up account: its `~handle` vouch, in the headers or the body.
+    const b = header(req, 'x-points-user') && header(req, 'x-points-signature')
+        ? { user: header(req, 'x-points-user'), signature: header(req, 'x-points-signature'), timestamp: header(req, 'x-points-timestamp') }
+        : (req.body && typeof req.body === 'object' && req.body.signature ? req.body : null);
+    if (!b || !cleanName(b.user).startsWith('~')) return null;
+    return proveProgressUser(b).catch(() => null);
 }
 
 /**

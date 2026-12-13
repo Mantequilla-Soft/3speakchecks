@@ -11,7 +11,7 @@ const testDb = require('../helpers/db');
 const { buildApp } = require('../helpers/app');
 const { HIDDEN_VIDEOS, HIDDEN_CREATORS, MAX_HIDDEN_PER_LIST, getUserFilters } = require('../../utils/userFilters');
 const { pinClock, NOW } = require('./_fixtures');
-const { trustThreespeak, vouchHeaders, withProofMode } = require('../helpers/vouch');
+const { trustThreespeak, vouchHeaders, withProofMode, mallory } = require('../helpers/vouch');
 
 const db = testDb.use();
 const app = buildApp(['/', require('../../routes/userFilters')]);
@@ -220,6 +220,16 @@ describe('who may read or change a list (CLAIMED_USER_PROOF)', () => {
       expect(lines()).toEqual([]);
     });
     expect(await db().collection(HIDDEN_CREATORS).countDocuments()).toBe(0);
+  });
+
+  test('enforce: a warm-up account proves its ~handle with its own vouch, not with another one\'s', async () => {
+    await withProofMode('enforce', async (lines) => {
+      await send('post', '/user/hide-creator', { username: '~warm1', creator: 'bob' }, vouchHeaders('~warm1')).expect(200);
+      await send('post', '/user/hide-creator', { username: '~warm1', creator: 'carol' }, vouchHeaders('~warm2')).expect(401);
+      await send('post', '/user/hide-creator', { username: '~warm1', creator: 'carol' }, vouchHeaders('~warm1', { signer: mallory })).expect(401);
+      expect(lines()).toHaveLength(1);
+    });
+    expect(await db().collection(HIDDEN_CREATORS).distinct('creator', { username: '~warm1' })).toEqual(['bob']);
   });
 });
 
