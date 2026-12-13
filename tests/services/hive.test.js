@@ -114,6 +114,77 @@ describe('historySince / transfersSince: paging back to a date', () => {
   });
 });
 
+describe('strict history and sentTransfersSince: "could not look" is never "nothing sent"', () => {
+  const entry = (i, minsAgo, op) => [i, { trx_id: `t${i}`, block: 100 + i, timestamp: iso(T0 - minsAgo * 60000), op }];
+  const out = (to, amount, memo, from = 'payer') => ['transfer', { from, to, amount, memo }];
+
+  test('strict: a failed page, an error answer or a walk cut off by maxPages throws', async () => {
+    methods['condenser_api.get_account_history'] = () => ({ error: { message: 'boom' } });
+    await expect(hive.historySince('ads', 0, 4, { strict: true })).rejects.toThrow('history of @ads unavailable: boom');
+    global.fetch.mockRejectedValue(new Error('down'));
+    await expect(hive.historySince('ads', 0, 4, { strict: true })).rejects.toThrow('unavailable');
+    fakeNode();
+    const all = Array.from({ length: 50 }, (_, i) => [i, { timestamp: iso(T0 - (49 - i) * HOUR), op: ['transfer', {}] }]);
+    methods['condenser_api.get_account_history'] = ([, start, limit]) => all.filter(([i]) => i <= (start === -1 ? 49 : start)).slice(-limit);
+    await expect(hive.historySince('ads', 0, 4, { pageSize: 10, maxPages: 3, strict: true })).rejects.toThrow('not read back');
+    // Reaching the cutoff or the account's first operation is a complete answer.
+    await expect(hive.historySince('ads', T0 - 5 * HOUR, 4, { pageSize: 10, strict: true })).resolves.toHaveLength(10);
+    await expect(hive.historySince('ads', 0, 4, { pageSize: 100, strict: true })).resolves.toHaveLength(50);
+  });
+
+  test('only what the account sent since the cutoff, amounts normalised, oldest first', async () => {
+    methods['condenser_api.get_account_history'] = () => [
+      entry(1, 120, out('bob', '1.000 HBD', 'too old')),
+      entry(2, 30, out('payer', '9.000 HBD', 'incoming', 'someone')),
+      entry(3, 5, out('Bob', { amount: '2500', precision: 3, nai: '@@000000021' }, 'nai form')),
+      entry(4, 10, out('carol', '0.5 HBD', 'short form')),
+      entry(5, 1, ['vote', { voter: 'payer' }]),
+    ];
+    const sent = await hive.sentTransfersSince('Payer', T0 - 60 * 60000);
+    expect(sent).toEqual([
+      { trx_id: 't4', block: 104, at: T0 - 10 * 60000, to: 'carol', amount: '0.500 HBD', memo: 'short form' },
+      { trx_id: 't3', block: 103, at: T0 - 5 * 60000, to: 'bob', amount: '2.500 HIVE', memo: 'nai form' },
+    ]);
+    expect(requests[0].params).toEqual(['payer', -1, 1000, 4, 0]);
+  });
+
+  test('a node failure throws instead of answering "none sent"', async () => {
+    global.fetch.mockRejectedValue(new Error('down'));
+    await expect(hive.sentTransfersSince('payer', T0 - HOUR)).rejects.toThrow('unavailable');
+  });
+
+  test('the finder matches recipient, amount and memo exactly, reads once, re-reads only further back, and stays failed for its run', async () => {
+    const list = [
+      { trx_id: 'a', at: T0 - 50 * 60000, to: 'bob', amount: '1.000 HBD', memo: 'm' },
+      { trx_id: 'b', at: T0 - 5 * 60000, to: 'bob', amount: '1.000 HBD', memo: 'm' },
+      { trx_id: 'c', at: T0 - 5 * 60000, to: 'bob', amount: '1.000 HIVE', memo: 'm' },
+      { trx_id: 'd', at: T0 - 5 * 60000, to: 'bob', amount: '1.000 HBD', memo: 'm2' },
+    ];
+    const read = jest.fn(async (_account, since) => list.filter((t) => t.at >= since));
+    const find = hive.sentTransferFinder('payer', { read });
+    expect((await find({ to: 'Bob', amount: '1.000 HBD', memo: 'm', sinceMs: T0 - 10 * 60000 })).map((t) => t.trx_id)).toEqual(['b']);
+    expect((await find({ to: 'bob', amount: '1.000 HIVE', memo: 'm', sinceMs: T0 - 10 * 60000 })).map((t) => t.trx_id)).toEqual(['c']);
+    expect(read).toHaveBeenCalledTimes(1);
+    expect((await find({ to: 'bob', amount: '1.000 HBD', memo: 'm', sinceMs: T0 - HOUR })).map((t) => t.trx_id)).toEqual(['a', 'b']);
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(await find({ to: 'carol', amount: '1.000 HBD', memo: 'm', sinceMs: T0 - HOUR })).toEqual([]);
+
+    const failing = jest.fn(async () => { throw new Error('nodes down'); });
+    const broken = hive.sentTransferFinder('payer', { read: failing });
+    await expect(broken({ to: 'bob', amount: '1.000 HBD', memo: 'm', sinceMs: T0 })).rejects.toThrow('nodes down');
+    await expect(broken({ to: 'bob', amount: '1.000 HBD', memo: 'm', sinceMs: T0 })).rejects.toThrow('nodes down');
+    expect(failing).toHaveBeenCalledTimes(1);
+  });
+
+  test('assetString', () => {
+    expect(hive.assetString('1.000 HBD')).toBe('1.000 HBD');
+    expect(hive.assetString('12.5 HIVE')).toBe('12.500 HIVE');
+    expect(hive.assetString({ amount: '1', precision: 3, nai: '@@000000013' })).toBe('0.001 HBD');
+    expect(hive.assetString({ amount: '1', precision: 6, nai: '@@000000037' })).toBeNull();
+    expect(hive.assetString('lots')).toBeNull();
+  });
+});
+
 describe('hiveReputationToScore', () => {
   test.each([
     ['0', 25],

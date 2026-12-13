@@ -6,7 +6,11 @@
 process.env.SHARE_BOUNTIES_ENABLED = 'true';
 process.env.SHARE_BOUNTY_ACCOUNT = 'threespeakfund';
 
-jest.mock('../utils/hive', () => ({ transfersSince: jest.fn(async () => []), hiveRpcBatch: jest.fn(), historySince: jest.fn() }));
+jest.mock('../utils/hive', () => ({
+  transfersSince: jest.fn(async () => []), hiveRpcBatch: jest.fn(), historySince: jest.fn(),
+  // The real finder; each test hands payPending its chain as deps.sentTransfersSince.
+  sentTransferFinder: jest.requireActual('../utils/hive').sentTransferFinder,
+}));
 jest.mock('../utils/hiddenCreators', () => ({ isHiddenSync: jest.fn(() => false), hiddenListSync: jest.fn(() => []) }));
 jest.mock('../utils/rewardRefusal', () => ({ creatorRewardBlocked: jest.fn(async () => false), contentDeclinesRewards: jest.fn(async () => false) }));
 jest.mock('../utils/webPush', () => ({ sendToUser: jest.fn(async () => ({ sent: 1, gone: 0 })) }));
@@ -469,11 +473,68 @@ describe('paying', () => {
     await pendingRows();
     await db().collection(sb.PAYOUTS).insertOne({ _id: 'c', to: 'x', amount: 1, symbol: 'HBD', status: 'sending', sendStartedAt: new Date(Date.now() - 3600000) });
     const client = { broadcast: { sendOperations: jest.fn(async () => { throw new Error('rpc down'); }) } };
-    for (let i = 0; i < 3; i += 1) await sb.payPending(db(), { client, key: 'k' });
+    for (let i = 0; i < 3; i += 1) await sb.payPending(db(), { client, key: 'k', sentTransfersSince: async () => [] });
     const rows = await db().collection(sb.PAYOUTS).find({}).sort({ _id: 1 }).toArray();
     expect(rows.map((r) => [r._id, r.status, r.attempts])).toEqual([['a', 'review', 3], ['b', 'review', 3], ['c', 'review', undefined]]);
     expect(rows[0].lastError).toBe('rpc down');
     expect(rows[2].lastError).toMatch(/interrupted/);
+  });
+
+  /** A client whose transfers reach the chain; `garbled(op)` ones still answer with an error. */
+  function chainClient(garbled = () => false) {
+    const chain = [];
+    let n = 0;
+    const client = {
+      broadcast: {
+        sendOperations: jest.fn(async (ops) => {
+          const op = ops[0][1];
+          n += 1;
+          chain.push({ trx_id: `chain-${n}`, at: Date.now(), to: op.to, amount: op.amount, memo: op.memo });
+          if (garbled(op)) throw new Error('Unable to parse endpoint data');
+          return { id: `chain-${n}` };
+        }),
+      },
+    };
+    const reads = [];
+    const sentTransfersSince = async (account, sinceMs) => { reads.push({ account, sinceMs }); return chain.filter((t) => t.at >= sinceMs); };
+    return { client, chain, reads, sentTransfersSince };
+  }
+
+  it('a transfer that landed although the node answered an error is found on chain, not sent twice', async () => {
+    await pendingRows();
+    const c = chainClient((op) => op.to === 'bob');
+    expect(await sb.payPending(db(), { client: c.client, key: 'k', sentTransfersSince: c.sentTransfersSince })).toEqual({ sent: 1, dryRun: false });
+    const bob = await db().collection(sb.PAYOUTS).findOne({ _id: 'a' });
+    expect(bob).toMatchObject({ status: 'pending', attempts: 1, lastError: 'Unable to parse endpoint data' });
+    expect(bob.firstSendAt).toBeInstanceOf(Date);
+    expect(await db().collection(sb.PAYOUTS).findOne({ _id: 'b' })).toMatchObject({ status: 'paid', trxId: 'chain-2' });
+
+    expect(await sb.payPending(db(), { client: c.client, key: 'k', sentTransfersSince: c.sentTransfersSince })).toEqual({ sent: 1, dryRun: false });
+    expect(c.client.broadcast.sendOperations).toHaveBeenCalledTimes(2);
+    expect(await db().collection(sb.PAYOUTS).findOne({ _id: 'a' })).toMatchObject({ status: 'paid', trxId: 'chain-1', attempts: 2 });
+    expect(c.reads).toEqual([{ account: 'threespeakfund', sinceMs: bob.firstSendAt.getTime() - 60000 }]);
+  });
+
+  it('a same-looking transfer another row owns is not taken; a row that did not land is sent again', async () => {
+    const at = new Date();
+    await db().collection(sb.PAYOUTS).insertMany([
+      { _id: 'one', kind: 'reward', to: 'bob', amount: 0.005, symbol: 'HBD', memo: 'same', status: 'paid', trxId: 'chain-old', attempts: 1, createdAt: at },
+      { _id: 'two', kind: 'reward', to: 'bob', amount: 0.005, symbol: 'HBD', memo: 'same', status: 'pending', attempts: 1, lastError: 'timeout', firstSendAt: at, createdAt: at },
+    ]);
+    const c = chainClient();
+    c.chain.push({ trx_id: 'chain-old', at: at.getTime(), to: 'bob', amount: '0.005 HBD', memo: 'same' });
+    expect(await sb.payPending(db(), { client: c.client, key: 'k', sentTransfersSince: c.sentTransfersSince })).toEqual({ sent: 1, dryRun: false });
+    expect(c.client.broadcast.sendOperations).toHaveBeenCalledTimes(1);
+    expect(await db().collection(sb.PAYOUTS).findOne({ _id: 'two' })).toMatchObject({ status: 'paid', trxId: 'chain-1' });
+  });
+
+  it('when the chain cannot be read the row is held for the next run, nothing is sent, no attempt is counted', async () => {
+    await db().collection(sb.PAYOUTS).insertOne({ _id: 'x', kind: 'reward', to: 'bob', amount: 1, symbol: 'HBD', memo: 'm', status: 'pending', attempts: 1, lastError: 'timeout', sendStartedAt: new Date(), createdAt: new Date() });
+    const client = { broadcast: { sendOperations: jest.fn(async () => ({ id: 't' })) } };
+    const down = async () => { throw new Error('history of @threespeakfund unavailable'); };
+    expect(await sb.payPending(db(), { client, key: 'k', sentTransfersSince: down })).toEqual({ sent: 0, dryRun: false });
+    expect(client.broadcast.sendOperations).not.toHaveBeenCalled();
+    expect(await db().collection(sb.PAYOUTS).findOne({ _id: 'x' })).toMatchObject({ status: 'pending', attempts: 1, lastCheckError: expect.stringContaining('unavailable') });
   });
 
   it('runOnce does all three and survives each failing', async () => {

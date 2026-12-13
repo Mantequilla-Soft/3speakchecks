@@ -20,7 +20,8 @@ jest.mock('@hiveio/dhive', () => {
   }
   return { ...actual, Client };
 });
-jest.mock('../../utils/hive', () => ({ ...jest.requireActual('../../utils/hive'), hiveRpcBatch: jest.fn() }));
+// sentTransfersSince: the payout account's history for the check before a resend (nothing sent).
+jest.mock('../../utils/hive', () => ({ ...jest.requireActual('../../utils/hive'), hiveRpcBatch: jest.fn(), sentTransfersSince: jest.fn(async () => []) }));
 
 const mockSendOperations = jest.fn();
 const F = require('./_fixtures');

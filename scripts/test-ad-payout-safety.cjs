@@ -80,7 +80,8 @@ const midOf = (per) => new Date(per.start.getTime() + (per.end.getTime() - per.s
 
     // Retry with a client that works. The HBD leg must NOT go out a second time.
     const good = { broadcast: { sendOperations: async (ops) => { attempts.push(ops[0][1].amount); return { id: 'trx' }; } } };
-    await P.payPending(db, { client: good, key: 'stub' });
+    // The chain check before a resend sees nothing sent (no Hive read from this script).
+    await P.payPending(db, { client: good, key: 'stub', sentTransfersSince: async () => [] });
     const afterRetry = await pays.findOne({ account: `${MARK}-creator` });
     check('retry sends ONLY the missing leg', attempts.slice(2), ['200.000 HIVE']);
     check('  HBD sent exactly once overall', attempts.filter((a) => a.endsWith('HBD')).length, 1);
