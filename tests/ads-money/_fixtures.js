@@ -184,24 +184,56 @@ function contentChain(posts = {}, reputations = {}, hivemindLag = []) {
 /**
  * A broadcast client that records every transfer instead of sending it.
  * `failOn(op)` decides whether a given transfer throws, like a node rejecting it.
+ * `landsAnyway(op)`: a failing transfer that still reached the chain, like a node
+ * that broadcast it and then answered garbage. `landed` is what the chain got
+ * (see chainOf), each with its own trx id.
  */
-function recordingClient(failOn = () => false) {
+let landedSeq = 0;
+function recordingClient(failOn = () => false, { landsAnyway = () => false } = {}) {
   const sent = [];
   const attempts = [];
+  const landed = [];
   return {
     sent,
     attempts,
+    landed,
     broadcast: {
       sendOperations: async (ops, key) => {
         attempts.push({ ops, key });
         const op = ops[0][1];
-        if (failOn(op)) throw new Error('simulated node failure');
+        if (failOn(op)) {
+          if (!landsAnyway(op)) throw new Error('simulated node failure');
+          landedSeq += 1;
+          landed.push({ op, id: `trx-landed-${landedSeq}`, at: Date.now() });
+          throw new Error('Unable to parse endpoint data');
+        }
         sent.push(op);
+        landed.push({ op, id: `trx-${sent.length}`, at: Date.now() });
         return { id: `trx-${sent.length}` };
       },
     },
   };
 }
+
+/**
+ * The chain as utils/hive.sentTransfersSince reads it, for `deps.sentTransfersSince`:
+ * what the given clients landed, plus `extra` rows. `reads` lists every read.
+ */
+function chainOf(clients = [], extra = []) {
+  const reads = [];
+  const read = async (account, sinceMs) => {
+    reads.push({ account, sinceMs });
+    return [
+      ...clients.flatMap((c) => c.landed).map(({ op, id, at }) => ({ trx_id: id, block: 1, at, to: op.to, amount: op.amount, memo: op.memo, from: op.from })),
+      ...extra,
+    ].filter((t) => (t.from || account) === account && t.at >= sinceMs);
+  };
+  read.reads = reads;
+  return read;
+}
+
+/** A chain no node can read: every lookup throws. */
+const chainDown = () => { const read = async () => { read.calls += 1; throw new Error('history of @payout-source unavailable'); }; read.calls = 0; return read; };
 
 /** A deterministic, obviously-fake active key. It never signs anything real. */
 const testActiveKey = () => dhive.PrivateKey.fromSeed('checker-tests:payout-source').toString();
@@ -214,5 +246,5 @@ function transferEntry({ index = 1, trxId, from, to, amount, memo, timestamp = '
 module.exports = {
   NOW, DAY, PERIOD_AT, pinClock, r3, midOf, cols,
   campaign, seedCampaign, seedImpressions, seedWatches, seedListens, payoutsOf,
-  stubDeps, contentChain, recordingClient, testActiveKey, transferEntry,
+  stubDeps, contentChain, recordingClient, chainOf, chainDown, testActiveKey, transferEntry,
 };

@@ -117,7 +117,7 @@ describe('a payout that fails part way', () => {
     expect(await rowOf()).toMatchObject({ status: 'pending', sentLegs: ['HBD'], attempts: 1, lastError: 'simulated node failure' });
 
     const good = F.recordingClient();
-    await P.payPending(db(), { client: good, key: KEY });
+    await P.payPending(db(), { client: good, key: KEY, sentTransfersSince: F.chainOf([flaky, good]) });
     expect(amounts(good)).toEqual(['200.000 HIVE']);
     expect(await rowOf()).toMatchObject({ status: 'paid', sentLegs: ['HBD', 'HIVE'], attempts: 2 });
     expect((await rowOf()).lastError).toBeUndefined();
@@ -127,7 +127,7 @@ describe('a payout that fails part way', () => {
     await seed(pending());
     const broken = F.recordingClient(() => true);
     const runs = [];
-    for (let i = 0; i < 3; i += 1) runs.push(await P.payPending(db(), { client: broken, key: KEY }));
+    for (let i = 0; i < 3; i += 1) runs.push(await P.payPending(db(), { client: broken, key: KEY, sentTransfersSince: F.chainOf([broken]) }));
     // Back to pending twice; the parked third failure is not counted as retrying.
     expect(runs.map((r) => r.retrying)).toEqual([1, 1, 0]);
     expect(await rowOf()).toMatchObject({ status: 'review', attempts: 3 });
@@ -142,6 +142,142 @@ describe('a payout that fails part way', () => {
     const client = F.recordingClient((op) => op.to === 'unlucky');
     expect(await P.payPending(db(), { client, key: KEY })).toEqual({ sent: 1, retrying: 1, dryRun: false });
     expect([(await rowOf('unlucky')).status, (await rowOf('lucky')).status]).toEqual(['pending', 'paid']);
+  });
+});
+
+/* A node can broadcast a transfer and still answer with an error ("Unable to parse
+ * endpoint data"). Resending blindly then pays twice, so a leg (or refund) with a
+ * failed attempt behind it is looked up on chain first. */
+describe('a failed attempt that landed anyway', () => {
+  const MEMO = '3Speak ad revenue share (creator) - 2026-10-01';
+
+  test('the leg is found on chain, marked sent with its trx id, and not broadcast again', async () => {
+    await seed(pending());
+    const flaky = F.recordingClient(() => true, { landsAnyway: () => true });
+    expect(await P.payPending(db(), { client: flaky, key: KEY, sentTransfersSince: F.chainOf([flaky]) })).toEqual({ sent: 0, retrying: 1, dryRun: false });
+    expect(await rowOf()).toMatchObject({ status: 'pending', attempts: 1, lastError: 'Unable to parse endpoint data', legFirstSendAt: { HBD: F.NOW } });
+
+    const good = F.recordingClient();
+    const chain = F.chainOf([flaky, good]);
+    expect(await P.payPending(db(), { client: good, key: KEY, sentTransfersSince: chain })).toEqual({ sent: 1, retrying: 0, dryRun: false });
+    expect(good.attempts).toEqual([]);
+    expect(await rowOf()).toMatchObject({ status: 'paid', sentLegs: ['HBD'], legTrx: { HBD: flaky.landed[0].id }, attempts: 2 });
+    // Looked from a minute before the first attempt started.
+    expect(chain.reads).toEqual([{ account: 'payout-source', sinceMs: F.NOW.getTime() - 60000 }]);
+  });
+
+  test('per leg: the HIVE leg that landed with an error is found, nothing is sent twice', async () => {
+    await seed(pending({ hbd: 30, amounts: [{ symbol: 'HBD', amount: 10 }, { symbol: 'HIVE', amount: 200 }] }));
+    const flaky = F.recordingClient((op) => op.amount.endsWith('HIVE'), { landsAnyway: () => true });
+    await P.payPending(db(), { client: flaky, key: KEY, sentTransfersSince: F.chainOf([flaky]) });
+    expect(await rowOf()).toMatchObject({ status: 'pending', sentLegs: ['HBD'], legTrx: { HBD: 'trx-1' } });
+
+    const good = F.recordingClient();
+    await P.payPending(db(), { client: good, key: KEY, sentTransfersSince: F.chainOf([flaky, good]) });
+    expect(good.attempts).toEqual([]);
+    expect(await rowOf()).toMatchObject({ status: 'paid', sentLegs: ['HBD', 'HIVE'], legTrx: { HBD: 'trx-1', HIVE: flaky.landed[1].id } });
+    expect(flaky.landed.map((l) => l.op.amount)).toEqual(['10.000 HBD', '200.000 HIVE']);
+  });
+
+  test('a transfer that did not land is sent again; a match from before the attempt window is not taken for it', async () => {
+    await seed(pending({ status: 'pending', lastError: 'timeout', attempts: 1, legFirstSendAt: { HBD: new Date(F.NOW.getTime() - 10 * 60000) } }));
+    const old = { trx_id: 'older', at: F.NOW.getTime() - 2 * 3600000, to: 'creatorx', amount: '10.000 HBD', memo: MEMO };
+    const good = F.recordingClient();
+    await P.payPending(db(), { client: good, key: KEY, sentTransfersSince: F.chainOf([], [old]) });
+    expect(amounts(good)).toEqual(['10.000 HBD']);
+    // The first attempt's time is kept for later checks.
+    expect(await rowOf()).toMatchObject({ status: 'paid', legFirstSendAt: { HBD: new Date(F.NOW.getTime() - 10 * 60000) } });
+  });
+
+  test('only a transfer to the same account with the same amount and memo counts', async () => {
+    await seed(pending({ lastError: 'timeout', attempts: 1, legFirstSendAt: { HBD: F.NOW } }));
+    const near = (over) => ({ trx_id: 'x', at: F.NOW.getTime(), to: 'creatorx', amount: '10.000 HBD', memo: MEMO, ...over });
+    const good = F.recordingClient();
+    await P.payPending(db(), {
+      client: good, key: KEY,
+      sentTransfersSince: F.chainOf([], [near({ to: 'someoneelse' }), near({ amount: '10.001 HBD' }), near({ amount: '10.000 HIVE' }), near({ memo: `${MEMO}!` })]),
+    });
+    expect(amounts(good)).toEqual(['10.000 HBD']);
+  });
+
+  test('a row that failed before attempts were timed per leg is checked from its last claim', async () => {
+    const claimedAt = new Date(F.NOW.getTime() - 3600000);
+    await seed(pending({ lastError: 'Unable to parse endpoint data', attempts: 1, sendStartedAt: claimedAt }));
+    const landed = { trx_id: 'legacy-trx', at: claimedAt.getTime() + 2000, to: 'creatorx', amount: '10.000 HBD', memo: MEMO };
+    const good = F.recordingClient();
+    const chain = F.chainOf([], [landed]);
+    await P.payPending(db(), { client: good, key: KEY, sentTransfersSince: chain });
+    expect(good.attempts).toEqual([]);
+    expect(await rowOf()).toMatchObject({ status: 'paid', legTrx: { HBD: 'legacy-trx' } });
+    expect(chain.reads[0].sinceMs).toBe(claimedAt.getTime() - 60000);
+  });
+
+  test('when the chain cannot be read nothing is sent, the row waits, and the attempt is not counted', async () => {
+    await seed(pending({ lastError: 'timeout', attempts: 1, legFirstSendAt: { HBD: F.NOW } }), pending({ account: 'second', lastError: 'timeout', attempts: 2, legFirstSendAt: { HBD: F.NOW } }));
+    const good = F.recordingClient();
+    const down = F.chainDown();
+    expect(await P.payPending(db(), { client: good, key: KEY, sentTransfersSince: down })).toEqual({ sent: 0, retrying: 2, dryRun: false });
+    expect(good.attempts).toEqual([]);
+    expect(await rowOf()).toMatchObject({ status: 'pending', attempts: 1, lastError: 'timeout', lastCheckError: expect.stringContaining('unavailable') });
+    expect(await rowOf('second')).toMatchObject({ status: 'pending', attempts: 2 });
+    // One failed read per run, not one per row.
+    expect(down.calls).toBe(1);
+
+    await P.payPending(db(), { client: good, key: KEY, sentTransfersSince: F.chainOf() });
+    expect(amounts(good)).toEqual(['10.000 HBD', '10.000 HBD']);
+    expect(await rowOf()).toMatchObject({ status: 'paid', attempts: 2 });
+    expect((await rowOf()).lastCheckError).toBeUndefined();
+  });
+
+  test('a row with no failed attempt behind it never reads the chain; one read serves the whole run', async () => {
+    await seed(pending({ account: 'fresh' }), pending({ account: 'a', lastError: 'x', legFirstSendAt: { HBD: F.NOW } }), pending({ account: 'b', lastError: 'x', legFirstSendAt: { HBD: F.NOW } }));
+    const chain = F.chainOf();
+    await P.payPending(db(), { client: F.recordingClient(), key: KEY, sentTransfersSince: chain });
+    expect(chain.reads).toHaveLength(1);
+    const fresh = F.chainOf();
+    await F.cols(db()).payouts.insertOne(pending({ account: 'fresh2' }));
+    await P.payPending(db(), { client: F.recordingClient(), key: KEY, sentTransfersSince: fresh });
+    expect(fresh.reads).toEqual([]);
+  });
+});
+
+describe('a refund that failed', () => {
+  const refused = (over = {}) => ({
+    trx_id: 'stray-1', status: 'refused', refundStatus: 'pending', from: 'stranger', amount: '5.000 HBD', expectedFrom: 'adv', ...over,
+  });
+  const paymentOf = (trx = 'stray-1') => F.cols(db()).payments.findOne({ trx_id: trx });
+  const MEMO = '3Speak ads: returned - please pay from @adv';
+
+  test('landed anyway: found on chain and recorded, not returned twice', async () => {
+    await F.cols(db()).payments.insertOne(refused());
+    const flaky = F.recordingClient(() => true, { landsAnyway: () => true });
+    expect(await P.refundRefusedPayments(db(), { client: flaky, key: KEY, sentTransfersSince: F.chainOf([flaky]) })).toEqual({ refunded: 0, dryRun: false });
+    expect(await paymentOf()).toMatchObject({ refundStatus: 'pending', refundAttempts: 1, refundFirstSendAt: F.NOW });
+
+    const good = F.recordingClient();
+    expect(await P.refundRefusedPayments(db(), { client: good, key: KEY, sentTransfersSince: F.chainOf([flaky, good]) })).toEqual({ refunded: 1, dryRun: false });
+    expect(good.attempts).toEqual([]);
+    expect(await paymentOf()).toMatchObject({ refundStatus: 'returned', returnedTrxId: flaky.landed[0].id, returnedBy: 'auto', refundAttempts: 2 });
+  });
+
+  test('a matching transfer another refund already owns is not this one', async () => {
+    await F.cols(db()).payments.insertMany([
+      refused({ trx_id: 'first', refundStatus: 'returned', returnedTrxId: 'owned-trx' }),
+      refused({ trx_id: 'second', lastError: 'timeout', refundAttempts: 1, refundFirstSendAt: F.NOW }),
+    ]);
+    const owned = { trx_id: 'owned-trx', at: F.NOW.getTime(), to: 'stranger', amount: '5.000 HBD', memo: MEMO };
+    const good = F.recordingClient();
+    await P.refundRefusedPayments(db(), { client: good, key: KEY, sentTransfersSince: F.chainOf([], [owned]) });
+    expect(good.sent).toEqual([{ from: 'payout-source', to: 'stranger', amount: '5.000 HBD', memo: MEMO }]);
+    expect(await paymentOf('second')).toMatchObject({ refundStatus: 'returned', returnedTrxId: 'trx-1' });
+  });
+
+  test('when the chain cannot be read the refund is held for the next run, not counted as an attempt', async () => {
+    await F.cols(db()).payments.insertOne(refused({ lastError: 'timeout', refundAttempts: 1, refundFirstSendAt: F.NOW }));
+    const good = F.recordingClient();
+    expect(await P.refundRefusedPayments(db(), { client: good, key: KEY, sentTransfersSince: F.chainDown() })).toEqual({ refunded: 0, dryRun: false });
+    expect(good.attempts).toEqual([]);
+    expect(await paymentOf()).toMatchObject({ refundStatus: 'pending', refundAttempts: 1, lastCheckError: expect.stringContaining('unavailable') });
   });
 });
 
@@ -216,7 +352,7 @@ describe('the quick retry after a run with failures', () => {
     const t = timers();
     jest.spyOn(console, 'log').mockImplementation(() => {});
     const good = F.recordingClient();
-    P.scheduleQuickRetry(first, { delayMin: 15, setTimeout: t.setTimeout, payPending: (d) => P.payPending(d, { client: good, key: KEY }), db: db() });
+    P.scheduleQuickRetry(first, { delayMin: 15, setTimeout: t.setTimeout, payPending: (d) => P.payPending(d, { client: good, key: KEY, sentTransfersSince: F.chainOf([flaky, good]) }), db: db() });
     await t.queued[0].fn();
     expect(good.attempts.map((a) => a.ops[0][1].to)).toEqual(['unlucky']);
     expect(await rowOf('unlucky')).toMatchObject({ status: 'paid', attempts: 2 });

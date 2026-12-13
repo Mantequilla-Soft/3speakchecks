@@ -47,7 +47,7 @@ const {
 const { STATES } = require('../utils/adModel');
 // The chain is the authority on which community a post was published to — see
 // resolveCommunities() for why a Mongo read alone was not enough.
-const { hiveRpcBatch } = require('../utils/hive');
+const { hiveRpcBatch, sentTransferFinder, sentTransfersSince } = require('../utils/hive');
 const { isNoSuchPost } = require('../utils/adVideoExists');
 
 const ACTIVE_KEY = (process.env.AD_PAYOUT_ACTIVE_KEY || '').trim();
@@ -63,6 +63,9 @@ let hiveClient = null;
 // Retry a transient RPC failure this many times, then stop and let a person check the
 // chain rather than keep firing transfers at it. Used by both broadcast paths.
 const PAYOUT_MAX_ATTEMPTS = 3;
+// Before resending after a failed attempt, the chain is searched from this long
+// before that attempt started (clock skew between this box and the block time).
+const CHAIN_CHECK_SLACK_MS = 60 * 1000;
 
 function getClient() {
   if (hiveClient) return hiveClient;
@@ -1310,6 +1313,9 @@ async function payPending(db, deps = {}) {
   }
 
   const key = deps.key || PrivateKey.fromString(ACTIVE_KEY);
+  // What the payout account already sent, read once per run and only for rows
+  // with a failed attempt behind them. `deps.sentTransfersSince` is the tests' chain.
+  const findSent = sentTransferFinder(SOURCE_ACCOUNT, { read: deps.sentTransfersSince || sentTransfersSince });
   let sent = 0;
   let retrying = 0; // failed this pass, back to pending (not parked): see scheduleQuickRetry
   for (const p of pending) {
@@ -1345,22 +1351,55 @@ async function payPending(db, deps = {}) {
     if (!claimed || claimed.status !== 'sending') continue; // another run has it
 
     const already = new Set(claimed.sentLegs || []);
+    // A row that failed before legFirstSendAt existed: its legs may have landed
+    // any time since that attempt was claimed.
+    const legacyStart = !claimed.legFirstSendAt && p.lastError ? p.sendStartedAt : null;
     let failure = null;
+    let unchecked = null;
     for (const leg of sendable) {
       const symbol = String(leg.symbol || '').toUpperCase();
       if (already.has(symbol)) continue; // landed on an earlier attempt
       const amt = Math.round((Number(leg.amount) || 0) * 1000) / 1000;
+      const amount = `${fmt3(amt)} ${symbol}`;
+      const memo = payoutMemo(p);
+      /* 🚨 An earlier attempt at this leg failed. A node can broadcast a transfer and
+       * still answer with an error ("Unable to parse endpoint data"), so look on chain
+       * before sending it again. If the chain cannot be read, nothing is sent: the row
+       * waits for the next run. */
+      const earlier = (claimed.legFirstSendAt && claimed.legFirstSendAt[symbol]) || legacyStart;
+      if (earlier) {
+        let landed;
+        try {
+          [landed] = await findSent({ to: p.account, amount, memo, sinceMs: new Date(earlier).getTime() - CHAIN_CHECK_SLACK_MS });
+        } catch (err) {
+          unchecked = String(err && err.message).slice(0, 300);
+          break;
+        }
+        if (landed) {
+          await payouts.updateOne({ _id: p._id }, {
+            $addToSet: { sentLegs: symbol }, $set: { [`legTrx.${symbol}`]: landed.trx_id, updatedAt: new Date() },
+          });
+          already.add(symbol);
+          console.log(`[adPayout] ${amount} to @${p.account} landed on an earlier attempt (trx ${landed.trx_id}), not sent again`);
+          continue;
+        }
+      }
+      // When this leg was first tried, written BEFORE the broadcast (kept on retries).
+      await payouts.updateOne({ _id: p._id }, { $min: { [`legFirstSendAt.${symbol}`]: new Date() } });
       try {
-        await client.broadcast.sendOperations([['transfer', {
+        const result = await client.broadcast.sendOperations([['transfer', {
           from: SOURCE_ACCOUNT,
           to: p.account,
-          amount: `${fmt3(amt)} ${symbol}`,
-          memo: payoutMemo(p),
+          amount,
+          memo,
         }]], key);
         // Recorded immediately, before the next leg can fail. A crash between the
         // broadcast and this write is the one irreducible risk — Hive transfers carry
         // no idempotency key — and it is bounded to a single leg.
-        await payouts.updateOne({ _id: p._id }, { $addToSet: { sentLegs: symbol }, $set: { updatedAt: new Date() } });
+        await payouts.updateOne({ _id: p._id }, {
+          $addToSet: { sentLegs: symbol },
+          $set: { ...(result && result.id ? { [`legTrx.${symbol}`]: result.id } : {}), updatedAt: new Date() },
+        });
         already.add(symbol);
       } catch (err) {
         failure = String(err && err.message).slice(0, 300);
@@ -1368,8 +1407,18 @@ async function payPending(db, deps = {}) {
       }
     }
 
+    if (unchecked) {
+      // Not an attempt: nothing was broadcast. Back to pending for the next run.
+      await payouts.updateOne({ _id: p._id }, {
+        $set: { status: 'pending', lastTriedAt: new Date(), lastCheckError: unchecked }, $inc: { attempts: -1 },
+      });
+      console.error(`[adPayout] transfer to @${p.account} held: could not check the chain for an earlier attempt (${unchecked}), next run`);
+      retrying += 1;
+      continue;
+    }
+
     if (!failure) {
-      await payouts.updateOne({ _id: p._id }, { $set: { status: 'paid', paidAt: new Date() }, $unset: { lastError: '' } });
+      await payouts.updateOne({ _id: p._id }, { $set: { status: 'paid', paidAt: new Date() }, $unset: { lastError: '', lastCheckError: '' } });
       sent += 1;
       continue;
     }
@@ -1633,17 +1682,20 @@ async function releaseStaleCredit(db) {
 
 const REFUND_MAX_ATTEMPTS = 3;
 
-async function refundRefusedPayments(db) {
+async function refundRefusedPayments(db, deps = {}) {
   const payments = db.collection(AD_PAYMENTS_COLLECTION);
   const owed = await payments.find({ status: 'refused', refundStatus: 'pending' }).limit(50).toArray();
   if (!owed.length) return { refunded: 0, dryRun: !ACTIVE_KEY };
 
-  if (!ACTIVE_KEY) {
+  // `deps.client` / `deps.key` / `deps.sentTransfersSince`: the tests' seams, as in payPending.
+  if (!ACTIVE_KEY && !deps.client) {
     console.log(`[adPayout] DRY RUN — ${owed.length} refused payment(s) would be returned from @${SOURCE_ACCOUNT}`);
     return { refunded: 0, dryRun: true };
   }
 
-  const key = PrivateKey.fromString(ACTIVE_KEY);
+  const client = deps.client || getClient();
+  const key = deps.key || PrivateKey.fromString(ACTIVE_KEY);
+  const findSent = sentTransferFinder(SOURCE_ACCOUNT, { read: deps.sentTransfersSince || sentTransfersSince });
   let refunded = 0;
   for (const p of owed) {
     // Return exactly what arrived, in the asset it arrived as. Reformatting from the
@@ -1671,22 +1723,50 @@ async function refundRefusedPayments(db) {
     const claimed = claim && (claim.value || claim);
     if (!claimed || claimed.refundStatus !== 'sending') continue;
 
+    const transfer = {
+      from: SOURCE_ACCOUNT,
+      to,
+      amount: `${fmt3(amount)} ${symbol}`,
+      memo: `3Speak ads: returned - please pay from @${p.expectedFrom || 'the account the campaign is booked under'}`,
+    };
+    const returned = (trxId) => payments.updateOne({ _id: p._id }, {
+      $set: { refundStatus: 'returned', returnedTrxId: trxId || null, returnedBy: 'auto', returnedAt: new Date() },
+      $unset: { lastError: '', lastCheckError: '' },
+    });
+
+    /* 🚨 An earlier attempt failed, and may have landed anyway (a node can broadcast
+     * and still answer with an error). Look on chain first; a transfer another refund
+     * already owns (same sender, amount and memo) is not this one. If the chain cannot
+     * be read, nothing is sent: the row waits for the next run. */
+    const earlier = claimed.refundFirstSendAt || (p.lastError ? p.sendStartedAt : null);
+    if (earlier) {
+      let landed = null;
+      try {
+        const candidates = await findSent({ ...transfer, sinceMs: new Date(earlier).getTime() - CHAIN_CHECK_SLACK_MS });
+        for (const t of candidates) {
+          if (!(await payments.countDocuments({ returnedTrxId: t.trx_id, _id: { $ne: p._id } }, { limit: 1 }))) { landed = t; break; }
+        }
+      } catch (err) {
+        const msg = String(err && err.message).slice(0, 300);
+        await payments.updateOne({ _id: p._id }, {
+          $set: { refundStatus: 'pending', lastTriedAt: new Date(), lastCheckError: msg }, $inc: { refundAttempts: -1 },
+        });
+        console.error(`[adPayout] refund to @${to} held: could not check the chain for an earlier attempt (${msg}), next run`);
+        continue;
+      }
+      if (landed) {
+        await returned(landed.trx_id);
+        refunded += 1;
+        console.log(`[adPayout] refund of ${transfer.amount} to @${to} landed on an earlier attempt (trx ${landed.trx_id}), not sent again`);
+        continue;
+      }
+    }
+
+    // When the refund was first tried, written BEFORE the broadcast (kept on retries).
+    await payments.updateOne({ _id: p._id }, { $min: { refundFirstSendAt: new Date() } });
     try {
-      const result = await getClient().broadcast.sendOperations([['transfer', {
-        from: SOURCE_ACCOUNT,
-        to,
-        amount: `${fmt3(amount)} ${symbol}`,
-        memo: `3Speak ads: returned - please pay from @${p.expectedFrom || 'the account the campaign is booked under'}`,
-      }]], key);
-      await payments.updateOne({ _id: p._id }, {
-        $set: {
-          refundStatus: 'returned',
-          returnedTrxId: result && result.id ? result.id : null,
-          returnedBy: 'auto',
-          returnedAt: new Date(),
-        },
-        $unset: { lastError: '' },
-      });
+      const result = await client.broadcast.sendOperations([['transfer', transfer]], key);
+      await returned(result && result.id);
       refunded += 1;
       console.log(`[adPayout] returned ${fmt3(amount)} ${symbol} to @${to} (refused payment ${p.trx_id})`);
     } catch (err) {

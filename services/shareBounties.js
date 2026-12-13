@@ -57,7 +57,7 @@
  */
 const { Client, PrivateKey } = require('@hiveio/dhive');
 const { getDb } = require('../utils/db');
-const { transfersSince } = require('../utils/hive');
+const { transfersSince, sentTransferFinder, sentTransfersSince } = require('../utils/hive');
 const { HIVE_RPC_ENDPOINTS, AD_PAYMENT_ACCOUNT } = require('../utils/config');
 const { isCrawlerUa } = require('../utils/crawlerUa');
 const { isHiddenSync } = require('../utils/hiddenCreators');
@@ -100,6 +100,9 @@ const FIRST_SCAN_MS = 3 * DAY_MS;
 // is for a person to check, never for a retry to guess.
 const STALE_SENDING_MS = 30 * 60 * 1000;
 const PAYOUT_MAX_ATTEMPTS = 3;
+// Before resending after a failed attempt, the chain is searched from this long
+// before that attempt started (clock skew between this box and the block time).
+const CHAIN_CHECK_SLACK_MS = 60 * 1000;
 
 const MEMO_RE = /^share-bounty\s+@?([a-z0-9][a-z0-9.-]{1,15})\/([a-z0-9][a-z0-9-]{0,254})\s*$/i;
 const NAME_RE = /^[a-z][a-z0-9.-]{2,15}$/;
@@ -583,6 +586,9 @@ async function payPending(db = getDb(), deps = {}) {
   }
   const client = deps.client || getClient();
   const key = deps.key || PrivateKey.fromString(ACTIVE_KEY);
+  // What the bounty account already sent, read once per run and only for rows with
+  // a failed attempt behind them. `deps.sentTransfersSince` is the tests' chain.
+  const findSent = sentTransferFinder(CONFIG.account, { read: deps.sentTransfersSince || sentTransfersSince });
   let sent = 0;
   for (const p of pending) {
     const claim = await payouts.findOneAndUpdate(
@@ -592,11 +598,46 @@ async function payPending(db = getDb(), deps = {}) {
     );
     const row = claim && (claim.value !== undefined ? claim.value : claim);
     if (!row || row.status !== 'sending') continue;
+    const amount = `${fmt3(row.amount)} ${row.symbol}`;
+    const paid = (trxId) => payouts.updateOne({ _id: row._id }, {
+      $set: { status: 'paid', paidAt: new Date(), ...(trxId ? { trxId } : {}) }, $unset: { lastError: '', lastCheckError: '' },
+    });
+
+    /* 🚨 An earlier attempt failed, and may have landed anyway (a node can broadcast
+     * and still answer with an error). Look on chain first; a transfer another row
+     * already owns (same recipient, amount and memo) is not this one. If the chain
+     * cannot be read, nothing is sent: the row waits for the next run. */
+    const earlier = row.firstSendAt || (p.lastError ? p.sendStartedAt : null);
+    if (earlier) {
+      let landed = null;
+      try {
+        const candidates = await findSent({ to: row.to, amount, memo: row.memo, sinceMs: new Date(earlier).getTime() - CHAIN_CHECK_SLACK_MS });
+        for (const t of candidates) {
+          if (!(await payouts.countDocuments({ trxId: t.trx_id, _id: { $ne: row._id } }, { limit: 1 }))) { landed = t; break; }
+        }
+      } catch (err) {
+        const msg = String(err && err.message).slice(0, 300);
+        await payouts.updateOne({ _id: row._id }, {
+          $set: { status: 'pending', lastTriedAt: new Date(), lastCheckError: msg }, $inc: { attempts: -1 },
+        });
+        console.error(`[share-bounty] transfer to @${row.to} held: could not check the chain for an earlier attempt (${msg}), next run`);
+        continue;
+      }
+      if (landed) {
+        await paid(landed.trx_id);
+        sent += 1;
+        console.log(`[share-bounty] ${amount} to @${row.to} landed on an earlier attempt (trx ${landed.trx_id}), not sent again`);
+        continue;
+      }
+    }
+
+    // When this row was first tried, written BEFORE the broadcast (kept on retries).
+    await payouts.updateOne({ _id: row._id }, { $min: { firstSendAt: new Date() } });
     try {
-      await client.broadcast.sendOperations([['transfer', {
-        from: CONFIG.account, to: row.to, amount: `${fmt3(row.amount)} ${row.symbol}`, memo: row.memo,
+      const result = await client.broadcast.sendOperations([['transfer', {
+        from: CONFIG.account, to: row.to, amount, memo: row.memo,
       }]], key);
-      await payouts.updateOne({ _id: row._id }, { $set: { status: 'paid', paidAt: new Date() }, $unset: { lastError: '' } });
+      await paid(result && result.id);
       sent += 1;
     } catch (err) {
       const park = (row.attempts || 1) >= PAYOUT_MAX_ATTEMPTS;

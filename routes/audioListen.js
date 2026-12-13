@@ -25,7 +25,9 @@
  * - Only CONTIGUOUS forward playback counts: a beat whose position moved forward by
  *   no more than the elapsed time x the beat's playback rate plus a third (skip
  *   silence jumps over pauses on top of the rate), between 2.5x and 4x, plus 10 %
- *   for beat timing. A seek or
+ *   for beat timing, and never less than 12 s for a beat that comes at least half
+ *   a beat interval after the last one (a beat right after another gets only what
+ *   its own elapsed time allows). A seek or
  *   a rewind credits nothing. Credit stays wall-clock time either way, so a fast
  *   listener is credited for the time they spent, not for the audio they got.
  * - listenedSeconds = wall-clock time spent listening; contentSeconds = audio
@@ -46,6 +48,9 @@
  *   /api/podcasts/signature action 'listen', valid a day), never a warm-up handle;
  * - only while they agreed to listening (ad_viewer_prefs.listenEnabled, re-read);
  * - from AD_LISTENER_MIN_PCT heard, not on your own track, not in private mode;
+ * - credited in wall-clock listening (listenedSeconds), never more than the audio
+ *   actually heard (contentSeconds), so neither a fast rate nor playhead jumps add
+ *   time;
  * - at most AD_LISTENER_MAX_SECONDS per item and AD_LISTENER_DAILY_MAX_SECONDS per
  *   listener per UTC day; one row per (listener, kind, id), only ever raised ($max).
  * Recording is not paying: services/adPayouts.js pays from these rows only when the
@@ -93,6 +98,10 @@ const MIN_CONTIGUOUS_RATE = 2.5;
 const MAX_CONTIGUOUS_RATE = 4;
 const RATE_SLACK = 4 / 3;
 const BEAT_JITTER = 1.1;
+// The least a counted beat may advance, for a beat that comes about when expected:
+// only from half a beat interval after the last one.
+const CONTIGUOUS_FLOOR_SEC = 12;
+const FLOOR_MIN_GAP_MS = (BEAT_SECONDS * 1000) / 2;
 const MAX_DURATION_SEC = 6 * 3600; // longer "episodes" exist (live recordings); beyond this nothing is measured
 const DURATION_DISAGREEMENT_RATIO = 0.5;
 // Per-process: sessions live for a few track-lengths, losing them on a restart is fine.
@@ -185,7 +194,8 @@ function applyBeat(s, { now, position, rate, hidden }) {
   const r = Number(rate);
   const rateOk = Number.isFinite(r) && r > 0 && r <= 4;
   const pace = Math.min(MAX_CONTIGUOUS_RATE, Math.max(MIN_CONTIGUOUS_RATE, rateOk ? r * RATE_SLACK : 0)) * BEAT_JITTER;
-  const contiguousMax = Math.max((credit / 1000) * pace, 12);
+  const floor = gap >= FLOOR_MIN_GAP_MS ? CONTIGUOUS_FLOOR_SEC : 0;
+  const contiguousMax = Math.max((credit / 1000) * pace, floor);
   const covered = new Set(Array.isArray(s.coveredBuckets) ? s.coveredBuckets : []);
   const incs = {};
   let { accumulatedMs = 0, contentMs = 0, hiddenContentMs = 0 } = s;
@@ -269,7 +279,9 @@ async function recordListenerReward(db, s, stats, now = new Date()) {
       { $match: { listener: s.listener, day, $nor: [{ kind: s.kind, id: s.id }] } },
       { $group: { _id: null, t: { $sum: '$seconds' } } },
     ]).toArray();
-    const seconds = creditSeconds(stats.contentSeconds, others[0] ? others[0].t : 0);
+    // Wall-clock time, and never more than the audio actually heard.
+    const heard = Math.min(Number(stats.contentSeconds) || 0, Number(stats.listenedSeconds) || 0);
+    const seconds = creditSeconds(heard, others[0] ? others[0].t : 0);
     if (seconds <= 0) return;
     await ledger.updateOne(
       { listener: s.listener, kind: s.kind, id: s.id },

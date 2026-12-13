@@ -111,8 +111,12 @@ async function transfersSince(account, sinceMs, opts = {}) {
 /**
  * transfersSince() for any operation type: `filterLow` is the low word of the
  * account history operation filter, 1 << op id (custom_json = 1 << 18).
+ *
+ * `strict`: a page no node could answer, or a walk that hits `maxPages` before
+ * the cutoff, THROWS instead of returning what it has. For a caller that must
+ * tell "nothing there" from "could not look" (sentTransfersSince).
  */
-async function historySince(account, sinceMs, filterLow, { maxPages = 25, pageSize = 1000 } = {}) {
+async function historySince(account, sinceMs, filterLow, { maxPages = 25, pageSize = 1000, strict = false } = {}) {
     const out = [];
     let start = -1;
     for (let page = 0; page < maxPages; page += 1) {
@@ -122,8 +126,11 @@ async function historySince(account, sinceMs, filterLow, { maxPages = 25, pageSi
             params: [account, start, pageSize, filterLow, 0],
             id: 1,
         }]);
+        if (strict && !Array.isArray(hist?.result)) {
+            throw new Error(`history of @${account} unavailable${hist?.error ? `: ${String(hist.error.message || '').slice(0, 120)}` : ''}`);
+        }
         const entries = Array.isArray(hist?.result) ? hist.result : [];
-        if (!entries.length) break;
+        if (!entries.length) return out;
         out.push(...entries);
 
         // Entries come back ascending by index, so the FIRST is the oldest of the page.
@@ -133,11 +140,78 @@ async function historySince(account, sinceMs, filterLow, { maxPages = 25, pageSi
          * "2026-09-16T17:30:18" as local time. On a UTC box that happens to agree;
          * anywhere else it silently shifts the cutoff by the offset. */
         const oldestMs = rawTs ? Date.parse(`${rawTs}Z`) : NaN;
-        if (Number.isFinite(oldestMs) && oldestMs <= sinceMs) break;
-        if (!Number.isFinite(lowestIndex) || lowestIndex <= 0) break;
+        if (Number.isFinite(oldestMs) && oldestMs <= sinceMs) return out;
+        if (!Number.isFinite(lowestIndex) || lowestIndex <= 0) return out;
         start = lowestIndex - 1;
     }
+    if (strict) throw new Error(`history of @${account} not read back to the cutoff in ${maxPages} pages`);
     return out;
+}
+
+// Asset ids of the NAI form some nodes answer with instead of "1.000 HBD".
+const NAI_SYMBOL = { '@@000000013': 'HBD', '@@000000021': 'HIVE' };
+
+/** "1.000 HBD" for a transfer amount ("1.000 HBD" or an NAI object), or null. */
+function assetString(a) {
+    if (a && typeof a === 'object') {
+        const symbol = NAI_SYMBOL[a.nai];
+        const n = Number(a.amount) / 10 ** (Number(a.precision) || 0);
+        return symbol && Number.isFinite(n) ? `${n.toFixed(3)} ${symbol}` : null;
+    }
+    const m = /^\s*(\d+(?:\.\d+)?)\s+([A-Z]+)\s*$/.exec(String(a || ''));
+    return m ? `${Number(m[1]).toFixed(3)} ${m[2]}` : null;
+}
+
+/**
+ * Transfers `account` SENT since `sinceMs`, oldest first:
+ * [{ trx_id, block, at (ms), to, amount ("1.000 HBD"), memo }]. Unlike
+ * transfersSince, a history no node could serve THROWS: for a payer asking
+ * whether an earlier attempt landed, "could not look" must never read as "not sent".
+ */
+async function sentTransfersSince(account, sinceMs, opts = {}) {
+    const from = String(account || '').toLowerCase();
+    const entries = await historySince(from, sinceMs, 4, { ...opts, strict: true });
+    const out = [];
+    for (const entry of entries) {
+        const e = entry?.[1];
+        const op = e?.op;
+        if (!op || op[0] !== 'transfer' || String(op[1]?.from || '').toLowerCase() !== from) continue;
+        const at = Date.parse(`${e.timestamp}Z`);
+        if (!(at >= sinceMs)) continue;
+        out.push({
+            trx_id: e.trx_id, block: e.block, at,
+            to: String(op[1].to || '').toLowerCase(), amount: assetString(op[1].amount), memo: String(op[1].memo ?? ''),
+        });
+    }
+    return out.sort((a, b) => a.at - b.at || (a.block || 0) - (b.block || 0));
+}
+
+/**
+ * For one payout run: did an earlier attempt at a transfer land after all? A node
+ * can broadcast a transfer and still answer with an error, and resending then pays
+ * twice. `find({ to, amount, memo, sinceMs })` gives every transfer `account` sent
+ * from sinceMs on to `to` with exactly that amount ("1.000 HBD") and memo, oldest
+ * first. The history is read once per finder (again only for an earlier sinceMs).
+ * A failed read throws, and the finder keeps throwing for the rest of the run, so
+ * nothing is sent on a guess.
+ */
+function sentTransferFinder(account, { read } = {}) {
+    const readSent = read || sentTransfersSince;
+    let seen = null;
+    let failure = null;
+    return async function find({ to, amount, memo, sinceMs }) {
+        if (failure) throw failure;
+        if (!seen || sinceMs < seen.sinceMs) {
+            try {
+                seen = { sinceMs, list: await readSent(account, sinceMs) };
+            } catch (err) {
+                failure = err instanceof Error ? err : new Error(String(err));
+                throw failure;
+            }
+        }
+        const who = String(to || '').toLowerCase();
+        return seen.list.filter((t) => t.at >= sinceMs && t.to === who && t.amount === amount && t.memo === memo);
+    };
 }
 
 // Convert raw Hive reputation to human-readable score (e.g., 9999999999999 -> ~69)
@@ -648,6 +722,9 @@ async function fetchAccountComments(account, sinceMs, { maxPages = 30 } = {}) {
 module.exports = {
     transfersSince,
     historySince,
+    sentTransfersSince,
+    sentTransferFinder,
+    assetString,
     hiveRpcCall,
     fetchAccountComments,
     hiveRpcBatch,

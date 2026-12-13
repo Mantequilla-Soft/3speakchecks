@@ -305,10 +305,30 @@ describe('the checker kinds', () => {
     test('tip: 100 plus 100 per HBD (units in milli-HBD), at most 2,000, not to yourself', async () => {
         expect(await pay([
             { id: 'tip:lnd-abc123', user: 'alice', kind: 'tip', ref: 'bob', units: 2500 },
-            { id: `tip:${'ab'.repeat(20)}`, user: 'alice', kind: 'tip', ref: 'bob', units: 50000 },
+            { id: `tip:${'ab'.repeat(20)}`, user: 'alice', kind: 'tip', ref: 'carol', units: 50000 },
             { id: 'tip:lnd-own123', user: 'alice', kind: 'tip', ref: 'alice', units: 1000 },
-            { id: 'tip:lnd-zero12', user: 'alice', kind: 'tip', ref: 'bob', units: 0 },
+            { id: 'tip:lnd-zero12', user: 'alice', kind: 'tip', ref: 'dave', units: 0 },
         ])).toEqual(['ok:350', 'ok:2000', 'own', 'invalid']);
+    });
+
+    test('tip: one a day per creator tipped, ten a day in all; the next UTC day pays again', async () => {
+        expect(await pay([
+            { id: 'tip:lnd-first1', user: 'alice', kind: 'tip', ref: 'bob', units: 1000 },
+            { id: 'tip:lnd-second', user: 'alice', kind: 'tip', ref: 'bob', units: 1000 },
+            // Another tipper to the same creator is their own day.
+            { id: 'tip:lnd-other1', user: 'carol', kind: 'tip', ref: 'bob', units: 1000 },
+        ])).toEqual(['ok:200', 'limit', 'ok:200']);
+        // Next UTC day: alice -> bob pays once more.
+        expect(await pay([{ id: 'tip:lnd-second', user: 'alice', kind: 'tip', ref: 'bob', units: 1000 }], day + D)).toEqual(['ok:200']);
+        // Ten different creators a day, the 11th is over the day's limit.
+        const many = Array.from({ length: 11 }, (_, i) => ({ id: `tip:lnd-many${String(i).padStart(2, '0')}`, user: 'dave', kind: 'tip', ref: `creator${i}`, units: 1000 }));
+        expect((await pay(many)).slice(-2)).toEqual(['ok:200', 'limit']);
+    });
+
+    test('remixed: at most five a day per original creator', async () => {
+        const remixes = Array.from({ length: 6 }, (_, i) => ({ id: `remixed:bob/remix-${i}`, user: 'alice', kind: 'remixed', ref: `alice/video-${i}` }));
+        expect(await pay(remixes)).toEqual(['ok:50', 'ok:50', 'ok:50', 'ok:50', 'ok:50', 'limit']);
+        expect(await pay([remixes[5]], day + D)).toEqual(['ok:50']);
     });
 
     test('followers and referral pay by milestone and side', async () => {
@@ -519,7 +539,8 @@ describe('the ledger rows', () => {
         expect(c.login).toBe(1);
         expect(c.vodtime).toEqual({ perUnit: 2, maxPerDay: 120 });
         expect(c.listen).toEqual({ perUnit: 2, maxPerDay: 120 });
-        expect(c.tip).toEqual({ amount: 100, perHbd: 100, max: 2000 });
+        expect(c.tip).toEqual({ amount: 100, perHbd: 100, max: 2000, perDay: 10, perRefPerDay: 1 });
+        expect(c.remixed).toEqual({ amount: 50, perDay: 5 });
         expect(c.reach).toEqual({ amount: 100, minViewers: 20 });
         expect(c.community).toEqual({ amount: 10, maxEver: 5 });
         expect(c.finish).toEqual({ amount: 5, perDay: 10 });
@@ -591,6 +612,15 @@ describe('the Mongo store (points-awards)', () => {
         expect((await s.list({ user: 'alice', kind: 'listen' }, 5)).map((a) => typeof a.at)).toEqual(['number', 'number']);
         await s.remove('remix:alice/r1');
         expect(await s.has('remix:alice/r1')).toBe(false);
+    });
+
+    test('one tip award a day per creator tipped, counted by ref and UTC day in Mongo', async () => {
+        expect(await pay([
+            { id: 'tip:lnd-mongo1', user: 'alice', kind: 'tip', ref: 'bob', units: 1000 },
+            { id: 'tip:lnd-mongo2', user: 'alice', kind: 'tip', ref: 'bob', units: 1000 },
+            { id: 'tip:lnd-mongo3', user: 'alice', kind: 'tip', ref: 'carol', units: 1000 },
+        ])).toEqual(['ok:200', 'limit', 'ok:200']);
+        expect(await pay([{ id: 'tip:lnd-mongo2', user: 'alice', kind: 'tip', ref: 'bob', units: 1000 }], day + D)).toEqual(['ok:200']);
     });
 
     test('the default ban check reads embed-users.banned (as hangouts did) and contentcreators.banned (as the finders do)', async () => {

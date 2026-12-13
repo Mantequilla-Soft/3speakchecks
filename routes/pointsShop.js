@@ -29,7 +29,7 @@
  */
 const express = require('express');
 const {
-    pointsGate, requirePointsUser, optionalPointsUser, checkPointsBan, pointsLimiter,
+    pointsGate, requirePointsUser, requirePointsSpender, optionalPointsUser, checkPointsBan, pointsLimiter,
 } = require('../utils/pointsAuth');
 const { sendSpendError } = require('../services/points/http');
 const { PointsSpendError } = require('../services/points/token');
@@ -71,7 +71,7 @@ router.get('/points/shop', pointsGate, (_req, res) => {
     return res.json({ items: shopCatalog(), stickers: STICKERS, cosmetics: cosmeticsCatalog(), supporterMin: SUPPORTER_MIN() });
 });
 
-router.post('/points/shop/buy', pointsGate, pointsLimiter(20), requirePointsUser, checkPointsBan, async (req, res) => {
+router.post('/points/shop/buy', pointsGate, pointsLimiter(20), requirePointsSpender, checkPointsBan, async (req, res) => {
     const b = body(req);
     if (typeof b.item !== 'string' || !ITEM_RE.test(b.item)) return bad(res, 'item is required');
     if (b.burnTx !== undefined && (typeof b.burnTx !== 'string' || !TX_RE.test(b.burnTx))) return bad(res, 'burnTx must be a transaction id');
@@ -187,7 +187,7 @@ router.get('/channels/:owner/requests', pointsGate, accountParam('owner'), async
 });
 
 const REQUEST_ACTIONS = ['deliver', 'decline', 'approve', 'cancel'];
-router.post('/points/requests/:id/:action', pointsGate, pointsLimiter(30), requirePointsUser, checkPointsBan, async (req, res) => {
+router.post('/points/requests/:id/:action', pointsGate, pointsLimiter(30), requirePointsSpender, checkPointsBan, async (req, res) => {
     const { id, action } = req.params;
     if (String(id).length > ID_MAX || !REQUEST_ACTIONS.includes(action)) return res.status(404).json({ message: 'Not found' });
     const { permlink } = body(req);

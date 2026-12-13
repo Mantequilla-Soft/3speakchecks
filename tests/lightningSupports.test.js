@@ -5,7 +5,7 @@
 const { paymentHash, findInvoice } = require('../utils/bolt11');
 const { _test } = require('../services/lightningSupports');
 
-const { creditsFrom, payersFrom, commentOf, LINK_RE } = _test;
+const { creditsFrom, payersFrom, payerFor, commentOf, LINK_RE } = _test;
 
 // BOLT11 spec test vector; its payment hash is 0001020304...0102.
 const SPEC_INVOICE = 'lnbc1pvjluezsp5zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygspp5qqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqypqdpl2pkx2ctnv5sxxmmwwd5kgetjypeh2ursdae8g6twvus8g6rfwvs8qun0dfjkxaq9qrsgq357wnc5r2ueh7ck6q93dj32dlqnls087fxdwk8qakdyafkq3yap9us6v52vjjsrvywa6rt52cm9r9zqt8r2t7mlcwspyetp5h2tztugp9lfyql';
@@ -63,9 +63,41 @@ describe('creditsFrom', () => {
 });
 
 describe('payersFrom', () => {
+  // A transfer to @v4vapp carrying the spec invoice, at a place on chain.
+  const transfer = (from, index, block, trxInBlock = 0) => [index, {
+    block, trx_in_block: trxInBlock, op_in_trx: 0, timestamp: '2026-10-29T01:04:00',
+    op: ['transfer', { from, to: 'v4vapp', amount: '19.738 HIVE', memo: SPEC_INVOICE }],
+  }];
+
   test('maps an invoice paid from Hive to its payer', () => {
-    const transfer = [1, { op: ['transfer', { from: 'tibfox', to: 'v4vapp', amount: '19.738 HIVE', memo: SPEC_INVOICE }] }];
-    expect(payersFrom([transfer]).get(SPEC_HASH)).toBe('tibfox');
+    const t = [1, { op: ['transfer', { from: 'tibfox', to: 'v4vapp', amount: '19.738 HIVE', memo: SPEC_INVOICE }] }];
+    expect(payersFrom([t]).get(SPEC_HASH)).toMatchObject({ payer: 'tibfox' });
+  });
+
+  test('the first transfer naming an invoice wins, in chain order, whatever order the pages came in', () => {
+    // Newest page first, as historySince hands them over.
+    const entries = [
+      transfer('copycat', 487590, 111182810, 3),
+      transfer('later', 487595, 111182812),
+      transfer('tibfox', 487580, 111182810, 1),
+    ];
+    expect(payersFrom(entries).get(SPEC_HASH).payer).toBe('tibfox');
+    expect(payersFrom([...entries].reverse()).get(SPEC_HASH).payer).toBe('tibfox');
+  });
+
+  test('a payer only counts when the transfer is at or before the credit', () => {
+    const [c] = creditsFrom([credit()]); // block 111182815, index 487600
+    expect(payerFor(payersFrom([transfer('tibfox', 487580, 111182810)]), c)).toBe('tibfox');
+    // Same block, earlier in it.
+    const sameBlock = [transfer('tibfox', 487599, 111182815, 0)];
+    expect(payerFor(payersFrom(sameBlock), { ...c, pos: [111182815, 4, 0, 487600] })).toBe('tibfox');
+    // After the credit: the tip stays anonymous, even with nobody before it.
+    expect(payerFor(payersFrom([transfer('copycat', 487610, 111182820)]), c)).toBeNull();
+    expect(payerFor(payersFrom([transfer('copycat', 487601, 111182815, 9)]), { ...c, pos: [111182815, 4, 0, 487600] })).toBeNull();
+    // A copy after the credit never replaces the real, earlier payer.
+    expect(payerFor(payersFrom([transfer('copycat', 487610, 111182820), transfer('tibfox', 487580, 111182810)]), c)).toBe('tibfox');
+    // Nobody paid from Hive: anonymous.
+    expect(payerFor(new Map(), c)).toBeNull();
   });
 });
 
