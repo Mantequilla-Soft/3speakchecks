@@ -6,13 +6,12 @@
  * the same transaction as the vote; this Mongo copy is the queryable mirror the
  * ranking/tagger work reads (reading it back off-chain per video would be slow).
  *
- * Auth model matches the platform's other per-user state (watch-history,
- * hide-creator): the caller supplies its own username, no token — this only
- * records a personal, low-stakes label. The on-chain custom_json is the
- * authoritative, signed record; this endpoint is a convenience index, so the trust
- * bar is intentionally low. The weights DO pick a video's winning topic for
- * everybody (services/discoverWorker.js, utils/effectiveTags.js), so one row never
- * counts for more than a full vote (MAX_VOTE_WEIGHT).
+ * The on-chain custom_json is the authoritative, signed record; this endpoint is
+ * the queryable index. The weights pick a video's winning topic for everybody
+ * (services/discoverWorker.js, utils/effectiveTags.js), so a write needs proof of
+ * the voter (utils/claimedUser.js: the site's session vouch; CLAIMED_USER_PROOF
+ * 'log' still takes an unproven one and logs it), and one row never counts for
+ * more than a full vote (MAX_VOTE_WEIGHT).
  *
  * One tag per (voter, video): re-voting with a new tag overwrites the old one.
  */
@@ -21,6 +20,7 @@ const router = express.Router();
 const { getDb } = require('../utils/db');
 const { normalizeInterestTag, INTEREST_TAGS } = require('../utils/interestTags');
 const { getTranscriptionTags } = require('../utils/transcriptionTags');
+const { claimedUserOk } = require('../utils/claimedUser');
 
 const COLLECTION = 'viewer-tags';
 const TAG_FIELD = 'viewer-tag';
@@ -29,9 +29,9 @@ const TAG_FIELD = 'viewer-tag';
 // against viewer votes — vote weights are on the 0–10000 scale, 10000 = 100%.
 const AUTO_TAG_WEIGHT = 10000;
 
-// A Hive vote weight is -10000..10000 (100% down to 100% up). The endpoint takes
-// no signature, so anything beyond that is clamped on the way in, and the tallies
-// below cap each stored row at MAX_VOTE_WEIGHT too (rows written before the clamp).
+// A Hive vote weight is -10000..10000 (100% down to 100% up). Anything beyond
+// that is clamped on the way in, and the tallies below cap each stored row at
+// MAX_VOTE_WEIGHT too (rows written before the clamp).
 const MAX_VOTE_WEIGHT = 10000;
 const clampWeight = (w) => Math.max(-MAX_VOTE_WEIGHT, Math.min(MAX_VOTE_WEIGHT, w));
 // One row's contribution to a tally: |weight|, at least 1, at most MAX_VOTE_WEIGHT.
@@ -54,6 +54,7 @@ router.post('/viewer-tag', async (req, res) => {
     if (!tag) {
       return res.status(400).json({ success: false, error: 'tag must be one of the interest taxonomy', allowed: INTEREST_TAGS });
     }
+    if (!(await claimedUserOk(req, res, voter))) return undefined;
 
     await getDb().collection(COLLECTION).updateOne(
       { _id: `${voter}:${author}:${permlink}` },

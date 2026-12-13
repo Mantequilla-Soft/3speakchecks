@@ -137,6 +137,7 @@ an instance behaves:
 | `LIVE_NOTIFY_ENABLED` | "Went live" notifications | `false` |
 | `PULSE_HOTSET_ENABLED` | Serve `GET /pulse/hot-set` | `false` |
 | `PUSH_REQUIRE_PROOF` | Require a session vouch to save push preferences | `false` |
+| `CLAIMED_USER_PROOF` | Routes marked `user`: `log` takes a request without the session vouch and logs it, `enforce` refuses it | `log` |
 | `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT` | Web push keys | unset (push off) |
 | `API_SECRET_KEY` | The app key sent by the frontend on the `app key` routes (not a secret, see [Security notes](#security-notes)) | unset |
 | `UPLOAD_SECRET_TOKEN` | Token for `PATCH /api/video/:owner/:permlink/reusable` | unset |
@@ -171,7 +172,7 @@ in `routes/`.
 | `signed` | Hive signature under the account's posting authority (its own key, or a delegate in `AD_SIGNING_DELEGATES`) over a message the server builds from the request, with a `timestamp`. The message format is documented at the top of each route file. |
 | `vouch` | Session vouch: `{ user, signature, timestamp }` signed by a 3Speak posting delegate for a session it verified, valid for 24 hours. Proves who is asking, for personal reads and low-stakes personal state. |
 | `chain` | No signature, but the request only names something (a post, a community, a transfer) that the checker reads back from Hive before storing anything. |
-| `user` | The caller names its own account, unproven. Only for personal, low-stakes preferences that remove content from the caller's own feeds. |
+| `user` | The caller names its own account and proves it with the session vouch in `X-Points-User`, `X-Points-Signature`, `X-Points-Timestamp` (utils/claimedUser.js). Without it, `CLAIMED_USER_PROOF=log` still takes the request and logs it, `enforce` answers 401 `proof_required`. |
 | `app key` | `Authorization: Bearer <API_SECRET_KEY>`. A client identifier, not authentication. |
 | `upload token` | `Authorization: Bearer <UPLOAD_SECRET_TOKEN>` |
 | `reference` | The advertiser's opaque application reference |

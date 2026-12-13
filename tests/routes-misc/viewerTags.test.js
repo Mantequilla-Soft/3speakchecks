@@ -9,6 +9,7 @@ const request = require('supertest');
 const testDb = require('../helpers/db');
 const { buildApp } = require('../helpers/app');
 const { pinClock, NOW } = require('./_fixtures');
+const { trustThreespeak, vouchHeaders, withProofMode, mallory } = require('../helpers/vouch');
 
 const db = testDb.use();
 const app = buildApp(['/', require('../../routes/viewerTags')]);
@@ -87,6 +88,52 @@ describe('recording a viewer tag', () => {
     const res = await request(app).get('/viewer-tags/bob/vid').expect(200);
     expect(res.body.winner).toBe('finance');
     expect(res.body.counts.find((c) => c.tag === 'music')).toMatchObject({ weight: 10000, voters: [{ voter: 'mallory', weight: 10000 }] });
+  });
+});
+
+describe('who may record a tag (CLAIMED_USER_PROOF)', () => {
+  beforeEach(() => trustThreespeak());
+
+  test('log (the default): an unproven tag is still stored, and logged once per account', async () => {
+    await withProofMode(undefined, async (lines) => {
+      await vote({ username: 'alice', weight: 5000 }).expect(200);
+      await vote({ username: 'alice', tag: 'finance' }).expect(200);
+      expect(await tags().countDocuments({ voter: 'alice' })).toBe(1);
+      expect(lines()).toEqual(['[claimed-user] POST /viewer-tag as @alice without proof (logged)']);
+    });
+  });
+
+  test('a session vouch for the voter is taken without a log line, in either mode', async () => {
+    for (const mode of ['log', 'enforce']) {
+      await withProofMode(mode, async (lines) => {
+        await vote({ username: 'alice' }).set(vouchHeaders('alice')).expect(200);
+        expect(lines()).toEqual([]);
+      });
+    }
+    expect(await tags().countDocuments({ voter: 'alice' })).toBe(1);
+  });
+
+  test('enforce: no vouch, a vouch for someone else, a stale one or one 3Speak did not sign is a 401', async () => {
+    await withProofMode('enforce', async (lines) => {
+      for (const headers of [
+        {},
+        vouchHeaders('bob'),
+        vouchHeaders('alice', { ts: Date.now() - 25 * 3600 * 1000 }),
+        vouchHeaders('alice', { signer: mallory }),
+        vouchHeaders('alice', { kind: 'feed' }),
+      ]) {
+        const res = await vote({ username: 'alice' }).set(headers).expect(401);
+        expect(res.body).toMatchObject({ code: 'proof_required', message: expect.any(String) });
+      }
+      expect(await tags().countDocuments()).toBe(0);
+      expect(lines()).toEqual(['[claimed-user] POST /viewer-tag as @alice without proof (refused)']);
+    });
+  });
+
+  test('enforce: a bad request is still a 400 first', async () => {
+    await withProofMode('enforce', async () => {
+      await vote({ username: 'alice', tag: 'nope' }).expect(400);
+    });
   });
 });
 
