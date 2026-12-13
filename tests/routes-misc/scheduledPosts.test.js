@@ -301,6 +301,43 @@ describe('GET /scheduled-posts/:username', () => {
     await request(app).get('/scheduled-posts/%20').expect(400);
   });
 
+  describe('only for the owner (utils/privateReads.js)', () => {
+    const threespeak = hiveAccount('threespeak');
+    const vouchFor = (user, ts = Date.now()) => ({
+      'X-Points-User': user,
+      'X-Points-Signature': threespeak.sign(`3speak-podcasts|progress-vouch|${user}|session|${ts}`),
+      'X-Points-Timestamp': String(ts),
+    });
+    beforeEach(() => {
+      chain.addAccount(threespeak);
+      require('../../utils/privateReads')._test.reset();
+    });
+    afterEach(() => { delete process.env.PRIVATE_READS_PROOF; });
+
+    test('enforced: without the owner\'s vouch (none, another account\'s, the app key) it is a 401 with no posts', async () => {
+      process.env.PRIVATE_READS_PROOF = 'enforce';
+      await seed({ status: 'draft', scheduledOn: null });
+      for (const headers of [{}, vouchFor('bob'), apiKeyHeader()]) {
+        const res = await request(app).get('/scheduled-posts/alice').set(headers).expect(401);
+        expect(res.body).toEqual({ message: expect.any(String), code: 'proof_required' });
+      }
+    });
+
+    test('enforced: the owner\'s own vouch lists the drafts and queued posts', async () => {
+      process.env.PRIVATE_READS_PROOF = 'enforce';
+      await seed({ status: 'draft', scheduledOn: null });
+      const res = await request(app).get('/scheduled-posts/Alice?status=draft').set(vouchFor('alice')).expect(200);
+      expect(res.body.scheduled_posts.map((p) => [p.permlink, p.status])).toEqual([['my-post', 'draft']]);
+    });
+
+    test('logged (the default): answered as before, and the read without proof is logged', async () => {
+      await seed();
+      const res = await request(app).get('/scheduled-posts/alice').expect(200);
+      expect(res.body.count).toBe(1);
+      expect(console.warn).toHaveBeenCalledWith('[private-read] GET /scheduled-posts/:username for @alice without proof (logged)');
+    });
+  });
+
   test('a database failure is a 500', async () => {
     const { Collection } = require('mongodb');
     jest.spyOn(Collection.prototype, 'find').mockImplementation(() => { throw new Error('down'); });

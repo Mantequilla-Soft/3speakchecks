@@ -4,7 +4,9 @@
  * Write paths (POST create, update, cancel) take a signature under the owner's
  * posting authority, so a stranger can't queue, rewrite or cancel posts on behalf
  * of another user: the app key alone is public (it ships in the frontend bundle),
- * and the cron publishes a queued post AS its owner. Read paths are public.
+ * and the cron publishes a queued post AS its owner. The list (GET /:username)
+ * holds the owner's drafts and queued posts: it takes the owner's session vouch
+ * (utils/privateReads.js, PRIVATE_READS_PROOF).
  *
  * Signed message format (body fields `signature` and `timestamp`, ms):
  *   create:  scheduled-post|create|<owner>|<permlink>|<scheduledOn as sent>|<timestamp>
@@ -49,6 +51,7 @@ const { validateApiKey } = require('../utils/middleware');
 const { asText } = require('../utils/input');
 const { COLLECTION, hasThreespeakPostingAuthority } = require('../services/scheduledPosts');
 const { publishLimitRefusal } = require('../utils/publishQuota');
+const { requirePrivateRead } = require('../utils/privateReads');
 const { SIGNATURE_TIMESTAMP_TOLERANCE_MS, HIVE_AUTH_REQUIRED, AD_SIGNING_DELEGATES } = require('../utils/config');
 
 const VALID_PAYOUT = new Set(['default', 'powerup', 'decline']);
@@ -281,7 +284,8 @@ router.post('/create', validateApiKey, express.json({ limit: '2mb' }), async (re
 });
 
 /* ─── GET /scheduled-posts/:username ──────────────────────────────────── */
-router.get('/:username', async (req, res) => {
+// The owner's own drafts and queued posts: only for the owner (utils/privateReads.js).
+router.get('/:username', requirePrivateRead((req) => req.params.username), async (req, res) => {
     try {
         const owner = String(req.params.username || '').trim().toLowerCase();
         if (!owner) return res.status(400).json({ error: 'username required' });
