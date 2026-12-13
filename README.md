@@ -479,10 +479,10 @@ The first nine routes below also answer under `/analytics/` (for example
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
 | GET | `/push/vapid-key` | | Public key a browser needs to subscribe |
-| POST | `/push/subscribe` | `user` | Register a browser for web push |
+| POST | `/push/subscribe` | `user` | Register a browser for web push (browser push services only; capped per account, per browser and per address) |
 | POST | `/push/unsubscribe` | `user` | Remove one browser (all browsers needs a `vouch`) |
 | GET | `/push/prefs` | | An account's push preferences |
-| POST | `/push/prefs` | `user` or `vouch` | Save them (`vouch` required when `PUSH_REQUIRE_PROOF=true`) |
+| POST | `/push/prefs` | `user` or `vouch` | Save them (`vouch` required when `PUSH_REQUIRE_PROOF=true` or `CLAIMED_USER_PROOF=enforce`) |
 | POST | `/push/test` | `push admin` | Send a test notification |
 | POST | `/notify/levels` | `vouch` | Notification level per followed creator |
 | POST | `/notify/level` | `vouch` | Set one (`all`, `highlights`, `off`) |

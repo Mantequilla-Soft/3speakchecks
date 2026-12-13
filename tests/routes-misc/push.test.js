@@ -27,7 +27,7 @@ const db = testDb.use();
 const subs = () => db().collection('push-subscriptions');
 
 const ADMIN = { 'x-admin-key': 'test-push-admin-key' };
-const sub = (n = 1) => ({ endpoint: `https://push.example.com/send/device-${n}`, keys: { p256dh: `p256-${n}`, auth: `auth-${n}` } });
+const sub = (n = 1) => ({ endpoint: `https://fcm.googleapis.com/fcm/send/device-${n}`, keys: { p256dh: `p256-${n}`, auth: `auth-${n}` } });
 
 // A copy of the router and util loaded with no VAPID keys at all.
 function unconfigured() {
@@ -47,6 +47,7 @@ beforeEach(() => {
   pinClock(NOW);
   webpush.sendNotification.mockReset().mockResolvedValue({ statusCode: 201 });
   fakeHiveChain([threespeak, mallory]);
+  require('../../routes/push').resetLimits();
 });
 afterEach(() => jest.useRealTimers());
 
@@ -123,6 +124,92 @@ describe('POST /push/subscribe', () => {
     const res = await request(app).post('/push/subscribe').send({ username: 'alice', subscription }).expect(400);
     expect(res.body.error).toBe('invalid subscription');
     expect(await subs().countDocuments()).toBe(0);
+  });
+});
+
+describe('subscriptions are bounded', () => {
+  const subscribe = (username, n, extra = {}, headers = {}) => request(app).post('/push/subscribe').set(headers)
+    .send({ username, subscription: sub(n), ...extra });
+  const at = (min) => jest.setSystemTime(NOW.getTime() + min * 60000);
+
+  test.each([
+    'https://fcm.googleapis.com/fcm/send/x',
+    'https://android.googleapis.com/gcm/send/x',
+    'https://updates.push.services.mozilla.com/wpush/v2/x',
+    'https://wns2-par02p.notify.windows.com/w/?token=x',
+    'https://web.push.apple.com/x',
+  ])('a browser push service is taken: %s', async (endpoint) => {
+    await request(app).post('/push/subscribe').send({ username: 'alice', subscription: { ...sub(), endpoint } }).expect(200);
+  });
+
+  test.each([
+    'https://push.example.com/send/x',
+    'https://fcm.googleapis.com.example.com/x',
+    'https://evilfcm.googleapis.com/x',
+    'https://fcm.googleapis.com:8443/x',
+    'https://user:pw@fcm.googleapis.com/x',
+    'https://127.0.0.1/x',
+  ])('any other endpoint is a 400 and stored nowhere: %s', async (endpoint) => {
+    jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const res = await request(app).post('/push/subscribe').send({ username: 'alice', subscription: { ...sub(), endpoint } }).expect(400);
+    expect(res.body.error).toBe('unsupported push service');
+    expect(await subs().countDocuments()).toBe(0);
+  });
+
+  test('a refused push service host is logged once', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    for (let i = 0; i < 3; i += 1) {
+      await request(app).post('/push/subscribe').send({ username: 'alice', subscription: { ...sub(), endpoint: `https://push.example.com/${i}` } }).expect(400);
+    }
+    expect(warn.mock.calls.map(([l]) => l)).toEqual(['[push] subscribe refused: push.example.com is not a known push service']);
+  });
+
+  test(`one account keeps ${push.MAX_BROWSERS_PER_ACCOUNT} browsers; a new one pushes out the least recently seen unverified one`, async () => {
+    await subscribe('alice', 0, vouch('alice')).expect(200, { success: true, verified: true });
+    for (let n = 1; n < push.MAX_BROWSERS_PER_ACCOUNT; n += 1) { at(n); await subscribe('alice', n).expect(200); }
+    at(20);
+    await subscribe('alice', 1).expect(200); // seen again: no longer the oldest
+    at(30);
+    await subscribe('alice', 99).expect(200);
+    const kept = (await subs().find({ username: 'alice' }).toArray()).map((r) => r.endpoint);
+    expect(kept).toHaveLength(push.MAX_BROWSERS_PER_ACCOUNT);
+    expect(kept).toEqual(expect.arrayContaining([sub(0).endpoint, sub(1).endpoint, sub(99).endpoint]));
+    expect(kept).not.toContain(sub(2).endpoint);
+  });
+
+  test('unproven browsers never push out verified ones: a full verified account refuses an unverified newcomer with 409', async () => {
+    for (let n = 0; n < push.MAX_BROWSERS_PER_ACCOUNT; n += 1) { at(n); await subscribe('alice', n, vouch('alice', { ts: NOW.getTime() + n * 60000 })).expect(200); }
+    at(30);
+    const res = await subscribe('alice', 99).expect(409);
+    expect(res.body).toMatchObject({ success: false, code: 'limit' });
+    expect(await subs().countDocuments({ username: 'alice', verified: true })).toBe(push.MAX_BROWSERS_PER_ACCOUNT);
+    expect(await subs().countDocuments({ endpoint: sub(99).endpoint })).toBe(0);
+    // A verified newcomer replaces the least recently seen verified browser.
+    await subscribe('alice', 98, vouch('alice', { ts: NOW.getTime() + 30 * 60000 })).expect(200);
+    const kept = (await subs().find({ username: 'alice' }).toArray()).map((r) => r.endpoint);
+    expect(kept).toContain(sub(98).endpoint);
+    expect(kept).not.toContain(sub(0).endpoint);
+  });
+
+  test(`one browser holds at most ${push.MAX_ACCOUNTS_PER_BROWSER} accounts, the least recently seen go`, async () => {
+    const names = ['acc0', 'acc1', 'acc2', 'acc3', 'acc4', 'acc5', 'acc6'];
+    for (const [i, name] of names.entries()) { at(i); await subscribe(name, 1).expect(200); }
+    const kept = (await subs().find({ endpoint: sub(1).endpoint }).toArray()).map((r) => r.username).sort();
+    expect(kept).toEqual(['acc2', 'acc3', 'acc4', 'acc5', 'acc6']);
+  });
+
+  test('the workers reach accounts with a verified browser first', async () => {
+    await subscribe('aaron', 1).expect(200);
+    await subscribe('zed', 2, vouch('zed')).expect(200);
+    await subscribe('bea', 3).expect(200);
+    expect(await push.listSubscribers()).toEqual(['zed', expect.any(String), expect.any(String)]);
+    expect((await push.listSubscribers()).slice(1).sort()).toEqual(['aaron', 'bea']);
+  });
+
+  test('60 subscribes per address in ten minutes, then 429; another address is not affected', async () => {
+    for (let i = 0; i < 60; i += 1) await subscribe('alice', 1).expect(200);
+    await subscribe('alice', 1).expect(429);
+    await subscribe('alice', 1, {}, { 'X-Forwarded-For': '203.0.113.9' }).expect(200);
   });
 });
 
@@ -235,6 +322,16 @@ describe('/push/prefs', () => {
     expect(res.body.prefs.replies).toBe(false);
   });
 
+  test('CLAIMED_USER_PROOF=enforce asks for the proof as PUSH_REQUIRE_PROOF=true does', async () => {
+    process.env.CLAIMED_USER_PROOF = 'enforce';
+    try {
+      await request(app).post('/push/prefs').send({ username: 'alice', prefs: { replies: false } }).expect(401);
+      await request(app).post('/push/prefs').send({ username: 'alice', prefs: { replies: false }, ...vouch('alice') }).expect(200);
+    } finally {
+      delete process.env.CLAIMED_USER_PROOF;
+    }
+  });
+
   test('while PUSH_REQUIRE_PROOF is off an unproven save still works, logged once per account', async () => {
     await request(app).post('/push/prefs').send({ username: 'dora', prefs: { replies: false } }).expect(200);
     await request(app).post('/push/prefs').send({ username: 'dora', prefs: { replies: true } }).expect(200);
@@ -261,7 +358,7 @@ describe('when the database fails', () => {
   beforeEach(() => jest.spyOn(console, 'error').mockImplementation(() => {}));
 
   test.each([
-    ['subscribe', 'updateOne', () => request(app).post('/push/subscribe').send({ username: 'alice', subscription: sub() }), 'could not save subscription'],
+    ['subscribe', 'findOneAndUpdate', () => request(app).post('/push/subscribe').send({ username: 'alice', subscription: sub() }), 'could not save subscription'],
     ['unsubscribe', 'deleteMany', () => request(app).post('/push/unsubscribe').send({ username: 'alice', endpoint: sub().endpoint }), 'could not remove subscription'],
     ['saving prefs', 'updateOne', () => request(app).post('/push/prefs').send({ username: 'alice', prefs: {} }), 'could not save preferences'],
   ])('%s answers 500 without details', async (_label, method, call, error) => {
