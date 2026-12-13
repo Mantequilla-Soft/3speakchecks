@@ -22,6 +22,7 @@ const {
 const { stickerChannels } = require('./shopLive');
 const { existingAccounts } = require('./token');
 const { isoWeek, isoWeekStart, loginDays, setStreakFreezes, utcDay, utcMidnight } = require('./awards');
+const { checkDelivery, deliveryStillThere } = require('./requestDelivery');
 
 const DAY_MS = 86400000;
 const ACCOUNT_RE = /^[a-z][a-z0-9.-]{2,15}$/;
@@ -46,10 +47,15 @@ const mongoStores = () => ({
     freezes: mongoCol('points-streak-freezes', [{ keys: { user: 1, day: 1 }, unique: true }]),
     // Read and used up by snapieaudio's upload (utils/audioLimits.js there).
     audio: mongoCol('audio_length_grants', [{ keys: { spendId: 1 }, unique: true }, { keys: { user: 1, usedAt: 1, expiresAt: 1 } }]),
+    // The request each delivered post was given for: one post pays one request.
+    deliveries: mongoCol('points-request-deliveries', [{ keys: { creator: 1, permlink: 1 }, unique: true }]),
 });
 
 function memoryAccountShopStores() {
-    return { equipped: memoryCol([['user']]), freezes: memoryCol([['user', 'day']]), audio: memoryCol([['spendId']]) };
+    return {
+        equipped: memoryCol([['user']]), freezes: memoryCol([['user', 'day']]), audio: memoryCol([['spendId']]),
+        deliveries: memoryCol([['creator', 'permlink']]),
+    };
 }
 
 let stores = null;
@@ -322,6 +328,10 @@ async function topSupporters(month = monthOf(), limit = 50) {
 const REQUEST_MIN = () => shopNumber('REQUEST_MIN', 1000);
 const REQUEST_OPEN_DAYS = 14;
 const REQUEST_REVIEW_DAYS = 7;
+// A delivered request whose post could not be checked when its week ran out waits this long for the next try.
+const REQUEST_RECHECK_MS = 60 * 60 * 1000;
+// A claim that never reached its request (stopped in between) is free again after this.
+const DELIVERY_CLAIM_STALE_MS = 2 * 60 * 1000;
 
 const requestOf = (o) => ({
     id: o.id, from: o.user, creator: String(o.data.creator), text: String(o.data.text), points: o.price,
@@ -347,10 +357,18 @@ registerShopItem({
         };
     },
     async fulfil(order) { return requestOf({ ...order, status: 'held' }); },
-    // Delivered and not reviewed in time: the creator gets the points. Never delivered: they come back.
+    // Delivered and not reviewed in time: the creator gets the points, if what they
+    // delivered is still there. Never delivered, or removed since: they come back.
+    // Hive not answering pays nobody and refunds nobody: the order waits for the next try.
     async onExpired(o) {
-        if (o.data.state === 'delivered') return !!(await resolveOrder(o.id, { done: true, payTo: String(o.data.creator) }));
-        return false;
+        if (o.data.state !== 'delivered') return false;
+        const there = await deliveryStillThere(String(o.data.creator), String(o.data.permlink)).catch(() => null);
+        if (there === null) {
+            await shopStores().orders.update({ id: o.id, status: 'held' }, { $set: { expiresAt: Date.now() + REQUEST_RECHECK_MS } });
+            return true;
+        }
+        if (!there) return !!(await resolveOrder(o.id, { refund: true, reason: 'What was delivered is no longer there.' }));
+        return !!(await resolveOrder(o.id, { done: true, payTo: String(o.data.creator) }));
     },
 });
 
@@ -358,6 +376,33 @@ registerShopItem({
 async function listRequests(user, role) {
     const filter = role === 'from' ? { item: 'request', user } : { item: 'request', 'data.creator': user };
     return (await shopStores().orders.find(filter, { sort: { createdAt: -1 }, limit: 100 })).map(requestOf);
+}
+
+/**
+ * Take post `key` of `creator` for request `id`. Atomic on the claims' unique key, so
+ * two deliveries naming one post at the same moment cannot both win. A claim is taken
+ * over when its request was refunded, and when it never reached its request
+ * (DELIVERY_CLAIM_STALE_MS); never while that request is delivered or paid.
+ */
+async function claimDelivery(creator, key, id) {
+    const claims = accountShopStores().deliveries;
+    const mine = () => ({ creator, permlink: key, order: id, at: Date.now() });
+    if (await claims.insertOne(mine())) return true;
+    const cur = await claims.findOne({ creator, permlink: key });
+    if (!cur) return claims.insertOne(mine());
+    if (cur.order === id) return true;
+    const prev = await shopStores().orders.findOne({ id: cur.order });
+    const delivered = !!prev && (prev.status === 'done' || (prev.status === 'held' && prev.data && prev.data.state === 'delivered'));
+    const underWay = !!prev && prev.status === 'held' && !delivered && Date.now() - Number(cur.at || 0) < DELIVERY_CLAIM_STALE_MS;
+    if (delivered || underWay) return false;
+    return !!(await claims.update({ creator, permlink: key, order: cur.order }, { $set: { order: id, at: Date.now() } }));
+}
+
+/** Another request delivered with this post and not refunded, by either of its names (also those from before the claims). */
+async function deliveredElsewhere(creator, names, id) {
+    return !!(await shopStores().orders.findOne({
+        item: 'request', 'data.creator': creator, 'data.permlink': { $in: names }, id: { $ne: id }, status: { $in: ['held', 'done'] },
+    }));
 }
 
 async function heldRequest(id) {
@@ -377,9 +422,17 @@ async function actOnRequest(user, id, action, permlink) {
         if (!isCreator) throw new ShopError(403, 'forbidden', 'Only the creator can deliver it.');
         if (o.data.state === 'delivered') throw new ShopError(409, 'delivered', 'You delivered it already.');
         if (!permlink || !/^[a-z0-9-]{1,255}$/.test(permlink)) throw new ShopError(400, 'invalid', 'Which video is it?');
-        done = await shopStores().orders.update({ id, status: 'held' }, {
+        // A post of theirs, made after the request (services/points/requestDelivery.js).
+        // A node that cannot answer is a 503 to try again: nothing is delivered on it.
+        const { key } = await checkDelivery({ creator, permlink, since: o.createdAt });
+        // And one post pays one request.
+        if (await deliveredElsewhere(creator, [...new Set([permlink, key])], id) || !(await claimDelivery(creator, key, id))) {
+            throw new ShopError(409, 'used', 'That post was delivered for another request already.');
+        }
+        done = await shopStores().orders.update({ id, status: 'held', 'data.state': { $ne: 'delivered' } }, {
             $set: { 'data.state': 'delivered', 'data.permlink': permlink, expiresAt: Date.now() + REQUEST_REVIEW_DAYS * DAY_MS },
         });
+        if (!done) await accountShopStores().deliveries.deleteOne({ creator, permlink: key, order: id }).catch(() => undefined);
     } else if (action === 'decline') {
         if (!isCreator) throw new ShopError(403, 'forbidden', 'Only the creator can turn it down.');
         done = await resolveOrder(id, { refund: true, reason: 'The creator turned the request down.' });
