@@ -2333,9 +2333,12 @@ router.get('/:sid/c', servingVisible, async (req, res) => {
  * cannot mean two different things depending on which surface produced it.
  *
  * Keyed on (sid, campaignId), not sid: one playback can now carry two campaigns.
+ *
+ * Resolves true only for the write that completed the impression (and counted it on
+ * the campaign); false for a beat, a replay, a refused write or a failed one.
  */
 async function recordDelivery({ db, sid, campaignId, facts, completed, maxFacts, app = null }) {
-  if (!campaignId) return;
+  if (!campaignId) return false;
   const impressions = db.collection(AD_IMPRESSIONS_COLLECTION);
   const key = { sid, campaignId };
   /* Figures that may only ever GROW, applied with $max rather than $set.
@@ -2361,7 +2364,7 @@ async function recordDelivery({ db, sid, campaignId, facts, completed, maxFacts,
         grow({ $set: facts, $setOnInsert: onInsert }),
         { upsert: true },
       );
-      return;
+      return false;
     }
     // Count the completion ONCE. Players re-request segments (a seek back into the
     // break, a retry after a network blip), and the campaign counter is what
@@ -2406,8 +2409,10 @@ async function recordDelivery({ db, sid, campaignId, facts, completed, maxFacts,
         { $inc: { deliveredImpressions: 1 }, $set: { status: STATES.RUNNING, updatedAt: new Date() } },
       );
     }
+    return first;
   } catch (e) {
     console.error('[ad-serve] impression write failed:', e && e.message);
+    return false;
   }
 }
 
@@ -2794,6 +2799,18 @@ router.get('/:sid/short.m3u8', servingVisible, async (req, res) => {
  * served. Without that check this is just "watch it and get credited" with an extra
  * request in front, which is the thing it exists to stop.
  *
+ * And it counts ONCE. The gate is one spot per upload, so:
+ *   - the spot must have started playing in this session (its first segment opens
+ *     the impression, see GET /:sid/:n);
+ *   - a repeat for the same session answers as before and counts nothing new;
+ *   - one upload completes one spot, whichever session names it (`gateUpload`,
+ *     unique on the impressions, so two sessions naming it at once cannot both win);
+ *   - one completed spot per campaign per account per AD_FREQUENCY_CAP_MINUTES, the
+ *     same cap the session applies when it picks the spot. Checked here as well
+ *     because sessions opened side by side, before any of them completed, all pass
+ *     that check.
+ * A refused claim bills nobody and pays nobody; the upload itself is untouched.
+ *
  * Answers 200 either way. The client calls this after publishing, and a publish that
  * succeeded must not look like it failed because our accounting could not keep up.
  */
@@ -2808,6 +2825,7 @@ router.post('/:sid/posted', servingVisible, express.json({ limit: '2kb' }), asyn
     const session = await db.collection(SESSIONS).findOne({ sid });
     if (!session || session.surface !== 'upload') return res.json({ ok: false, reason: 'not_a_gate' });
     if (!session.viewer) return res.json({ ok: false, reason: 'no_uploader' });
+    if (!session.campaignId) return res.json({ ok: false, reason: 'no_spot' });
 
     // The proof. A row for this uploader, this permlink, created after the spot was
     // served — so an old upload cannot be pointed at to settle a new spot.
@@ -2820,15 +2838,40 @@ router.post('/:sid/posted', servingVisible, express.json({ limit: '2kb' }), asyn
       owner: session.viewer,
       $or: [{ permlink }, { hive_permlink: permlink }],
       createdAt: { $gte: since },
-    }, { projection: { _id: 1 } })
-      || await db.collection('embed-audio').findOne({
-        owner: session.viewer,
-        $or: [{ permlink }, { post_permlink: permlink }],
-        createdAt: { $gte: since },
-      }, { projection: { _id: 1 } });
-    if (!video) return res.json({ ok: false, reason: 'no_matching_upload' });
+    }, { projection: { _id: 1 } });
+    const audio = video ? null : await db.collection('embed-audio').findOne({
+      owner: session.viewer,
+      $or: [{ permlink }, { post_permlink: permlink }],
+      createdAt: { $gte: since },
+    }, { projection: { _id: 1 } });
+    if (!video && !audio) return res.json({ ok: false, reason: 'no_matching_upload' });
+    // The upload's own row, not the permlink it was named by: its asset permlink and
+    // its Hive permlink are the same upload.
+    const gateUpload = video ? `embed-video:${video._id}` : `embed-audio:${audio._id}`;
 
-    await recordDelivery({
+    const impressions = db.collection(AD_IMPRESSIONS_COLLECTION);
+    const mine = await impressions.findOne(
+      { sid, campaignId: session.campaignId },
+      { projection: { completed: 1 } },
+    );
+    if (!mine) return res.json({ ok: false, reason: 'spot_not_played' });
+    if (mine.completed) return res.json({ ok: true, already: true });
+
+    if (await impressions.findOne({ gateUpload, completed: true }, { projection: { _id: 1 } })) {
+      return res.json({ ok: false, reason: 'upload_already_counted' });
+    }
+    const capFrom = new Date(new Date(session.startedAt).getTime() - AD_FREQUENCY_CAP_MINUTES * 60 * 1000);
+    if (await impressions.findOne({
+      campaignId: session.campaignId,
+      owner: session.viewer,
+      completed: true,
+      completedAt: { $gte: capFrom },
+      sid: { $ne: sid },
+    }, { projection: { _id: 1 } })) {
+      return res.json({ ok: false, reason: 'frequency_cap' });
+    }
+
+    const counted = await recordDelivery({
       db,
       sid,
       app: session.app,
@@ -2838,9 +2881,13 @@ router.post('/:sid/posted', servingVisible, express.json({ limit: '2kb' }), asyn
         owner: session.viewer,
         permlink,
         country: session.country || null,
+        gateUpload,
       },
       completed: true,
     });
+    // Not counted: another session completed on this upload in the same moment (the
+    // unique index refused this one), or the write failed and was logged.
+    if (!counted) return res.json({ ok: false, reason: 'not_counted' });
     return res.json({ ok: true });
   } catch (err) {
     console.error('[ad-serve] gate confirmation failed:', err && err.message);
@@ -2984,6 +3031,9 @@ router.post('/:sid/skipped', servingVisible, express.json({ limit: '1kb' }), asy
     const db = getDb();
     const session = await db.collection(SESSIONS).findOne({ sid });
     if (!session || !session.campaignId) return res.json({ ok: false, reason: 'no_spot' });
+    // The pre-upload spot has no Skip, and is completed by POST /:sid/posted only,
+    // against the upload it gated. A skip there would complete it without one.
+    if (session.surface === 'upload') return res.json({ ok: false, reason: 'completes_on_post' });
 
     await recordDelivery({
       db,

@@ -96,6 +96,13 @@ async function ensureAdIndexes() {
 
     await db.collection(AD_PAYOUTS_COLLECTION).createIndex({ periodKey: 1, account: 1 }, { unique: true });
     await db.collection(AD_PAYOUTS_COLLECTION).createIndex({ status: 1 });
+
+    // One upload completes one pre-upload spot (POST /m/:sid/posted in routes/adServe.js).
+    // Only completed gate impressions carry `gateUpload`, so nothing else is indexed.
+    await imps.createIndex(
+      { gateUpload: 1 },
+      { unique: true, partialFilterExpression: { gateUpload: { $type: 'string' } } },
+    );
   } catch (err) {
     indexesEnsured = false;
     console.error('[ad-model] index ensure failed:', err && err.message);

@@ -192,6 +192,13 @@ describe('POST /m/:sid/skipped', () => {
     await post(`/m/${s.sid}/skipped`).expect(200, { ok: true });
     expect(await impressionOf(s.sid, s.campaignId)).toMatchObject({ skipped: true, live: true });
   });
+
+  test('the pre-upload spot has no skip: it completes on /posted only, so a skip counts nothing', async () => {
+    const s = await session({ surface: 'upload', owner: 'uploader1', viewer: 'uploader1', permlink: null });
+    expect((await post(`/m/${s.sid}/skipped`)).body).toEqual({ ok: false, reason: 'completes_on_post' });
+    expect(await impressionOf(s.sid, s.campaignId)).toBeNull();
+    expect(await delivered(s.campaignId)).toBe(0);
+  });
 });
 
 describe('POST /m/:sid/ticker-shown and /banner-shown: what only the page can see', () => {
@@ -251,7 +258,23 @@ describe('POST /m/:sid/ticker-shown and /banner-shown: what only the page can se
 });
 
 describe('POST /m/:sid/posted: the pre-upload spot completes when the upload exists', () => {
-  const gate = (over = {}) => session({ surface: 'upload', owner: 'uploader1', viewer: 'uploader1', permlink: null, ...over });
+  /* A gate session whose spot started playing: its first segment opened the
+   * impression (GET /:sid/:n), which is what a real player always does first. */
+  const gate = async (over = {}) => {
+    const s = await session({ surface: 'upload', owner: 'uploader1', viewer: 'uploader1', permlink: null, ...over });
+    await IMPRESSIONS().insertOne({ sid: s.sid, campaignId: s.campaignId, owner: 'uploader1', started: true, at: new Date(Date.now()) });
+    return s;
+  };
+  // A second session on the SAME campaign (session() would book the campaign twice).
+  const sameCampaign = async (first, over = {}) => {
+    const s = { ...first, _id: undefined, sid: hex(16), startedAt: new Date(Date.now()), ...over };
+    delete s._id;
+    await db().collection(SESSIONS).insertOne(s);
+    await IMPRESSIONS().insertOne({ sid: s.sid, campaignId: s.campaignId, owner: 'uploader1', started: true, at: new Date(Date.now()) });
+    return s;
+  };
+  const upload = (permlink, over = {}) => db().collection('embed-video')
+    .insertOne({ owner: 'uploader1', permlink: `asset-${permlink}`, hive_permlink: permlink, createdAt: new Date(Date.now()), ...over });
 
   test('a video posted by the same account after the spot settles the impression to the uploader', async () => {
     const s = await gate();
@@ -265,6 +288,83 @@ describe('POST /m/:sid/posted: the pre-upload spot completes when the upload exi
     const s = await gate();
     await db().collection('embed-audio').insertOne({ owner: 'uploader1', permlink: 'aud-1', post_permlink: 'song-post', createdAt: new Date(Date.now()) });
     await post(`/m/${s.sid}/posted`, { permlink: 'song-post' }).expect(200, { ok: true });
+    expect(await delivered(s.campaignId)).toBe(1);
+  });
+
+  test('a spot that never started playing in this session is not completed by naming an upload', async () => {
+    const s = await session({ surface: 'upload', owner: 'uploader1', viewer: 'uploader1', permlink: null });
+    await upload('p1');
+    expect((await post(`/m/${s.sid}/posted`, { permlink: 'p1' })).body).toEqual({ ok: false, reason: 'spot_not_played' });
+    expect(await delivered(s.campaignId)).toBe(0);
+  });
+
+  test('said again for the same session, it answers as before and counts nothing new', async () => {
+    const s = await gate();
+    await upload('p1');
+    await post(`/m/${s.sid}/posted`, { permlink: 'p1' }).expect(200, { ok: true });
+    await post(`/m/${s.sid}/posted`, { permlink: 'p1' }).expect(200, { ok: true, already: true });
+    await upload('p2');
+    await post(`/m/${s.sid}/posted`, { permlink: 'p2' }).expect(200, { ok: true, already: true });
+    expect(await impressionOf(s.sid, s.campaignId)).toMatchObject({ completed: true, permlink: 'p1' });
+    expect(await delivered(s.campaignId)).toBe(1);
+  });
+
+  test('one upload completes one spot, whichever session names it and by whichever permlink', async () => {
+    const a = await gate();
+    const b = await gate();   // another campaign, so only the upload rule applies
+    await upload('p1');
+    await post(`/m/${a.sid}/posted`, { permlink: 'p1' }).expect(200, { ok: true });
+    // Its asset permlink is the same upload.
+    expect((await post(`/m/${b.sid}/posted`, { permlink: 'asset-p1' })).body).toEqual({ ok: false, reason: 'upload_already_counted' });
+    expect((await post(`/m/${b.sid}/posted`, { permlink: 'p1' })).body).toEqual({ ok: false, reason: 'upload_already_counted' });
+    expect(await delivered(a.campaignId)).toBe(1);
+    expect(await delivered(b.campaignId)).toBe(0);
+    expect(await impressionOf(b.sid, b.campaignId)).toMatchObject({ started: true });
+    expect((await impressionOf(b.sid, b.campaignId)).completed).toBeUndefined();
+    // A new upload still settles the other spot.
+    await upload('p2');
+    await post(`/m/${b.sid}/posted`, { permlink: 'p2' }).expect(200, { ok: true });
+    expect(await delivered(b.campaignId)).toBe(1);
+  });
+
+  test('two sessions naming one upload at the same moment: exactly one is counted', async () => {
+    const a = await gate();
+    const b = await gate();
+    await upload('p1');
+    const [ra, rb] = await Promise.all([
+      post(`/m/${a.sid}/posted`, { permlink: 'p1' }),
+      post(`/m/${b.sid}/posted`, { permlink: 'p1' }),
+    ]);
+    expect([ra.body.ok, rb.body.ok].sort()).toEqual([false, true]);
+    expect((await delivered(a.campaignId)) + (await delivered(b.campaignId))).toBe(1);
+    expect(await IMPRESSIONS().countDocuments({ completed: true })).toBe(1);
+  });
+
+  test('the unique index has the last word: a completion that landed in between is not counted twice', async () => {
+    const s = await gate();
+    const { insertedId } = await upload('p1');
+    // Another session's completion on this upload, written after this one read the
+    // impressions (so the read above found nothing): the index refuses the second.
+    await IMPRESSIONS().insertOne({ sid: hex(16), campaignId: new ObjectId(), gateUpload: `embed-video:${insertedId}` });
+    expect((await post(`/m/${s.sid}/posted`, { permlink: 'p1' })).body).toEqual({ ok: false, reason: 'not_counted' });
+    expect((await impressionOf(s.sid, s.campaignId)).completed).toBeUndefined();
+    expect(await delivered(s.campaignId)).toBe(0);
+  });
+
+  test('one completed spot per campaign per account per cap window, also for sessions opened side by side', async () => {
+    const a = await gate();
+    const b = await sameCampaign(a);
+    await upload('p1');
+    await upload('p2');
+    await post(`/m/${a.sid}/posted`, { permlink: 'p1' }).expect(200, { ok: true });
+    fx.advance(20 * fx.MIN);   // past the window since a completed, but b was opened inside it
+    expect((await post(`/m/${b.sid}/posted`, { permlink: 'p2' })).body).toEqual({ ok: false, reason: 'frequency_cap' });
+    expect(await delivered(a.campaignId)).toBe(1);
+    // A session opened after the window is served again and completes as usual.
+    const c = await sameCampaign(a);
+    await upload('p3');
+    await post(`/m/${c.sid}/posted`, { permlink: 'p3' }).expect(200, { ok: true });
+    expect(await delivered(a.campaignId)).toBe(2);
   });
 
   test.each([
@@ -281,6 +381,7 @@ describe('POST /m/:sid/posted: the pre-upload spot completes when the upload exi
     ['no permlink', {}, { surface: 'upload', viewer: 'u' }, 'no_permlink'],
     ['a watch session', { permlink: 'p' }, { surface: undefined }, 'not_a_gate'],
     ['a gate session with no uploader', { permlink: 'p' }, { surface: 'upload', viewer: null }, 'no_uploader'],
+    ['a gate session with no spot', { permlink: 'p' }, { surface: 'upload', viewer: 'u', campaignId: null }, 'no_spot'],
   ])('%s is refused, but still answers 200', async (_label, b, over, reason) => {
     const s = await session(over);
     await post(`/m/${s.sid}/posted`, b).expect(200, { ok: false, reason });
