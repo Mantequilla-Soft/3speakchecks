@@ -170,7 +170,9 @@ async function publishedUploads(db, posts) {
     const keys = new Set();
     const add = (owner, permlink) => {
         if (typeof permlink !== 'string' || !permlink) return;
-        keys.add(permlink.includes('/') ? permlink : `${owner}/${permlink}`);
+        // "author/permlink" counts only for the row's own owner.
+        if (permlink.includes('/')) { if (permlink.startsWith(`${owner}/`)) keys.add(permlink); return; }
+        keys.add(`${owner}/${permlink}`);
     };
     for (const v of videos) { add(v.owner, v.hive_permlink); add(v.owner, v.permlink); }
     for (const a of audios) { add(a.owner, a.post_permlink); add(a.owner, a.permlink); }

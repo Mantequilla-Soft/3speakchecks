@@ -183,6 +183,7 @@ describe('remixedAwards', () => {
             remix('drafty', 'still-encoding'),
             remix('thief', 'someone-elses'),
             remix('gone', 'deleted-one'),
+            remix('pod3', 'not-theirs'),
         ]);
         await db().collection('embed-video').insertMany([
             upload('vid', { hive_permlink: 'by-hive-permlink' }),
@@ -194,6 +195,8 @@ describe('remixedAwards', () => {
         await db().collection('embed-audio').insertMany([
             { owner: 'pod', permlink: 'a9', post_permlink: 'ep-remix', status: 'published', createdAt: hoursAgo(2) },
             { owner: 'pod2', permlink: 'a10', post_permlink: 'pod2/ep-remix-2', status: 'published', createdAt: hoursAgo(2) },
+            // Another account's post named as "author/permlink": not pod3's upload.
+            { owner: 'pod', permlink: 'a11', post_permlink: 'pod3/not-theirs', status: 'published', createdAt: hoursAgo(2) },
         ]);
         expect((await c.remixedAwards(ctx())).map((a) => a.id)).toEqual([
             'remixed:vid/by-hive-permlink',
