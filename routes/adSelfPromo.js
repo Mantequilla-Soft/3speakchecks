@@ -27,11 +27,19 @@
  *   POST /advertise/selfpromo/book      create the flight + attach the creative
  *
  * Payment is NOT here: the flight is claimed through the existing
- * POST /advertise/campaigns/:id/claim with the reference this returns, so there is
- * one implementation of "prove the transfer happened, exactly once".
+ * POST /advertise/campaigns/:id/claim with the campaign id this returns, so there
+ * is one implementation of "prove the transfer happened, exactly once".
+ *
+ * Booking acts for `account`, so it asks for proof of that account
+ * (utils/claimedUser.js, the site's session vouch; CLAIMED_USER_PROOF=log still
+ * takes an unproven booking and logs it). The advertiser reference, which the
+ * reference-based routes (/advertise/branding and others) accept, is only in the
+ * answer when the account was proven.
  */
+const crypto = require('crypto');
 const express = require('express');
 const router = express.Router();
+const { claimedUserOk } = require('../utils/claimedUser');
 const { getDb } = require('../utils/db');
 const { hiveRpcBatch } = require('../utils/hive');
 const {
@@ -267,7 +275,7 @@ async function ensureSelfPromoAdvertiser(db, acct, profile) {
 
   const now = new Date();
   const doc = {
-    reference: `sp-${acct}-${Math.random().toString(36).slice(2, 10)}`,
+    reference: `sp-${acct}-${crypto.randomBytes(12).toString('base64url')}`,
     hiveAccount: acct,
     selfPromo: true,
     projectName: profile.displayName || `@${acct}`,
@@ -330,6 +338,8 @@ router.post('/selfpromo/book', featureVisible, express.json({ limit: '8kb' }), a
     if (!HIVE_ACCOUNT_RE.test(acct)) {
       return res.status(400).json({ success: false, error: 'A valid Hive account is required' });
     }
+    if (!(await claimedUserOk(req, res, acct))) return undefined;
+    const proven = req.claimedUserProven === true;
 
     const db = getDb();
     const video = await findVideo(db, owner, permlink);
@@ -517,7 +527,9 @@ router.post('/selfpromo/book', featureVisible, express.json({ limit: '8kb' }), a
     res.json({
       success: true,
       campaignId: String(ins.insertedId),
-      reference: advertiser.reference,
+      // Only to the proven account: the reference is what the reference-based
+      // routes accept, and the booking itself only names the account.
+      ...(proven ? { reference: advertiser.reference } : {}),
       // What the transfer has to say. The claim route matches on exactly this.
       memo: `ad:${String(ins.insertedId)}`,
       payTo: AD_PAYMENT_ACCOUNT,

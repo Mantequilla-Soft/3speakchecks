@@ -51,6 +51,7 @@ const { syncAudioAdChoiceFromChain } = require('../utils/audioAdChoice');
 const { audioEnabledOf } = require('../utils/adEligibility');
 const { ISO_COUNTRIES } = require('../utils/isoCountries');
 const { forgetActivity } = require('../services/pointsAwards/activity');
+const { claimedUserOk } = require('../utils/claimedUser');
 const {
   ADVERTISERS_COLLECTION,
   AD_CREATOR_PREFS_COLLECTION,
@@ -831,6 +832,12 @@ router.post('/mine', featureVisible, express.json({ limit: '8kb' }), async (req,
  *
  * Open to a pending applicant for the same reason uploading is: the reviewer should
  * see the whole thing, overlay included, before deciding.
+ *
+ * The reference alone is not enough: the caller also proves the product's account
+ * (utils/claimedUser.js, the site's session vouch). For a self-promo product that is
+ * required whatever CLAIMED_USER_PROOF says, because its reference stands for a
+ * channel and the booking only ever named the account; for an applied product
+ * CLAIMED_USER_PROOF=log still takes the reference alone and logs it.
  */
 const SLOGAN_MAX = 50;
 
@@ -843,11 +850,12 @@ router.post('/branding', featureVisible, express.json({ limit: '8kb' }), async (
     const coll = getDb().collection(ADVERTISERS_COLLECTION);
     const advertiser = await coll.findOne(
       { reference, status: { $in: ['pending', 'approved'] } },
-      { projection: { reference: 1 } },
+      { projection: { reference: 1, hiveAccount: 1, selfPromo: 1 } },
     );
     if (!advertiser) {
       return res.status(403).json({ success: false, error: 'No product for that reference' });
     }
+    if (!(await claimedUserOk(req, res, advertiser.hiveAccount, { always: advertiser.selfPromo === true }))) return undefined;
 
     const set = { updatedAt: new Date() };
 

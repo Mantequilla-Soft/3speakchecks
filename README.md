@@ -505,7 +505,7 @@ a request body counts as payment.
 | POST | `/advertise/apply` | `signed` | Apply as an advertiser; returns a reference |
 | GET | `/advertise/application/:reference` | `reference` | Application status |
 | POST | `/advertise/mine` | `signed` or `vouch` | All applications of an account |
-| POST | `/advertise/branding` | `reference` | Set the advertiser's name, logo and slogan |
+| POST | `/advertise/branding` | `reference` and `user` | Set the advertiser's name, logo and slogan (a self-promo product always needs the vouch of its channel) |
 | POST | `/advertise/product/discard` | `reference` | Withdraw a pending application |
 | GET | `/advertise/pricing` | | Rate card and where to pay |
 | GET | `/advertise/slots` | | What is for sale in a window |
@@ -520,7 +520,7 @@ a request body counts as payment.
 | POST | `/advertise/creatives/audio` | `reference` | Submit an audio spot |
 | POST | `/advertise/creatives/listen` | `reference` | Hear a spoken ticker before saving it |
 | GET | `/advertise/selfpromo/options` | | Whether a creator's own video can run as an ad, and the price |
-| POST | `/advertise/selfpromo/book` | | Book that flight (inert until paid through `/claim`, or with points) |
+| POST | `/advertise/selfpromo/book` | `user` | Book that flight (inert until paid through `/claim`, or with points); the reference only to the proven account |
 | GET | `/advertise/creator/prefs/:account` | | Whether a creator carries ads |
 | POST | `/advertise/creator/prefs` | `signed` | A creator's ad opt-out and settings |
 | POST | `/advertise/creator/video-ads/sync` | `chain` | Copy a video's "ads on this video" choice from its Hive post |

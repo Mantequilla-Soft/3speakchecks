@@ -16,6 +16,7 @@ const { hiveRpcBatch } = require('../../utils/hive');
 const testDb = require('../helpers/db');
 const { buildApp } = require('../helpers/app');
 const { hiveAccount, fakeHiveChain } = require('../helpers/hive');
+const { vouchHeaders, withProofMode } = require('../helpers/vouch');
 const { ADVERTISERS_COLLECTION, AD_CAMPAIGNS_COLLECTION, AD_CREATIVES_COLLECTION, AD_INVENTORY_COLLECTION, AD_CATEGORIES } = require('../../utils/config');
 const { FORMAT_KEYS } = require('../../utils/adFormats');
 
@@ -335,6 +336,39 @@ describe('POST /advertise/branding', () => {
   test('a rejected product cannot be rebranded', async () => {
     await advertisers().updateOne({ reference: ref }, { $set: { status: 'rejected' } });
     await brand({ reference: ref, slogan: 'Hi' }).expect(403);
+  });
+
+  describe('proof of the product\'s account', () => {
+    const brandAs = (body, headers) => request(app).post('/advertise/branding').set(headers).send(body);
+
+    test('log (the default): the reference alone still works for an applied product, and is logged', async () => {
+      await withProofMode(undefined, async (lines) => {
+        await brand({ reference: ref, slogan: 'Ok' }).expect(200);
+        expect(lines()).toEqual(['[claimed-user] POST /advertise/branding as @acme without proof (logged)']);
+      });
+    });
+
+    test('enforce: an applied product needs the vouch of its account, not of another', async () => {
+      await withProofMode('enforce', async () => {
+        expect((await brand({ reference: ref, slogan: 'No' }).expect(401)).body.code).toBe('proof_required');
+        await brandAs({ reference: ref, slogan: 'No' }, vouchHeaders('meno')).expect(401);
+        await brandAs({ reference: ref, slogan: 'Mine' }, vouchHeaders('acme')).expect(200);
+      });
+      expect(await advertisers().findOne({ reference: ref })).toMatchObject({ slogan: 'Mine' });
+    });
+
+    test('a self-promo product needs the vouch of its channel whatever the switch says', async () => {
+      const sp = fx.advertiser({ reference: 'sp-creator1-abc', hiveAccount: 'creator1', selfPromo: true, slogan: 'Promoted' });
+      await advertisers().insertOne(sp);
+      await withProofMode(undefined, async (lines) => {
+        expect((await brand({ reference: sp.reference, slogan: 'Changed' }).expect(401)).body.code).toBe('proof_required');
+        await brandAs({ reference: sp.reference, slogan: 'Changed' }, vouchHeaders('meno')).expect(401);
+        expect(lines()).toEqual(['[claimed-user] POST /advertise/branding as @creator1 without proof (refused)']);
+      });
+      expect(await advertisers().findOne({ reference: sp.reference })).toMatchObject({ slogan: 'Promoted' });
+      await brandAs({ reference: sp.reference, slogan: 'Changed' }, vouchHeaders('creator1')).expect(200);
+      expect(await advertisers().findOne({ reference: sp.reference })).toMatchObject({ slogan: 'Changed' });
+    });
   });
 });
 

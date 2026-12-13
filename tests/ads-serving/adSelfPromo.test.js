@@ -19,6 +19,7 @@ const { buildApp } = require('../helpers/app');
 const { priceForDays } = require('../../utils/adModel');
 const { rateFor } = require('../../utils/adFormats');
 const config = require('../../utils/config');
+const { trustThreespeak, vouchHeaders, withProofMode } = require('../helpers/vouch');
 
 const app = buildApp(['/advertise', require('../../routes/adSelfPromo')]);
 const db = testDb.use();
@@ -42,6 +43,7 @@ beforeEach(async () => {
   hiveRpcBatch.mockReset();
   videoShapeFromManifest.mockReset();
   chain();
+  trustThreespeak();
   video = {
     _id: new ObjectId(), owner: 'creator1', permlink: 'asset-1', status: 'published', hive_author: 'creator1', hive_permlink: 'my-video',
     hive_title: 'How I build widgets', manifest_cid: 'QmPublished', duration: 600, thumbnail_url: 'https://img.example/t.jpg',
@@ -50,7 +52,7 @@ beforeEach(async () => {
 });
 
 const options = (q) => request(app).get('/advertise/selfpromo/options').query({ account: 'creator1', owner: 'creator1', permlink: 'asset-1', ...q });
-const book = (body) => request(app).post('/advertise/selfpromo/book')
+const book = (body, headers = vouchHeaders('creator1')) => request(app).post('/advertise/selfpromo/book').set(headers)
   .send({ account: 'creator1', owner: 'creator1', permlink: 'asset-1', format: 'video_roll', days: 3, spotSeconds: 10, ...body });
 const campaigns = () => db().collection(config.AD_CAMPAIGNS_COLLECTION);
 const advertisers = () => db().collection(config.ADVERTISERS_COLLECTION);
@@ -129,7 +131,28 @@ describe('POST /advertise/selfpromo/book', () => {
       projectName: 'Creator One', logoUrl: 'https://img.example/c1.png', website: 'https://3speak.tv/@creator1',
       rates: { video_roll: config.AD_SELFPROMO_RATE_HBD, shorts_roll: config.AD_SELFPROMO_RATE_HBD },
     });
-    expect(adv.reference).toMatch(/^sp-creator1-/);
+    expect(adv.reference).toMatch(/^sp-creator1-[A-Za-z0-9_-]{16}$/);
+  });
+
+  test('without proof of the account (CLAIMED_USER_PROOF=log) it books, logs, and leaves the reference out', async () => {
+    await withProofMode(undefined, async (lines) => {
+      const res = await book({}, {}).expect(200);
+      expect(res.body.reference).toBeUndefined();
+      expect(res.body.campaignId).toEqual(expect.any(String));
+      const other = await book({}, vouchHeaders('intruder')).expect(200);
+      expect(other.body.reference).toBeUndefined();
+      expect(lines()).toEqual(['[claimed-user] POST /advertise/selfpromo/book as @creator1 without proof (logged)']);
+    });
+  });
+
+  test('CLAIMED_USER_PROOF=enforce: no proof is a 401 and nothing is booked', async () => {
+    await withProofMode('enforce', async () => {
+      expect((await book({}, {}).expect(401)).body.code).toBe('proof_required');
+      await book({}, vouchHeaders('intruder')).expect(401);
+      expect(await campaigns().countDocuments()).toBe(0);
+      expect(await advertisers().countDocuments()).toBe(0);
+      expect((await book().expect(200)).body.reference).toMatch(/^sp-creator1-/);
+    });
   });
 
   test('a second booking reuses the channel\'s advertiser and refreshes its name and avatar', async () => {
@@ -234,7 +257,7 @@ describe('known problems with self-promo bookings', () => {
   test('BUG: the campaign list shows what an unpaid self-promo flight still owes', async () => {
     jest.doMock('../../services/adPaymentClaim', () => ({ claimCampaignPayment: jest.fn(), getHbdPerHive: jest.fn() }));
     const both = buildApp(['/advertise', require('../../routes/adSelfPromo')], ['/advertise', require('../../routes/adCampaigns')]);
-    const booked = await request(both).post('/advertise/selfpromo/book')
+    const booked = await request(both).post('/advertise/selfpromo/book').set(vouchHeaders('creator1'))
       .send({ account: 'creator1', owner: 'creator1', permlink: 'asset-1', format: 'video_roll', days: 3, spotSeconds: 10 }).expect(200);
     const list = await request(both).get(`/advertise/campaigns?reference=${booked.body.reference}`).expect(200);
     expect(list.body.campaigns[0]).toMatchObject({ blockedBy: 'unpaid', outstandingHbd: booked.body.totalHbd, amountDueHbd: booked.body.totalHbd });
