@@ -14,6 +14,7 @@ const { validateApiKey } = require('../utils/middleware');
 const { asText } = require('../utils/input');
 const { ENABLE_MONGO_WRITES } = require('../utils/config');
 const { isStreamVod } = require('../utils/streamVod');
+const { checkPrivateRead } = require('../utils/privateReads');
 
 const HIVE_ACCOUNT_RE = /^[a-z][a-z0-9.-]{2,15}$/;
 
@@ -559,12 +560,12 @@ router.get('/api/my-videos', async (req, res) => {
         const offset = Math.max(parseInt(req.query.offset) || 0, 0);
         // Plain strings only: `?username[$ne]=x` would otherwise reach the filter
         // as an operator and load every video of every creator into memory.
-        const statusFilter = asText(req.query.status).trim() || 'all';
+        let statusFilter = asText(req.query.status).trim() || 'all';
         const username = asText(req.query.username).trim().toLowerCase();
         // When the owner views their OWN profile the frontend sets this so
         // unlisted videos still appear (badged) and can be re-listed. Every
         // other surface keeps the default listed_on_3speak:true filter.
-        const includeUnlisted = req.query.include_unlisted === '1' || req.query.include_unlisted === 'true';
+        let includeUnlisted = req.query.include_unlisted === '1' || req.query.include_unlisted === 'true';
         // `openpod=1` narrows to stream recordings (the VOD published when a
         // live session ends), matched the way utils/streamVod.js tells them:
         // uploaded by the live server, flagged by the old studio path, or the
@@ -578,11 +579,25 @@ router.get('/api/my-videos', async (req, res) => {
             });
         }
 
+        // The owner's own view (the studio, their profile): unlisted uploads, and
+        // any status but published (drafts, unfinished, failed or removed uploads).
+        // Only for the owner (utils/privateReads.js); refused, the request gets
+        // the public part: published and listed.
+        if ((includeUnlisted || statusFilter !== 'published')
+            && (await checkPrivateRead(req, username)) === 'refused') {
+            includeUnlisted = false;
+            statusFilter = 'published';
+        }
+
         // Build query for videos collection (legacy uploads)
         const videosCollection = db.collection('videos');
         const query = { owner: username, publishFailed: { $ne: true }, ...BANNED_FILTER };
         if (statusFilter !== 'all') {
             query.status = statusFilter;
+        }
+        // A legacy upload can be unlisted too (POST /videos/listing sets it on both).
+        if (!includeUnlisted) {
+            query.listed_on_3speak = { $ne: false };
         }
 
         // Build query for embed-video collection (embed uploads, non-shorts only)
@@ -640,6 +655,9 @@ router.get('/api/my-videos', async (req, res) => {
                     duration: video.duration || video.spkvideo?.duration || 0,
                     video_v2: videoId
                 },
+                // As on the embed rows below: lets the owner's profile badge it.
+                listed_on_3speak: video.listed_on_3speak !== false,
+                unlisted: video.listed_on_3speak === false,
                 _sortDate: new Date(video.created || video.created_at || video.createdAt || 0).getTime()
             };
         });

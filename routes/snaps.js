@@ -15,6 +15,8 @@ const { HIVE_RPC_ENDPOINTS } = require('../utils/config');
 const { getFollowingList, fetchFollowerCounts } = require('../utils/hive');
 const { parsePoll } = require('../utils/polls');
 
+const { claimedUserOk } = require('../utils/claimedUser');
+
 const router = express.Router();
 const client = new dhive.Client(HIVE_RPC_ENDPOINTS);
 
@@ -32,15 +34,26 @@ const { SNAP_FEED_CACHE_MS, SNAP_FEED_MIN_FOLLOWERS, SNAP_FEED_ALWAYS_SHOW_FOLLO
 
 // ── Caches ────────────────────────────────────────────────────────────────────
 // Mongo is not in this datacentre and the round trip costs 110-390ms, which was the
-// entire cost of this feed: one trip for the snaps, plus a second for a signed-in
-// viewer's hides and interactions. Live, those three collections hold 22, 3 and 11
-// documents, so all three are cached whole and every per-viewer decision happens in
-// memory. Writes below invalidate their own cache, so hiding a snap or interacting
-// with one still takes effect on the very NEXT request; the TTL only bounds how
-// stale a snap written by another process can be.
+// entire cost of this feed. The fresh snaps are cached whole. A signed-in viewer's
+// hides and interactions are read for that viewer only (indexed on `user`, capped
+// and projected) and cached per viewer, at most VIEWER_CACHE_MAX viewers at a time,
+// so what one account writes never makes another viewer's request read more.
+// Writes below drop the writer's own entry, so hiding a snap or interacting with one
+// still takes effect on the very NEXT request; the TTL only bounds how stale a
+// write made by another process can be.
 const SNAPS_KEY = 'snaps:recent';
-const HIDDEN_KEY = 'snaps:hidden';
-const INTERACT_KEY = 'snaps:interactions';
+const VIEWER_CACHE_MAX = 2000;
+
+// Bounds per account. Interactions and post hides only matter while the snap can
+// be in the feed (7 days), so both expire a day after that (TTL on `at`); an
+// interaction is only kept for a snap we index that is still in that window.
+const MAX_INTERACTIONS_PER_USER = 1000;
+const MAX_HIDES_PER_USER = 1000; // per type: posts, creators
+const SNAP_ROW_KEEP_S = Math.round((7 + 1) * 24 * 60 * 60);
+
+// An account (a `~handle` too) and a Hive permlink, so a row stays small.
+const NAME_RE = /^~?[a-z0-9][a-z0-9.-]{0,31}$/;
+const PERMLINK_RE = /^[a-z0-9][a-z0-9._-]{0,254}$/i;
 
 // Widened by the TTL so a set built a minute ago still covers a window requested
 // now; the exact cutoff is applied per request.
@@ -50,11 +63,32 @@ const loadSnaps = (db) => getCached(SNAPS_KEY, SNAP_FEED_CACHE_MS, () => db
   .sort({ created: -1 })
   .toArray(), []);
 
-const loadHidden = (db) => getCached(HIDDEN_KEY, SNAP_FEED_CACHE_MS,
-  () => db.collection(HIDDEN_COLLECTION).find({}).toArray(), []);
+// feedCache keys of the viewers cached now, oldest first.
+const viewerKeys = new Set();
+const viewerKey = (user) => `snaps:viewer:${user}`;
 
-const loadInteractions = (db) => getCached(INTERACT_KEY, SNAP_FEED_CACHE_MS,
-  () => db.collection(INTERACT_COLLECTION).find({}, { projection: { user: 1, key: 1 } }).toArray(), []);
+/** One viewer's hides and interactions: { hides: [{ type, owner, permlink }], keys: [] }. */
+function loadViewer(db, user) {
+  const key = viewerKey(user);
+  if (!viewerKeys.has(key)) {
+    if (viewerKeys.size >= VIEWER_CACHE_MAX) {
+      const oldest = viewerKeys.values().next().value;
+      viewerKeys.delete(oldest);
+      dropCache(oldest);
+    }
+    viewerKeys.add(key);
+  }
+  return getCached(key, SNAP_FEED_CACHE_MS, async () => {
+    const [hides, interactions] = await Promise.all([
+      db.collection(HIDDEN_COLLECTION)
+        .find({ user }, { projection: { _id: 0, type: 1, owner: 1, permlink: 1 }, limit: 2 * MAX_HIDES_PER_USER }).toArray(),
+      db.collection(INTERACT_COLLECTION)
+        .find({ user }, { projection: { _id: 0, key: 1 }, limit: MAX_INTERACTIONS_PER_USER }).toArray(),
+    ]);
+    return { hides, keys: interactions.map((i) => i.key) };
+  }, { hides: [], keys: [] });
+}
+const dropViewer = (user) => dropCache(viewerKey(user));
 
 // Callers may ask for a TIGHTER window than the default (Discover only wants the
 // last few days, so stale posts don't pad a browse surface). Clamped so a caller
@@ -76,6 +110,13 @@ async function ensureIndex() {
   try { await db.collection(COLLECTION).createIndex({ community: 1, created: -1 }, { sparse: true }); } catch (_) { /* community tab */ }
   try { await db.collection(INTERACT_COLLECTION).createIndex({ user: 1 }); } catch (_) { /* per-user lookup */ }
   try { await db.collection(HIDDEN_COLLECTION).createIndex({ user: 1 }); } catch (_) { /* per-user lookup */ }
+  try { await db.collection(INTERACT_COLLECTION).createIndex({ at: 1 }, { expireAfterSeconds: SNAP_ROW_KEEP_S }); } catch (_) { /* expiry */ }
+  try {
+    await db.collection(HIDDEN_COLLECTION).createIndex(
+      { at: 1 },
+      { expireAfterSeconds: SNAP_ROW_KEEP_S, partialFilterExpression: { type: 'post' } },
+    );
+  } catch (_) { /* expiry of post hides; creator hides stay */ }
 }
 
 function parseMeta(post) {
@@ -269,12 +310,11 @@ router.get('/snaps-feed', async (req, res) => {
     let hiddenCreators = null;
     let excludedKeys = null;
     if (currentuser) {
-      const [allHides, allInteractions] = await Promise.all([loadHidden(db), loadInteractions(db)]);
-      const hides = allHides.filter((h) => h.user === currentuser);
+      const { hides, keys } = await loadViewer(db, currentuser);
       hiddenCreators = new Set([...hides.filter((h) => h.type === 'creator').map((h) => h.owner), currentuser]);
       excludedKeys = new Set([
         ...hides.filter((h) => h.type === 'post').map((h) => `${h.owner}/${h.permlink}`),
-        ...allInteractions.filter((i) => i.user === currentuser).map((i) => i.key),
+        ...keys,
       ]);
     }
 
@@ -312,10 +352,20 @@ router.get('/snaps-feed', async (req, res) => {
   }
 });
 
+const atCap = (res) => res.status(409).json({ success: false, error: 'Too many saved here. Undo some first.', code: 'limit' });
+
+/** Is a new row under `filter` over `cap`? (An existing row `_id` is always fine.) */
+async function overCap(col, filter, cap, _id) {
+  const held = await col.countDocuments(filter, { limit: cap });
+  return held >= cap && !(await col.findOne({ _id }, { projection: { _id: 1 } }));
+}
+
 /**
  * POST /snaps/interaction { user, author, permlink }
  * Record that `user` voted or commented on a snap, so it stops surfacing in their
- * home feed. Idempotent; fire-and-forget from the client.
+ * home feed. Idempotent; fire-and-forget from the client. Only for a snap we index
+ * that can still be in the feed (else `recorded: false`, nothing stored); the row
+ * expires with the feed window. Acts for `user` (utils/claimedUser.js).
  */
 router.post('/snaps/interaction', async (req, res) => {
   try {
@@ -325,13 +375,21 @@ router.post('/snaps/interaction', async (req, res) => {
     if (!user || !owner || !permlink) {
       return res.status(400).json({ success: false, error: 'user, author and permlink are required' });
     }
+    if (!NAME_RE.test(user) || !NAME_RE.test(owner) || !PERMLINK_RE.test(permlink)) {
+      return res.status(400).json({ success: false, error: 'invalid user, author or permlink' });
+    }
+    if (!(await claimedUserOk(req, res, user))) return undefined;
     const key = `${owner}/${permlink}`;
-    await getDb().collection(INTERACT_COLLECTION).updateOne(
-      { _id: `${user}:${key}` },
-      { $set: { user, key, at: new Date() } },
-      { upsert: true },
-    );
-    dropCache(INTERACT_KEY);   // the snap must stop surfacing on the NEXT request
+    const db = getDb();
+    const indexed = await db.collection(COLLECTION).findOne({ _id: key }, { projection: { created: 1 } });
+    if (!indexed || !(new Date(indexed.created).getTime() > Date.now() - SNAP_FEED_MAX_AGE_MS)) {
+      return res.json({ success: true, recorded: false });
+    }
+    const _id = `${user}:${key}`;
+    const col = db.collection(INTERACT_COLLECTION);
+    if (await overCap(col, { user }, MAX_INTERACTIONS_PER_USER, _id)) return atCap(res);
+    await col.updateOne({ _id }, { $set: { user, key, at: new Date() } }, { upsert: true });
+    dropViewer(user);   // the snap must stop surfacing on the NEXT request
     res.json({ success: true });
   } catch (err) {
     console.error('POST /snaps/interaction failed:', err);
@@ -340,30 +398,39 @@ router.post('/snaps/interaction', async (req, res) => {
 });
 
 // ── Per-user snap hides (community posts only; separate from video hides) ──────
-async function setHide(res, { user, owner, permlink, type, remove }) {
+// Acts for `user` (utils/claimedUser.js). Post hides expire with the feed window;
+// at most MAX_HIDES_PER_USER of each type per account.
+async function setHide(req, res, { user, owner, permlink, type, remove }) {
   if (!user || !owner || (type === 'post' && !permlink)) {
     return res.status(400).json({ success: false, error: 'missing fields' });
   }
+  if (!NAME_RE.test(user) || !NAME_RE.test(owner) || (type === 'post' && !PERMLINK_RE.test(permlink))) {
+    return res.status(400).json({ success: false, error: 'invalid fields' });
+  }
+  if (!(await claimedUserOk(req, res, user))) return undefined;
   const _id = type === 'post' ? `${user}:post:${owner}/${permlink}` : `${user}:creator:${owner}`;
   try {
     const col = getDb().collection(HIDDEN_COLLECTION);
     if (remove) await col.deleteOne({ _id });
-    else await col.updateOne({ _id }, { $set: { user, type, owner, permlink: type === 'post' ? permlink : null, at: new Date() } }, { upsert: true });
+    else {
+      if (await overCap(col, { user, type }, MAX_HIDES_PER_USER, _id)) return atCap(res);
+      await col.updateOne({ _id }, { $set: { user, type, owner, permlink: type === 'post' ? permlink : null, at: new Date() } }, { upsert: true });
+    }
   } catch (err) {
     console.error('snap hide failed:', err);
     return res.status(500).json({ success: false, error: 'internal error' });
   }
-  dropCache(HIDDEN_KEY);       // hiding must take effect on the NEXT request
+  dropViewer(user);       // hiding must take effect on the NEXT request
   return res.json({ success: true });
 }
 
 router.post('/snaps/hide', (req, res) =>
-  setHide(res, { user: norm(req.body?.user), owner: norm(req.body?.author || req.body?.owner), permlink: String(req.body?.permlink || '').trim(), type: 'post', remove: false }));
+  setHide(req, res, { user: norm(req.body?.user), owner: norm(req.body?.author || req.body?.owner), permlink: String(req.body?.permlink || '').trim(), type: 'post', remove: false }));
 router.delete('/snaps/hide', (req, res) =>
-  setHide(res, { user: norm(req.body?.user), owner: norm(req.body?.author || req.body?.owner), permlink: String(req.body?.permlink || '').trim(), type: 'post', remove: true }));
+  setHide(req, res, { user: norm(req.body?.user), owner: norm(req.body?.author || req.body?.owner), permlink: String(req.body?.permlink || '').trim(), type: 'post', remove: true }));
 router.post('/snaps/hide-creator', (req, res) =>
-  setHide(res, { user: norm(req.body?.user), owner: norm(req.body?.author || req.body?.owner), type: 'creator', remove: false }));
+  setHide(req, res, { user: norm(req.body?.user), owner: norm(req.body?.author || req.body?.owner), type: 'creator', remove: false }));
 router.delete('/snaps/hide-creator', (req, res) =>
-  setHide(res, { user: norm(req.body?.user), owner: norm(req.body?.author || req.body?.owner), type: 'creator', remove: true }));
+  setHide(req, res, { user: norm(req.body?.user), owner: norm(req.body?.author || req.body?.owner), type: 'creator', remove: true }));
 
 module.exports = router;

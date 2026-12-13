@@ -38,6 +38,45 @@ describe('input', () => {
   });
 });
 
+describe('only the viewer reads their history (utils/privateReads.js)', () => {
+  const { hiveAccount, fakeHiveChain } = require('../helpers/hive');
+  const threespeak = hiveAccount('threespeak');
+  const vouchFor = (user, ts = Date.now()) => ({
+    'X-Points-User': user,
+    'X-Points-Signature': threespeak.sign(`3speak-podcasts|progress-vouch|${user}|session|${ts}`),
+    'X-Points-Timestamp': String(ts),
+  });
+  let warn;
+  beforeEach(async () => {
+    fakeHiveChain([threespeak]);
+    warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    require('../../utils/privateReads')._test.reset();
+    await db().collection('embed-video').insertOne(F.embedVideo({ owner: 'cr', permlink: 'long-asset' }));
+    await history().insertOne(row('hive-long-asset', 'cr', 1));
+  });
+  afterEach(() => { delete process.env.PRIVATE_READS_PROOF; });
+
+  test('enforced: without the viewer\'s vouch it is a 401, and no row is touched', async () => {
+    process.env.PRIVATE_READS_PROOF = 'enforce';
+    for (const headers of [{}, vouchFor('other')]) {
+      const res = await watchedFeed('fan').set(headers).expect(401);
+      expect(res.body).toEqual({ message: expect.any(String), code: 'proof_required' });
+    }
+    expect((await history().findOne()).short).toBeUndefined();
+  });
+
+  test('enforced: the viewer\'s own vouch reads it', async () => {
+    process.env.PRIVATE_READS_PROOF = 'enforce';
+    const res = await watchedFeed('fan').set(vouchFor('fan')).expect(200);
+    expect(res.body.total).toBe(1);
+  });
+
+  test('logged (the default): answered as before, and logged', async () => {
+    expect((await watchedFeed('fan').expect(200)).body.total).toBe(1);
+    expect(warn).toHaveBeenCalledWith('[private-read] GET /feeds/watched/:username for @fan without proof (logged)');
+  });
+});
+
 describe('classifying unflagged rows', () => {
   test('shorts and audio are recognised from our own collections, once, and a player-sent flag is never overwritten', async () => {
     await db().collection('embed-video').insertMany([

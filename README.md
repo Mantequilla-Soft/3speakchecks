@@ -137,6 +137,7 @@ an instance behaves:
 | `LIVE_NOTIFY_ENABLED` | "Went live" notifications | `false` |
 | `PULSE_HOTSET_ENABLED` | Serve `GET /pulse/hot-set` | `false` |
 | `PUSH_REQUIRE_PROOF` | Require a session vouch to save push preferences | `false` |
+| `CLAIMED_USER_PROOF` | Routes marked `user`: `log` takes a request without the session vouch and logs it, `enforce` refuses it | `log` |
 | `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT` | Web push keys | unset (push off) |
 | `API_SECRET_KEY` | The app key sent by the frontend on the `app key` routes (not a secret, see [Security notes](#security-notes)) | unset |
 | `UPLOAD_SECRET_TOKEN` | Token for `PATCH /api/video/:owner/:permlink/reusable` | unset |
@@ -171,7 +172,7 @@ in `routes/`.
 | `signed` | Hive signature under the account's posting authority (its own key, or a delegate in `AD_SIGNING_DELEGATES`) over a message the server builds from the request, with a `timestamp`. The message format is documented at the top of each route file. |
 | `vouch` | Session vouch: `{ user, signature, timestamp }` signed by a 3Speak posting delegate for a session it verified, valid for 24 hours. Proves who is asking, for personal reads and low-stakes personal state. |
 | `chain` | No signature, but the request only names something (a post, a community, a transfer) that the checker reads back from Hive before storing anything. |
-| `user` | The caller names its own account, unproven. Only for personal, low-stakes preferences that remove content from the caller's own feeds. |
+| `user` | The caller names its own account and proves it with the session vouch in `X-Points-User`, `X-Points-Signature`, `X-Points-Timestamp` (utils/claimedUser.js). Without it, `CLAIMED_USER_PROOF=log` still takes the request and logs it, `enforce` answers 401 `proof_required`. |
 | `app key` | `Authorization: Bearer <API_SECRET_KEY>`. A client identifier, not authentication. |
 | `upload token` | `Authorization: Bearer <UPLOAD_SECRET_TOKEN>` |
 | `reference` | The advertiser's opaque application reference |
@@ -289,7 +290,7 @@ in `routes/`.
 | POST | `/check-hidden` | | Which of these accounts are hidden or muted |
 | POST, DELETE | `/user/hide-video` | `user` | "Not interested": hide one video from the caller's feeds |
 | POST, DELETE | `/user/hide-creator` | `user` | Hide every video by a creator from the caller's feeds |
-| GET | `/user/hidden/:username` | | What an account has hidden |
+| GET | `/user/hidden/:username` | `user` | What an account has hidden |
 | POST | `/viewer-tag` | `user` | Record a viewer's topic tag for a video |
 | GET | `/viewer-tag/mine/:username/:author/:permlink` | | Whether this viewer already tagged the video |
 | GET | `/viewer-tags/:author/:permlink` | | Combined topic tags of a video |
@@ -478,10 +479,10 @@ The first nine routes below also answer under `/analytics/` (for example
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
 | GET | `/push/vapid-key` | | Public key a browser needs to subscribe |
-| POST | `/push/subscribe` | `user` | Register a browser for web push |
+| POST | `/push/subscribe` | `user` | Register a browser for web push (browser push services only; capped per account, per browser and per address) |
 | POST | `/push/unsubscribe` | `user` | Remove one browser (all browsers needs a `vouch`) |
 | GET | `/push/prefs` | | An account's push preferences |
-| POST | `/push/prefs` | `user` or `vouch` | Save them (`vouch` required when `PUSH_REQUIRE_PROOF=true`) |
+| POST | `/push/prefs` | `user` or `vouch` | Save them (`vouch` required when `PUSH_REQUIRE_PROOF=true` or `CLAIMED_USER_PROOF=enforce`) |
 | POST | `/push/test` | `push admin` | Send a test notification |
 | POST | `/notify/levels` | `vouch` | Notification level per followed creator |
 | POST | `/notify/level` | `vouch` | Set one (`all`, `highlights`, `off`) |
@@ -501,10 +502,10 @@ a request body counts as payment.
 | GET | `/advertise/access/:account` | | Whether an account may use the ad surfaces yet |
 | GET | `/advertise/has-product/:account` | | Whether an account is an advertiser |
 | GET | `/advertise/inventory` | | Audience figures and deliverable slots |
-| POST | `/advertise/apply` | `signed` | Apply as an advertiser; returns a reference |
+| POST | `/advertise/apply` | `signed` or `user` | Apply as an advertiser; returns a reference (on a 409, only to the proven account) |
 | GET | `/advertise/application/:reference` | `reference` | Application status |
 | POST | `/advertise/mine` | `signed` or `vouch` | All applications of an account |
-| POST | `/advertise/branding` | `reference` | Set the advertiser's name, logo and slogan |
+| POST | `/advertise/branding` | `reference` and `user` | Set the advertiser's name, logo and slogan (a self-promo product always needs the vouch of its channel) |
 | POST | `/advertise/product/discard` | `reference` | Withdraw a pending application |
 | GET | `/advertise/pricing` | | Rate card and where to pay |
 | GET | `/advertise/slots` | | What is for sale in a window |
@@ -519,7 +520,7 @@ a request body counts as payment.
 | POST | `/advertise/creatives/audio` | `reference` | Submit an audio spot |
 | POST | `/advertise/creatives/listen` | `reference` | Hear a spoken ticker before saving it |
 | GET | `/advertise/selfpromo/options` | | Whether a creator's own video can run as an ad, and the price |
-| POST | `/advertise/selfpromo/book` | | Book that flight (inert until paid through `/claim`, or with points) |
+| POST | `/advertise/selfpromo/book` | `user` | Book that flight (inert until paid through `/claim`, or with points); the reference only to the proven account |
 | GET | `/advertise/creator/prefs/:account` | | Whether a creator carries ads |
 | POST | `/advertise/creator/prefs` | `signed` | A creator's ad opt-out and settings |
 | POST | `/advertise/creator/video-ads/sync` | `chain` | Copy a video's "ads on this video" choice from its Hive post |

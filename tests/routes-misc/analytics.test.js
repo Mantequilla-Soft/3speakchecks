@@ -4,11 +4,11 @@
  * mocked) and HafSQL (mocked). Both URL prefixes (/analytics, /creator-stats)
  * serve the same handlers.
  *
- * Access: the routes take a username and no credentials. Everything they return
- * is an aggregate over anonymous sessions or public chain data, and the file says
- * the frontend only shows it on your own profile, so these tests pin that the
- * reads are public and that the privacy rules (no viewer identity, small country
- * buckets suppressed) hold instead.
+ * Access: the routes built from 3Speak's own records are the creator's (their
+ * session vouch, or a PRIVATE_READS_ADMINS account's, utils/privateReads.js);
+ * follows and hive-year read only Hive's public record and stay open. The privacy
+ * rules inside the answers (no viewer identity, small country buckets suppressed)
+ * hold either way.
  */
 const request = require('supertest');
 const testDb = require('../helpers/db');
@@ -68,11 +68,67 @@ describe('every stats route', () => {
     await request(app).get(`/analytics/${p}?username=alice`).expect(400);
   });
 
-  test('reads need no credentials: they are aggregates, the same for any caller', async () => {
+});
+
+describe('who may read them (utils/privateReads.js)', () => {
+  const { hiveAccount, fakeHiveChain } = require('../helpers/hive');
+  const threespeak = hiveAccount('threespeak');
+  const vouchFor = (user, ts = Date.now()) => ({
+    'X-Points-User': user,
+    'X-Points-Signature': threespeak.sign(`3speak-podcasts|progress-vouch|${user}|session|${ts}`),
+    'X-Points-Timestamp': String(ts),
+  });
+  const PRIVATE = ['overview', 'timeseries', 'weekly-top', 'ad-income', 'demographics'];
+  const privatePaths = PRIVATE.flatMap((p) => [`/analytics/${p}?username=alice`, `/creator-stats/${p}?username=alice`])
+    .concat(['/creator-stats/has-data?username=alice&permlink=v1', '/creator-stats/video?username=alice&permlink=v1']);
+  let warn;
+  beforeEach(async () => {
+    fakeHiveChain([threespeak]);
+    warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    require('../../utils/privateReads')._test.reset();
+    hafsql.query.mockImplementation(async (sql) => (/as head/.test(sql) ? [{ head: 1000000 }] : []));
     await addSessions(session('v1'));
+  });
+  afterEach(() => {
+    delete process.env.PRIVATE_READS_PROOF;
+    delete process.env.PRIVATE_READS_ADMINS;
+  });
+
+  test('enforced: every route over 3Speak\'s own records is a 401 without the creator\'s vouch', async () => {
+    process.env.PRIVATE_READS_PROOF = 'enforce';
+    for (const path of privatePaths) {
+      for (const headers of [{}, vouchFor('mallory'), { Authorization: `Bearer ${process.env.API_SECRET_KEY}` }]) {
+        const res = await request(app).get(path).set(headers);
+        expect([path, res.status, res.body.code]).toEqual([path, 401, 'proof_required']);
+      }
+    }
+  });
+
+  test('enforced: the creator\'s own vouch reads them, and so does a PRIVATE_READS_ADMINS account\'s', async () => {
+    process.env.PRIVATE_READS_PROOF = 'enforce';
+    process.env.PRIVATE_READS_ADMINS = 'tibfox';
+    for (const path of privatePaths) {
+      expect([path, (await request(app).get(path).set(vouchFor('alice'))).status]).toEqual([path, 200]);
+      expect([path, (await request(app).get(path).set(vouchFor('tibfox'))).status]).toEqual([path, 200]);
+    }
+    const mine = await request(app).get('/creator-stats/overview?username=ALICE').set(vouchFor('alice')).expect(200);
+    expect(mine.body.totals.sessions).toBe(1);
+  });
+
+  test('enforced: follows and hive-year (Hive\'s public record) stay open', async () => {
+    process.env.PRIVATE_READS_PROOF = 'enforce';
+    await request(app).get('/creator-stats/follows?username=alice').expect(200);
+    // Another window than the hive-year tests below read: its answer is kept 30 minutes.
+    await request(app).get('/creator-stats/hive-year?username=alice&days=7').expect(200);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  test('logged (the default): answered as before, the same for any caller, and logged', async () => {
     const anon = await request(app).get('/analytics/overview?username=alice').expect(200);
     const other = await request(app).get('/creator-stats/overview?username=ALICE').set('Authorization', 'Bearer whatever').expect(200);
     expect(other.body).toEqual(anon.body);
+    expect(warn).toHaveBeenCalledWith('[private-read] GET /analytics/overview for @alice without proof (logged)');
+    expect(warn).toHaveBeenCalledWith('[private-read] GET /creator-stats/overview for @alice without proof (logged)');
   });
 });
 

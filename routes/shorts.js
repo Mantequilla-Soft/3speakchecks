@@ -15,6 +15,7 @@ const { getUserFilters, applyUserFilters, excludeHiddenCreators } = require('../
 const { wantsHideWatched } = require('../utils/feedRank');
 const { wantsHideAi, dropAiDocs } = require('../utils/aiFilter');
 const { activeChannelsOf } = require('../utils/memberships');
+const { checkPrivateRead } = require('../utils/privateReads');
 const { getWinners } = require('../utils/effectiveTags');
 const { applyRetention } = require('../utils/retentionRank');
 const { getCurationCounts, curationBoost, keyOf, EMPTY } = require('../utils/curation');
@@ -298,8 +299,10 @@ router.get('/shorts/:username', async (req, res) => {
 
         // On the owner's own profile the client passes include_unlisted so their
         // unlisted shorts still appear (badged) and can be re-listed. Every other
-        // surface keeps the default unlisted-hidden filter.
-        const includeUnlisted = req.query.include_unlisted === '1' || req.query.include_unlisted === 'true';
+        // surface keeps the default unlisted-hidden filter. Only for the owner
+        // (utils/privateReads.js); refused, the request gets the listed ones.
+        let includeUnlisted = req.query.include_unlisted === '1' || req.query.include_unlisted === 'true';
+        if (includeUnlisted && (await checkPrivateRead(req, username)) === 'refused') includeUnlisted = false;
 
         // Count total shorts for this user
         const query = {

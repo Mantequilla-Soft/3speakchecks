@@ -25,12 +25,16 @@
  * Days are UTC. A day's Hive operations are dated from their block (3 s each),
  * counted back from HafSQL's newest block. One answer per account and range is
  * kept CREATOR_EARNINGS_CACHE_MIN minutes.
+ *
+ * Only for that account (or a PRIVATE_READS_ADMINS one), by its session vouch:
+ * utils/privateReads.js, PRIVATE_READS_PROOF.
  */
 const express = require('express');
 const { getDb } = require('../utils/db');
 const hafsql = require('../utils/hafsql');
 const { hiveRpcBatch } = require('../utils/hive');
 const { CREATOR_EARNINGS_CACHE_MIN } = require('../utils/config');
+const { requirePrivateRead } = require('../utils/privateReads');
 
 const router = express.Router();
 const HIVE_RE = /^[a-z][a-z0-9.-]{2,15}$/;
@@ -146,7 +150,7 @@ async function loadEarnings(username, days, now = Date.now()) {
 
 const cache = new Map(); // `${user}:${days}` -> { at, promise }
 
-router.get('/creator-stats/earnings', async (req, res) => {
+router.get('/creator-stats/earnings', requirePrivateRead((req) => req.query.username, { admins: true }), async (req, res) => {
   try {
     const username = String(req.query.username || '').toLowerCase();
     if (!HIVE_RE.test(username)) return res.status(400).json({ success: false, error: 'invalid username' });

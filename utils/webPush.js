@@ -20,6 +20,15 @@
  * subscriptions marked `verified`: saved with the session vouch (routes/push.js
  * proofFor) proving the browser belongs to the account. An unproven subscribe
  * still gets everything else, never chat.
+ *
+ * Bounds, so subscriptions under names nobody proved cannot crowd out real ones:
+ *   - an endpoint must be on a known browser push service (PUSH_SERVICE_HOSTS);
+ *   - one account keeps at most MAX_BROWSERS_PER_ACCOUNT browsers: a new one
+ *     pushes out the least recently seen unverified browser first, and an
+ *     unverified newcomer never pushes out a verified one (it is refused);
+ *   - one browser (endpoint) holds at most MAX_ACCOUNTS_PER_BROWSER accounts,
+ *     the least recently seen one goes;
+ *   - the workers walk verified accounts first (listSubscribers).
  */
 const webpush = require('web-push');
 const { getDb } = require('./db');
@@ -53,6 +62,31 @@ const DEFAULT_PREFS = {
   chat: true,
 };
 
+const MAX_BROWSERS_PER_ACCOUNT = 10;
+const MAX_ACCOUNTS_PER_BROWSER = 5;
+
+// The push services browsers subscribe through (Chrome, Edge, Firefox, Safari and
+// the browsers built on them). An endpoint anywhere else is not a browser's.
+const PUSH_SERVICE_HOSTS = [
+  'fcm.googleapis.com', 'android.googleapis.com',
+  'push.services.mozilla.com',
+  'notify.windows.com',
+  'push.apple.com',
+];
+
+/** Is this endpoint on a known push service (the host, or a subdomain of it)? */
+function knownPushService(endpoint) {
+  let host;
+  try {
+    const url = new URL(endpoint);
+    if (url.protocol !== 'https:' || url.username || url.password || url.port) return false;
+    host = url.hostname.toLowerCase();
+  } catch (_) {
+    return false;
+  }
+  return PUSH_SERVICE_HOSTS.some((h) => host === h || host.endsWith(`.${h}`));
+}
+
 const PUBLIC_KEY = process.env.VAPID_PUBLIC_KEY || '';
 const PRIVATE_KEY = process.env.VAPID_PRIVATE_KEY || '';
 const SUBJECT = process.env.VAPID_SUBJECT || 'mailto:admin@3speak.tv';
@@ -75,6 +109,8 @@ async function ensureIndexes() {
 /**
  * `verified`: this save came with the session vouch. A later unproven save of
  * the same browser keeps the mark (only that browser knows its endpoint).
+ * Resolves to true when the row is kept, false when the account already holds
+ * MAX_BROWSERS_PER_ACCOUNT verified browsers and this unverified one was not kept.
  */
 async function saveSubscription({ username, subscription, userAgent, verified = false }) {
   const col = getDb().collection(COLLECTION);
@@ -89,7 +125,39 @@ async function saveSubscription({ username, subscription, userAgent, verified = 
   const $setOnInsert = { createdAt: now };
   if (verified) Object.assign($set, { verified: true, verifiedAt: now });
   else $setOnInsert.verified = false;
-  await col.updateOne({ username, endpoint: subscription.endpoint }, { $set, $setOnInsert }, { upsert: true });
+  const saved = await col.findOneAndUpdate(
+    { username, endpoint: subscription.endpoint },
+    { $set, $setOnInsert },
+    { upsert: true, returnDocument: 'after', projection: { _id: 1 } },
+  );
+  const id = saved && (saved._id || (saved.value && saved.value._id));
+  await trimBrowser(col, subscription.endpoint, id);
+  return trimAccount(col, username, id);
+}
+
+const seenAt = (r) => (r.updatedAt ? new Date(r.updatedAt).getTime() : 0);
+
+/** Keep the account's newest browsers, unverified ones going first. True if `keepId` stays. */
+async function trimAccount(col, username, keepId) {
+  const rows = await col.find({ username }, { projection: { verified: 1, updatedAt: 1 } }).toArray();
+  if (rows.length <= MAX_BROWSERS_PER_ACCOUNT) return true;
+  const isNew = (r) => keepId && String(r._id) === String(keepId);
+  // Unverified before verified; within each, least recently seen first. The row
+  // just saved is the most recent, so it only goes when nothing else may.
+  const order = rows.slice().sort((a, b) => (Number(!!a.verified) - Number(!!b.verified))
+    || (Number(isNew(a)) - Number(isNew(b))) || (seenAt(a) - seenAt(b)));
+  const drop = order.slice(0, rows.length - MAX_BROWSERS_PER_ACCOUNT);
+  await col.deleteMany({ _id: { $in: drop.map((r) => r._id) } });
+  return !drop.some(isNew);
+}
+
+/** One browser, at most MAX_ACCOUNTS_PER_BROWSER accounts: the least recently seen go. */
+async function trimBrowser(col, endpoint, keepId) {
+  const rows = await col.find({ endpoint }, { projection: { updatedAt: 1 } }).toArray();
+  if (rows.length <= MAX_ACCOUNTS_PER_BROWSER) return;
+  const others = rows.filter((r) => !keepId || String(r._id) !== String(keepId)).sort((a, b) => seenAt(a) - seenAt(b));
+  const drop = others.slice(0, rows.length - MAX_ACCOUNTS_PER_BROWSER);
+  await col.deleteMany({ _id: { $in: drop.map((r) => r._id) } });
 }
 
 /** Of `usernames`, those with at least one verified browser (chat goes only there). */
@@ -104,8 +172,16 @@ async function removeSubscription({ username, endpoint }) {
   return res.deletedCount;
 }
 
+/**
+ * Every account with a subscription, those with a verified browser first: the
+ * workers that only reach the first few hundred (services/pushHive.js,
+ * services/liveNotify.js) serve proven accounts before unproven names.
+ */
 async function listSubscribers() {
-  return getDb().collection(COLLECTION).distinct('username');
+  const col = getDb().collection(COLLECTION);
+  const [proven, all] = await Promise.all([col.distinct('username', { verified: true }), col.distinct('username')]);
+  const first = new Set(proven);
+  return [...proven, ...all.filter((u) => !first.has(u))];
 }
 
 /** Per-person, not per-device: the choice is about content, not hardware. */
@@ -161,6 +237,9 @@ async function sendToUser(username, payload, { verifiedOnly = false } = {}) {
 module.exports = {
   COLLECTION,
   KINDS,
+  MAX_BROWSERS_PER_ACCOUNT,
+  MAX_ACCOUNTS_PER_BROWSER,
+  knownPushService,
   DEFAULT_PREFS,
   getPrefs,
   savePrefs,

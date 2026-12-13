@@ -3,9 +3,11 @@
  * interleaved into the home feed. Against a real MongoDB, with the Hive read
  * (condenser get_content) answered by the fake chain.
  *
- * The snaps feed holds its three small collections in feedCache; every write here
- * drops its own cache entry, so a hide or an interaction applies on the very next
- * request. Those are the behaviours that matter most and are tested end to end.
+ * The snaps feed holds the fresh snaps in feedCache, and each viewer's hides and
+ * interactions per viewer; every write here drops the writer's entry, so a hide or
+ * an interaction applies on the very next request. Those are the behaviours that
+ * matter most and are tested end to end, with the bounds on what one account can
+ * store and who may write (utils/claimedUser.js).
  */
 jest.mock('../../utils/hive', () => require('./_hiveMock').create());
 
@@ -15,6 +17,7 @@ const { buildApp } = require('../helpers/app');
 const { fakeHiveChain } = require('../helpers/hive');
 const F = require('./_fixtures');
 const hive = require('../../utils/hive');
+const { trustThreespeak, vouchHeaders, withProofMode } = require('../helpers/vouch');
 
 const db = testDb.use();
 const app = buildApp(['/', require('../../routes/snaps')]);
@@ -217,5 +220,107 @@ describe('per-viewer hides and interactions apply on the next request', () => {
     ['post', '/snaps/interaction', { user: 'viewer', author: 'a' }],
   ])('%s %s with missing fields is a 400', async (method, path, body) => {
     await request(app)[method](path).send(body).expect(400);
+  });
+});
+
+describe('what one account can store, and who may write it', () => {
+  const interactions = () => db().collection('snap-interactions');
+  const hidden = () => db().collection('snap-hidden');
+  beforeEach(async () => {
+    await snaps().insertMany([snap('writer', 'fresh', { created: F.hoursAgo(2) }), snap('writer', 'old', { created: F.daysAgo(8) })]);
+  });
+
+  test('an interaction is kept only for an indexed snap still in the feed window', async () => {
+    await request(app).post('/snaps/interaction').send({ user: 'viewer', author: 'writer', permlink: 'fresh' }).expect(200, { success: true });
+    for (const permlink of ['old', 'never-indexed']) {
+      await request(app).post('/snaps/interaction').send({ user: 'viewer', author: 'writer', permlink }).expect(200, { success: true, recorded: false });
+    }
+    expect(await interactions().distinct('_id')).toEqual(['viewer:writer/fresh']);
+  });
+
+  test.each([
+    ['/snaps/interaction', { user: 'viewer', author: 'writer', permlink: 'has space' }],
+    ['/snaps/interaction', { user: 'v'.repeat(40), author: 'writer', permlink: 'fresh' }],
+    ['/snaps/hide', { user: 'viewer', author: 'writer', permlink: 'p'.repeat(300) }],
+    ['/snaps/hide-creator', { user: 'viewer', author: 'not a name' }],
+  ])('%s refuses %j with a 400 and stores nothing', async (path, body) => {
+    await request(app).post(path).send(body).expect(400);
+    expect(await interactions().countDocuments() + await hidden().countDocuments()).toBe(0);
+  });
+
+  test('interactions and post hides expire a day after the feed window; creator hides stay', async () => {
+    await feed().expect(200); // creates the indexes
+    const ttl = async (coll) => (await coll.indexes()).find((i) => i.key.at === 1);
+    expect(await ttl(interactions())).toMatchObject({ expireAfterSeconds: 8 * 24 * 3600 });
+    expect(await ttl(hidden())).toMatchObject({ expireAfterSeconds: 8 * 24 * 3600, partialFilterExpression: { type: 'post' } });
+  });
+
+  test('at most 1000 of each per account: a new one is a 409, a repeat or an undo is fine, other accounts unaffected', async () => {
+    const many = (type) => Array.from({ length: 1000 }, (_, i) => ({ _id: `viewer:${type}:x${i}`, user: 'viewer', type, owner: `x${i}`, permlink: type === 'post' ? 'p' : null, at: new Date() }));
+    await hidden().insertMany([...many('post'), ...many('creator')]);
+    expect((await request(app).post('/snaps/hide').send({ user: 'viewer', author: 'writer', permlink: 'fresh' }).expect(409)).body.code).toBe('limit');
+    expect((await request(app).post('/snaps/hide-creator').send({ user: 'viewer', author: 'writer' }).expect(409)).body.code).toBe('limit');
+    await request(app).post('/snaps/hide-creator').send({ user: 'viewer', author: 'x5' }).expect(200);
+    await request(app).delete('/snaps/hide-creator').send({ user: 'viewer', author: 'x5' }).expect(200);
+    await request(app).post('/snaps/hide-creator').send({ user: 'viewer', author: 'writer' }).expect(200);
+    await request(app).post('/snaps/hide').send({ user: 'other', author: 'writer', permlink: 'fresh' }).expect(200);
+
+    await interactions().insertMany(Array.from({ length: 1000 }, (_, i) => ({ _id: `viewer:z/${i}`, user: 'viewer', key: `z/${i}`, at: new Date() })));
+    expect((await request(app).post('/snaps/interaction').send({ user: 'viewer', author: 'writer', permlink: 'fresh' }).expect(409)).body.code).toBe('limit');
+  });
+
+  test('the feed reads only the viewer\'s own rows, never a whole collection', async () => {
+    const { Collection } = require('mongodb');
+    await interactions().insertMany(Array.from({ length: 50 }, (_, i) => ({ _id: `someone${i}:writer/fresh`, user: `someone${i}`, key: 'writer/fresh', at: new Date() })));
+    const find = jest.spyOn(Collection.prototype, 'find');
+    const res = await feed({ currentuser: 'viewer' }).expect(200);
+    expect(res.body.snaps.map((x) => x.permlink)).toEqual(['fresh']);
+    const reads = find.mock.calls
+      .map((args, i) => ({ coll: find.mock.contexts[i].collectionName, filter: args[0] }))
+      .filter((r) => r.coll === 'snap-interactions' || r.coll === 'snap-hidden');
+    expect(reads).toEqual([
+      { coll: 'snap-hidden', filter: { user: 'viewer' } },
+      { coll: 'snap-interactions', filter: { user: 'viewer' } },
+    ]);
+  });
+
+  describe('CLAIMED_USER_PROOF', () => {
+    beforeEach(() => trustThreespeak());
+    const writes = [
+      ['post', '/snaps/interaction', { user: 'viewer', author: 'writer', permlink: 'fresh' }],
+      ['post', '/snaps/hide', { user: 'viewer', author: 'writer', permlink: 'fresh' }],
+      ['delete', '/snaps/hide', { user: 'viewer', author: 'writer', permlink: 'fresh' }],
+      ['post', '/snaps/hide-creator', { user: 'viewer', author: 'writer' }],
+      ['delete', '/snaps/hide-creator', { user: 'viewer', author: 'writer' }],
+    ];
+
+    test('log (the default): every write still works without proof, one line each', async () => {
+      await withProofMode(undefined, async (lines) => {
+        for (const [method, path, body] of writes) await request(app)[method](path).send(body).expect(200);
+        expect(lines()).toEqual([
+          '[claimed-user] POST /snaps/interaction as @viewer without proof (logged)',
+          '[claimed-user] POST /snaps/hide as @viewer without proof (logged)',
+          '[claimed-user] DELETE /snaps/hide as @viewer without proof (logged)',
+          '[claimed-user] POST /snaps/hide-creator as @viewer without proof (logged)',
+          '[claimed-user] DELETE /snaps/hide-creator as @viewer without proof (logged)',
+        ]);
+      });
+    });
+
+    test('enforce: without the vouch, or with someone else\'s, a 401 and nothing stored; with it, stored', async () => {
+      await withProofMode('enforce', async () => {
+        for (const [method, path, body] of writes) {
+          for (const headers of [{}, vouchHeaders('mallory')]) {
+            expect((await request(app)[method](path).set(headers).send(body).expect(401)).body.code).toBe('proof_required');
+          }
+        }
+        expect(await interactions().countDocuments() + await hidden().countDocuments()).toBe(0);
+        for (const [method, path, body] of writes.filter(([m]) => m === 'post')) {
+          await request(app)[method](path).set(vouchHeaders('viewer')).send(body).expect(200);
+        }
+      });
+      expect(await interactions().countDocuments()).toBe(1);
+      expect(await hidden().countDocuments()).toBe(2);
+    });
   });
 });

@@ -201,6 +201,9 @@ const EXPORT_ONLY = [
   { coll: 'points-awards', field: 'user', scope: 'points' },
   { coll: 'points-shop-orders', field: 'user', scope: 'points' },
   { coll: 'points-shop-orders', field: 'target', scope: 'points' },
+  // Which content request each post a creator delivered was given for (one post pays
+  // one request, services/points/shopAccount.js): kept with the orders it paid.
+  { coll: 'points-request-deliveries', field: 'creator', scope: 'points' },
   { coll: 'points-membership-pays', field: 'user', scope: 'points' },
   { coll: 'points-membership-collects', field: 'channel', scope: 'points' },
   { coll: 'audio_length_grants', field: 'user', scope: 'points' },

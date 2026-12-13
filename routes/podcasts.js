@@ -20,7 +20,9 @@
  * (directories: utils/podcastDirectories.js)
  *   GET  /podcasts/discover                        most followed + recently followed shows
  *   GET  /podcasts/art/:token/:px.jpg              cover art, see utils/podcastArt.js
- *   GET  /podcasts/progress?user=&ids=|&feed=      how far the user got in episodes
+ *   GET  /podcasts/progress?user=&ids=|&feed=      how far the user got in episodes: only
+ *                           for that user (their session vouch in the X-Points-* headers,
+ *                           utils/privateReads.js, PRIVATE_READS_PROOF)
  *   POST /podcasts/progress                        save that (session vouch, below)
  *   POST /podcasts/bundle   { urls, cursor?, limit?, feed_id?, season? }   the shows a
  *                           3Speak playlist names and their episodes merged by date
@@ -74,6 +76,7 @@ const { artToken, urlFromToken, renderArt, SIZES } = require('../utils/podcastAr
 const podcastFeeds = require('../services/podcastFeeds');
 const directories = require('../utils/podcastDirectories');
 const { MAX_PLAYLIST_FEEDS, feedRefs, findFeedsFor, internalOwner } = require('../utils/playlistFeeds');
+const { checkPrivateRead, refuse } = require('../utils/privateReads');
 
 const router = express.Router();
 const { FEEDS, EPISODES, SUBS, PROGRESS } = podcastFeeds.collections;
@@ -1003,6 +1006,8 @@ const presentProgress = (rows) => Object.fromEntries(rows.map((r) => [r.ep, { po
 router.get('/progress', async (req, res) => {
   const user = userOf(req.query.user);
   if (!USER_RE.test(user)) return res.status(400).json({ success: false, error: 'invalid user' });
+  // A listener's progress is theirs alone, like the Continue listening list below.
+  if ((await checkPrivateRead(req, user)) === 'refused') return refuse(res);
   const q = { user };
   if (req.query.feed) {
     if (!ID_RE.test(String(req.query.feed))) return res.status(400).json({ success: false, error: 'invalid feed' });

@@ -479,6 +479,7 @@ describe('content requests', () => {
     expect((await send('post', `/points/requests/${id}/deliver`, 'alice', { permlink: 'Bad Link' })).status).toBe(400);
     expect((await send('post', `/points/requests/${id}/deliver`, 'alice')).status).toBe(400);
     expect((await send('post', `/points/requests/${id}/fly`, 'alice')).status).toBe(404);
+    await db().collection('embed-video').insertOne({ owner: 'alice', permlink: 'wv-asset', hive_permlink: 'witness-video', status: 'published', createdAt: new Date() });
     const d = await send('post', `/points/requests/${id}/deliver`, 'alice', { permlink: 'witness-video' });
     expect(d.body.request).toMatchObject({ state: 'delivered', permlink: 'witness-video' });
     expect((await send('post', `/points/requests/${id}/deliver`, 'alice', { permlink: 'again' })).status).toBe(409);
@@ -509,12 +510,187 @@ describe('content requests', () => {
   test('time runs out: delivered pays the creator, never delivered comes back', async () => {
     const a = (await shop('request', { creator: 'alice', text: 'One', amount: 2000 })).body.order.id;
     const b = (await shop('request', { creator: 'bob', text: 'Two', amount: 3000 })).body.order.id;
+    await db().collection('embed-video').insertOne({ owner: 'alice', permlink: 'one', status: 'published', createdAt: new Date() });
     await send('post', `/points/requests/${a}/deliver`, 'alice', { permlink: 'one' }).expect(200);
     await shopLib.sweepShop(Date.now() + 15 * DAY);
     expect(bal('alice')).toBe(102000);
     expect(bal('bob')).toBe(100000);
     expect(bal('fan')).toBe(98000);
     expect((await orders().findOne({ id: b })).status).toBe('refunded');
+  });
+});
+
+describe('content requests: what is delivered has to be there', () => {
+  const hive = require('../../utils/hive');
+  const ask = async (creator = 'alice') => (await shop('request', { creator, text: 'A video please', amount: 2000 })).body.order.id;
+  const deliver = (id, permlink, who = 'alice') => send('post', `/points/requests/${id}/deliver`, who, { permlink });
+  const later = (ms = 1000) => new Date(Date.now() + ms);
+  const video = (over = {}) => db().collection('embed-video').insertOne({
+    owner: 'alice', permlink: 'asset-1', hive_permlink: 'my-video', status: 'published', createdAt: later(), ...over,
+  });
+  /** What the Hive node answers to the one get_content call. */
+  const node = (answer) => jest.spyOn(hive, 'hiveRpcBatch').mockResolvedValue(answer);
+  const onHive = (over = {}) => [{ id: 1, result: {
+    author: 'alice', permlink: 'on-hive', parent_author: '', created: later(60000).toISOString().slice(0, 19), ...over,
+  } }];
+  const NO_SUCH_POST = [{ id: 1, error: { message: 'Post alice/x does not exist' } }];
+  const stateOf = async (id) => (await orders().findOne({ id })).data.state;
+
+  test('a published 3Speak upload of the creator, by its Hive or its own permlink: Hive is not asked', async () => {
+    const chain = node([]);
+    const a = await ask();
+    await video();
+    expect((await deliver(a, 'my-video')).body.request).toMatchObject({ state: 'delivered', permlink: 'my-video' });
+    const b = await ask();
+    await db().collection('embed-audio').insertOne({ owner: 'alice', permlink: 'aud-1', post_permlink: 'my-song', status: 'published', createdAt: later() });
+    expect((await deliver(b, 'aud-1')).body.request).toMatchObject({ state: 'delivered', permlink: 'aud-1' });
+    expect(chain).not.toHaveBeenCalled();
+  });
+
+  test('a top-level Hive post of the creator, made after the request', async () => {
+    const chain = node(onHive());
+    const id = await ask();
+    expect((await deliver(id, 'on-hive')).body.request).toMatchObject({ state: 'delivered', permlink: 'on-hive' });
+    expect(chain).toHaveBeenCalledWith([expect.objectContaining({ method: 'condenser_api.get_content', params: ['alice', 'on-hive'] })]);
+  });
+
+  test.each([
+    ['no such post', 'on-hive', () => node(NO_SUCH_POST), 400, 'no_post'],
+    ['a deleted post (an empty author)', 'on-hive', () => node(onHive({ author: '' })), 400, 'no_post'],
+    ['a comment, not a post', 'on-hive', () => node(onHive({ parent_author: 'bob' })), 400, 'not_a_post'],
+    ['a post older than the request', 'on-hive', () => node(onHive({ created: '2020-01-01T00:00:00' })), 409, 'too_old'],
+    ['an upload made before the request', 'my-video', () => video({ createdAt: new Date(Date.now() - DAY) }), 409, 'too_old'],
+    ['another account\'s upload', 'my-video', () => { node(NO_SUCH_POST); return video({ owner: 'bob' }); }, 400, 'no_post'],
+    ['an upload not published yet', 'my-video', () => { node(NO_SUCH_POST); return video({ status: 'uploading' }); }, 400, 'no_post'],
+    ['an upload posted on Hive by another account', 'my-video', () => { node(NO_SUCH_POST); return video({ hive_author: 'carol' }); }, 400, 'no_post'],
+  ])('%s is refused, and the request stays open', async (_label, permlink, setUp, status, code) => {
+    const id = await ask();
+    await setUp();
+    const res = await deliver(id, permlink);
+    expect(res.status).toBe(status);
+    expect(res.body.code).toBe(code);
+    expect(await stateOf(id)).toBe('open');
+    expect(await db().collection('points-request-deliveries').countDocuments()).toBe(0);
+  });
+
+  test('a Hive node that cannot answer delivers nothing and refuses nothing: 503, try again', async () => {
+    const id = await ask();
+    node([]);
+    let res = await deliver(id, 'on-hive');
+    expect(res.status).toBe(503);
+    expect(res.body.code).toBe('unavailable');
+    jest.spyOn(hive, 'hiveRpcBatch').mockRejectedValue(new Error('socket hang up'));
+    expect((await deliver(id, 'on-hive')).status).toBe(503);
+    node([{ id: 1, error: { message: 'Internal Error' } }]);
+    expect((await deliver(id, 'on-hive')).status).toBe(503);
+    expect(await stateOf(id)).toBe('open');
+    node(onHive());
+    res = await deliver(id, 'on-hive');
+    expect(res.status).toBe(200);
+    expect(await stateOf(id)).toBe('delivered');
+  });
+
+  test('one post pays one request, by either of its names; a refund frees it', async () => {
+    node(NO_SUCH_POST);
+    const [a, b] = [await ask(), await ask()];
+    await video();
+    await deliver(a, 'my-video').expect(200);
+    for (const name of ['my-video', 'asset-1']) {
+      const res = await deliver(b, name);
+      expect(res.status).toBe(409);
+      expect(res.body.code).toBe('used');
+    }
+    expect(await stateOf(b)).toBe('open');
+    // Turned down after all: the asker gets the points back, and the post is free again.
+    await send('post', `/points/requests/${a}/decline`, 'alice').expect(200);
+    await deliver(b, 'asset-1').expect(200);
+    expect(await stateOf(b)).toBe('delivered');
+  });
+
+  test('two requests given one post at the same moment: one is delivered', async () => {
+    node(NO_SUCH_POST);
+    const [a, b] = [await ask(), await ask()];
+    await video();
+    const res = await Promise.all([deliver(a, 'my-video'), deliver(b, 'my-video')]);
+    expect(res.map((r) => r.status).sort()).toEqual([200, 409]);
+    expect([await stateOf(a), await stateOf(b)].sort()).toEqual(['delivered', 'open']);
+  });
+
+  test('a claim that never reached its request is free again after a while', async () => {
+    node(NO_SUCH_POST);
+    const [a, b] = [await ask(), await ask()];
+    await video();
+    // `a` claimed the post and stopped before it was marked delivered.
+    await db().collection('points-request-deliveries').insertOne({ creator: 'alice', permlink: 'my-video', order: a, at: Date.now() });
+    expect((await deliver(b, 'my-video')).status).toBe(409);
+    await db().collection('points-request-deliveries').updateOne({ order: a }, { $set: { at: Date.now() - 5 * 60 * 1000 } });
+    await deliver(b, 'my-video').expect(200);
+    expect(await db().collection('points-request-deliveries').findOne({ permlink: 'my-video' })).toMatchObject({ order: b });
+  });
+
+  test('one request given two posts at the same moment: one is delivered, the other post stays free', async () => {
+    node(NO_SUCH_POST);
+    const [a, b] = [await ask(), await ask()];
+    await video();
+    await video({ permlink: 'asset-2', hive_permlink: 'second' });
+    const res = await Promise.all([deliver(a, 'my-video'), deliver(a, 'second')]);
+    expect(res.map((r) => r.status).sort()).toEqual([200, 409]);
+    expect(await db().collection('points-request-deliveries').countDocuments()).toBe(1);
+    const left = (await orders().findOne({ id: a })).data.permlink === 'my-video' ? 'second' : 'my-video';
+    await deliver(b, left).expect(200);
+  });
+
+  test('a request\'s own claim left from an earlier try does not stand in its way', async () => {
+    node(NO_SUCH_POST);
+    const id = await ask();
+    await video();
+    await db().collection('points-request-deliveries').insertOne({ creator: 'alice', permlink: 'my-video', order: id, at: Date.now() });
+    await deliver(id, 'asset-1').expect(200);
+  });
+
+  test('the database or a node that cannot say is never a yes or a no', async () => {
+    const { checkDelivery, deliveryStillThere } = require('../../services/points/requestDelivery');
+    const dbModule = require('../../utils/db');
+    const since = Date.now();
+    jest.spyOn(dbModule, 'getDb').mockReturnValue({ collection: () => ({ findOne: async () => { throw new Error('down'); } }) });
+    await expect(checkDelivery({ creator: 'alice', permlink: 'p', since })).rejects.toMatchObject({ status: 503, code: 'unavailable' });
+    expect(await deliveryStillThere('alice', 'p')).toBeNull();
+    // No database at all: only Hive can say.
+    dbModule.getDb.mockReturnValue(null);
+    node(onHive({ permlink: 'p' }));
+    await expect(checkDelivery({ creator: 'alice', permlink: 'p', since })).resolves.toEqual({ key: 'p' });
+    node(onHive({ created: 'not a date' }));
+    await expect(checkDelivery({ creator: 'alice', permlink: 'p', since })).rejects.toMatchObject({ status: 503 });
+    // Somebody else's post under that name is not the creator's.
+    node(onHive({ author: 'bob' }));
+    await expect(checkDelivery({ creator: 'alice', permlink: 'p', since })).rejects.toMatchObject({ status: 400, code: 'no_post' });
+    expect(await deliveryStillThere('alice', 'p')).toBe(false);
+    node([]);
+    expect(await deliveryStillThere('alice', 'p')).toBeNull();
+  });
+
+  test('before the review week pays, the delivered post is checked again', async () => {
+    node(onHive());
+    const [kept, gone] = [await ask(), await ask()];
+    await deliver(kept, 'on-hive').expect(200);
+    node(onHive({ permlink: 'other' }));
+    await deliver(gone, 'other').expect(200);
+    // No node answers: nobody is paid or refunded, both wait for the next try.
+    node([]);
+    await shopLib.sweepShop(Date.now() + 8 * DAY);
+    for (const id of [kept, gone]) {
+      const o = await orders().findOne({ id });
+      expect(o.status).toBe('held');
+      expect(o.expiresAt).toBeGreaterThan(Date.now());
+    }
+    expect(bal('alice')).toBe(100000);
+    // Answered: the post that is there pays, the one removed since comes back.
+    jest.spyOn(hive, 'hiveRpcBatch').mockImplementation(async ([call]) => (call.params[1] === 'other' ? NO_SUCH_POST : onHive()));
+    await shopLib.sweepShop(Date.now() + 9 * DAY);
+    expect((await orders().findOne({ id: kept })).status).toBe('done');
+    expect(await orders().findOne({ id: gone })).toMatchObject({ status: 'refunded', reason: 'What was delivered is no longer there.' });
+    expect(bal('alice')).toBe(102000);
+    expect(bal('fan')).toBe(98000);
   });
 });
 
