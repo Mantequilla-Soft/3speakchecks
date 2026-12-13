@@ -6,7 +6,9 @@
  *
  *   POST /reach/seen  { rate, items: [{ a, p, s }] }   cards seen (sampled)
  *   POST /reach/open  { a, p, s }                      a video opened from s
- *   GET  /creator-stats/reach?username=&days=&content=  the creator's numbers
+ *   GET  /creator-stats/reach?username=&days=&content=  the creator's numbers: only
+ *        for that creator (or a PRIVATE_READS_ADMINS account), by their session
+ *        vouch (utils/privateReads.js, PRIVATE_READS_PROOF)
  *
  * The names stay clear of "analytics", "impression" and "track": blocker lists
  * match those words in URLs and would silently drop the requests.
@@ -36,6 +38,7 @@ const { getDb } = require('../utils/db');
 const { clientIp } = require('../utils/clientIp');
 const { isCrawlerUa } = require('../utils/crawlerUa');
 const { isDatacenterIp } = require('../utils/datacenterIp');
+const { requirePrivateRead } = require('../utils/privateReads');
 const {
   CARD_REACH_COLLECTION, CARD_REACH_TTL_DAYS, CARD_REACH_RATES,
   CARD_REACH_SEEN_PER_HOUR, CARD_REACH_OPEN_WINDOW_MIN, ENABLE_MONGO_WRITES,
@@ -313,7 +316,7 @@ async function loadReach(username, days, content) {
   };
 }
 
-router.get('/creator-stats/reach', async (req, res) => {
+router.get('/creator-stats/reach', requirePrivateRead((req) => req.query.username, { admins: true }), async (req, res) => {
   try {
     const username = String(req.query.username || '').toLowerCase();
     if (!HIVE_RE.test(username)) return res.status(400).json({ success: false, error: 'invalid username' });

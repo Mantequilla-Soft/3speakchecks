@@ -97,15 +97,18 @@ const REFUSAL = { message: 'Sign in as this account to see this.', code: 'proof_
 /** The 401 a refused private read answers with. */
 const refuse = (res) => res.status(401).json(REFUSAL);
 
+// A Hive account name, or a warm-up handle (`~name`) as utils/progressVouch.js takes them.
+const ACCOUNT_RE = /^(?:[a-z][a-z0-9.-]{2,15}|~[a-z0-9][a-z0-9.-]{1,31})$/;
+
 /**
  * Middleware: `userOf(req)` names the account whose data the route reads. A
  * request without proof goes on (logged) or gets the 401, by PRIVATE_READS_PROOF.
- * When `userOf` gives nothing, the route itself answers (its own 400).
+ * When `userOf` gives no account name, the route itself answers (its own 400).
  */
 function requirePrivateRead(userOf, opts = {}) {
     return async (req, res, next) => {
         const user = accountOf(userOf(req));
-        if (!user) return next();
+        if (!ACCOUNT_RE.test(user)) return next();
         if ((await checkPrivateRead(req, user, opts)) === 'refused') return refuse(res);
         return next();
     };

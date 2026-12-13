@@ -4,6 +4,10 @@
  * snapievideoplayer backend) joined with Hive votes/comments + GeoLite2 geo.
  *
  * Owner-scoped by `username`; the frontend only shows this on your own profile.
+ * Every route built from 3Speak's own records (watch and listen sessions, ad
+ * payouts) is only for that account, or the PRIVATE_READS_ADMINS accounts, by
+ * their session vouch (utils/privateReads.js, PRIVATE_READS_PROOF). follows and
+ * hive-year stay open: they only read Hive's public record (HafSQL).
  *
  *   GET /analytics/overview       → totals + metrics + best-performing videos
  *   GET /analytics/timeseries     → daily watch-time / views for a trend chart
@@ -36,6 +40,10 @@ const router = express.Router();
 const geoip = require('geoip-lite');
 const { getDb } = require('../utils/db');
 const { hiveRpcBatch } = require('../utils/hive');
+const { requirePrivateRead } = require('../utils/privateReads');
+
+// The account's own stats: its session vouch, or an admin's (utils/privateReads.js).
+const ownStats = requirePrivateRead((req) => req.query.username, { admins: true });
 
 const HIVE_RE = /^[a-z][a-z0-9.-]{2,15}$/;
 const ID_RE = /^[a-z0-9._-]+$/i;
@@ -352,7 +360,7 @@ function fmtVideo(v, meta, eng) {
 }
 
 // GET /analytics/overview?username=X&days=&content=
-router.get(['/analytics/overview', '/creator-stats/overview'], async (req, res) => {
+router.get(['/analytics/overview', '/creator-stats/overview'], ownStats, async (req, res) => {
   try {
     const username = String(req.query.username || '').toLowerCase();
     if (!HIVE_RE.test(username)) return res.status(400).json({ success: false, error: 'invalid username' });
@@ -418,7 +426,7 @@ router.get(['/analytics/overview', '/creator-stats/overview'], async (req, res) 
 });
 
 // GET /analytics/timeseries?username=X&days=&content=  → daily watch-time + views
-router.get(['/analytics/timeseries', '/creator-stats/timeseries'], async (req, res) => {
+router.get(['/analytics/timeseries', '/creator-stats/timeseries'], ownStats, async (req, res) => {
   try {
     const username = String(req.query.username || '').toLowerCase();
     if (!HIVE_RE.test(username)) return res.status(400).json({ success: false, error: 'invalid username' });
@@ -458,7 +466,7 @@ router.get(['/analytics/timeseries', '/creator-stats/timeseries'], async (req, r
 // start, ISO weeks), the videos that earned the most watch time in it, best
 // first: { weeks: { "YYYY-MM-DD": [{ permlink, title, thumbnail, short, watchSeconds }] } }.
 // The yearly recap shows them next to a week's bar.
-router.get(['/analytics/weekly-top', '/creator-stats/weekly-top'], async (req, res) => {
+router.get(['/analytics/weekly-top', '/creator-stats/weekly-top'], ownStats, async (req, res) => {
   try {
     const username = String(req.query.username || '').toLowerCase();
     if (!HIVE_RE.test(username)) return res.status(400).json({ success: false, error: 'invalid username' });
@@ -512,7 +520,7 @@ router.get(['/analytics/weekly-top', '/creator-stats/weekly-top'], async (req, r
 // A payout to someone who earned as a creator AND a viewer in one period is a
 // single transfer (memo kind "creator+viewer"); this is what splits it. The
 // yearly recap uses it; the amounts themselves are public on chain anyway.
-router.get(['/analytics/ad-income', '/creator-stats/ad-income'], async (req, res) => {
+router.get(['/analytics/ad-income', '/creator-stats/ad-income'], ownStats, async (req, res) => {
   try {
     const username = String(req.query.username || '').toLowerCase();
     if (!HIVE_RE.test(username)) return res.status(400).json({ success: false, error: 'invalid username' });
@@ -532,6 +540,7 @@ router.get(['/analytics/ad-income', '/creator-stats/ad-income'], async (req, res
   }
 });
 
+// Open to anyone, like the follow lists on every Hive front end: HafSQL only.
 // GET /creator-stats/follows?username=X&days=  → who started following the
 // account in the window and still follows, and whom the account started
 // following and still follows, newest first, from HafSQL's follow table (it
@@ -559,6 +568,7 @@ router.get(['/analytics/follows', '/creator-stats/follows'], async (req, res) =>
   }
 });
 
+// Open to anyone: votes, replies, rewards and transfers are all on Hive's public record.
 // GET /creator-stats/hive-year?username=X&days=  → the account's year on Hive
 // from HafSQL, for the yearly recap (it used to page through account history
 // in the browser, up to 40 requests for busy accounts):
@@ -636,7 +646,7 @@ router.get(['/analytics/hive-year', '/creator-stats/hive-year'], async (req, res
 });
 
 // GET /analytics/has-data?username=X&permlink=Y
-router.get(['/analytics/has-data', '/creator-stats/has-data'], async (req, res) => {
+router.get(['/analytics/has-data', '/creator-stats/has-data'], ownStats, async (req, res) => {
   try {
     const username = String(req.query.username || '').toLowerCase();
     const permlink = String(req.query.permlink || '').trim();
@@ -656,7 +666,7 @@ router.get(['/analytics/has-data', '/creator-stats/has-data'], async (req, res) 
 
 // GET /analytics/video?username=X&permlink=Y[&kind=audio]  (all-time; retention + most-replayed)
 // kind=audio reads an audio upload's listening sessions and its listen heatmap.
-router.get(['/analytics/video', '/creator-stats/video'], async (req, res) => {
+router.get(['/analytics/video', '/creator-stats/video'], ownStats, async (req, res) => {
   try {
     const username = String(req.query.username || '').toLowerCase();
     const permlink = String(req.query.permlink || '').trim();
@@ -732,7 +742,7 @@ router.get(['/analytics/video', '/creator-stats/video'], async (req, res) => {
 });
 
 // GET /analytics/demographics?username=X&days=&content=
-router.get(['/analytics/demographics', '/creator-stats/demographics'], async (req, res) => {
+router.get(['/analytics/demographics', '/creator-stats/demographics'], ownStats, async (req, res) => {
   try {
     const username = String(req.query.username || '').toLowerCase();
     if (!HIVE_RE.test(username)) return res.status(400).json({ success: false, error: 'invalid username' });

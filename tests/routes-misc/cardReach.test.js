@@ -139,4 +139,39 @@ describe('GET /creator-stats/reach', () => {
   test('a bad username is refused', async () => {
     await request(app).get('/creator-stats/reach?username=X').expect(400);
   });
+
+  describe('who may read it (utils/privateReads.js)', () => {
+    const { hiveAccount, fakeHiveChain } = require('../helpers/hive');
+    const threespeak = hiveAccount('threespeak');
+    const vouchFor = (user, ts = Date.now()) => ({
+      'X-Points-User': user,
+      'X-Points-Signature': threespeak.sign(`3speak-podcasts|progress-vouch|${user}|session|${ts}`),
+      'X-Points-Timestamp': String(ts),
+    });
+    let warn;
+    beforeEach(() => {
+      fakeHiveChain([threespeak]);
+      warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+      require('../../utils/privateReads')._test.reset();
+    });
+    afterEach(() => {
+      delete process.env.PRIVATE_READS_PROOF;
+      delete process.env.PRIVATE_READS_ADMINS;
+    });
+
+    test('enforced: the creator\'s or an admin\'s vouch reads it, anything else is a 401', async () => {
+      process.env.PRIVATE_READS_PROOF = 'enforce';
+      process.env.PRIVATE_READS_ADMINS = 'tibfox';
+      for (const headers of [{}, vouchFor('mallory'), { Authorization: `Bearer ${process.env.API_SECRET_KEY}` }]) {
+        expect((await request(app).get('/creator-stats/reach?username=badadib').set(headers).expect(401)).body.code).toBe('proof_required');
+      }
+      expect((await request(app).get('/creator-stats/reach?username=badadib&days=28').set(vouchFor('badadib')).expect(200)).body.totals.impressions).toBeGreaterThan(0);
+      await request(app).get('/creator-stats/reach?username=badadib&days=28').set(vouchFor('tibfox')).expect(200);
+    });
+
+    test('logged (the default): answered as before, and logged', async () => {
+      await request(app).get('/creator-stats/reach?username=badadib').expect(200);
+      expect(warn).toHaveBeenCalledWith('[private-read] GET /creator-stats/reach for @badadib without proof (logged)');
+    });
+  });
 });

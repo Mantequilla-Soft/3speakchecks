@@ -89,8 +89,10 @@ describe('enforced', () => {
     await request(appWith()).get('/things/alice').set(vouchFor('tibfox')).expect(401);
   });
 
-  test('a route that names no account answers for itself', async () => {
+  test('a route that names no account, or no valid one, answers for itself', async () => {
     await request(appWith()).get('/a/stats').expect(200);
+    await request(appWith()).get('/a/stats?username=Not%20Valid').expect(200);
+    await request(appWith()).get('/a/stats?username=a&username=b').expect(200);
   });
 
   test('refusals are logged as refused', async () => {
