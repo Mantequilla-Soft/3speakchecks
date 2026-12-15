@@ -589,7 +589,7 @@ incubation service; these routes pass reads through to it.
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
-| POST | `/reports` | | Report a live stream into the moderation queue |
+| POST | `/reports` | | Report a video, short, comment, account or live stream into the moderation queue; the reporter is named only with the session vouch (X-Points-*), else `anonymous` |
 | POST | `/reviews` | | Product feedback, optionally with a private screenshot |
 | POST | `/client-errors` | | Frontend page-error reports (no account name, no IP) |
 | GET | `/gdpr-request/scope` | | What data is tied to an account |
