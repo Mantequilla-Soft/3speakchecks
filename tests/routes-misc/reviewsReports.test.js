@@ -1,7 +1,9 @@
 /**
- * The two anonymous inboxes: POST /reviews (feedback) and POST /reports (a viewer
- * reporting a live stream into the shared moderation collection). Both clean what
- * they store and throttle each client to 5 posts per 10 minutes.
+ * The two inboxes: POST /reviews (feedback) and POST /reports (a viewer reporting
+ * a video, short, comment, account or live stream into the shared moderation
+ * collections). Both clean what they store and throttle each client to 5 posts
+ * per 10 minutes. A report names its reporter only when the request proves the
+ * account (the site's session vouch); anything else is 'anonymous'.
  *
  * Each test posts from its own X-Forwarded-For address, so the module-level
  * throttle of one test never leaks into another.
@@ -11,15 +13,16 @@ const { Collection } = require('mongodb');
 const testDb = require('../helpers/db');
 const { buildApp } = require('../helpers/app');
 const { pinClock, NOW } = require('./_fixtures');
+const { trustThreespeak, vouchHeaders, mallory } = require('../helpers/vouch');
 
 const app = buildApp(['/', require('../../routes/reviews')], ['/', require('../../routes/reports')]);
 const db = testDb.use();
 
 let ipCounter = 0;
 const freshIp = () => `10.0.${Math.floor(++ipCounter / 250)}.${ipCounter % 250}`;
-const post = (path, body, ip = freshIp()) => request(app).post(path).set('X-Forwarded-For', ip).send(body);
+const post = (path, body, ip = freshIp(), headers = {}) => request(app).post(path).set('X-Forwarded-For', ip).set(headers).send(body);
 
-beforeEach(() => pinClock(NOW));
+beforeEach(() => { pinClock(NOW); trustThreespeak(); });
 afterEach(() => jest.useRealTimers());
 
 describe('POST /reviews', () => {
@@ -138,16 +141,86 @@ describe('POST /reviews with a screenshot', () => {
 });
 
 describe('POST /reports', () => {
-  test('stores a stream report in the shared moderation collection', async () => {
+  test('stores a stream report in the shared moderation collection, named for the proven reporter', async () => {
     await post('/reports', {
       reason: 'Harassment', reported: 'hosty', roomName: 'room-1', detail: ' shouting ', reporter: 'viewer1',
       url: 'https://3speak.tv/live/hosty', app_version: '1.0',
-    }).expect(201, { ok: true });
+    }, freshIp(), vouchHeaders('viewer1')).expect(201, { ok: true });
     const row = await db().collection('reporteddatas').findOne({}, { projection: { _id: 0 } });
     expect(row).toEqual({
       name: 'hosty/room-1', type: 'stream', reason: 'hate_speech', comment: 'shouting', reportedBy: 'viewer1',
-      url: 'https://3speak.tv/live/hosty', app_version: '1.0', checked: false, createdAt: NOW,
+      url: 'https://3speak.tv/live/hosty', app_version: '1.0', checked: false, notified: false, createdAt: NOW,
     });
+  });
+
+  test('a video report goes to reporteddatas with its reason as given and the proven reporter', async () => {
+    await post('/reports', {
+      kind: 'post', object_id: 'Creator1/my-video-1', reason: 'copyright', comment: ' my song ',
+      url: 'https://3speak.tv/watch?v=creator1/my-video-1', app_version: '2.0.290',
+    }, freshIp(), vouchHeaders('alice')).expect(201, { ok: true });
+    const row = await db().collection('reporteddatas').findOne({}, { projection: { _id: 0 } });
+    expect(row).toEqual({
+      name: 'creator1/my-video-1', type: 'post', reason: 'copyright', comment: 'my song', reportedBy: 'alice',
+      url: 'https://3speak.tv/watch?v=creator1/my-video-1', app_version: '2.0.290', checked: false, notified: false, createdAt: NOW,
+    });
+    expect(await db().collection('reportedusers').countDocuments()).toBe(0);
+  });
+
+  test.each([['short'], ['comment']])('a %s report goes to reporteddatas with its type', async (kind) => {
+    await post('/reports', { kind, object_id: 'bob/re-xyz', reason: 'spam' }, freshIp(), vouchHeaders('alice')).expect(201);
+    expect(await db().collection('reporteddatas').findOne({})).toMatchObject({ name: 'bob/re-xyz', type: kind, reportedBy: 'alice' });
+  });
+
+  test('an account report goes to reportedusers', async () => {
+    await post('/reports', { kind: 'user', object_id: '@Bob', reason: 'impersonation' }, freshIp(), vouchHeaders('alice')).expect(201);
+    expect(await db().collection('reportedusers').findOne({}, { projection: { _id: 0 } })).toMatchObject({
+      name: 'bob', type: 'user', reason: 'impersonation', reportedBy: 'alice', checked: false, notified: false,
+    });
+    expect(await db().collection('reporteddatas').countDocuments()).toBe(0);
+  });
+
+  test('a warm-up account is named by its handle', async () => {
+    await post('/reports', { kind: 'post', object_id: 'bob/v1', reason: 'spam' }, freshIp(), vouchHeaders('~warm1')).expect(201);
+    expect((await db().collection('reporteddatas').findOne({})).reportedBy).toBe('~warm1');
+  });
+
+  test.each([
+    ['no proof, only a name in the body', () => ({})],
+    ['a vouch @threespeak did not sign', () => vouchHeaders('viewer1', { signer: mallory })],
+    ['a vouch older than a day', () => vouchHeaders('viewer1', { ts: Date.now() - 25 * 3600 * 1000 })],
+    ['a spend vouch instead of the session one', () => vouchHeaders('viewer1', { kind: 'spend' })],
+  ])('the reporter is anonymous with %s', async (_label, makeHeaders) => {
+    const headers = makeHeaders();
+    await post('/reports', { kind: 'post', object_id: 'bob/v1', reason: 'spam', reporter: 'viewer1', user: 'viewer1' }, freshIp(), headers).expect(201);
+    await post('/reports', { reason: 'spam', reported: 'h', reporter: 'viewer1' }, freshIp(), headers).expect(201);
+    const rows = await db().collection('reporteddatas').find({}).toArray();
+    expect(rows.map((r) => r.reportedBy)).toEqual(['anonymous', 'anonymous']);
+  });
+
+  test.each([
+    ['copyright', 'copyright'],
+    ['Scam', 'scam'],
+    ['hate_speech', 'hate_speech'],
+    ['something-new', 'other'],
+    ['__proto__', 'other'],
+  ])('a video report reason %p is filed as %p', async (reason, filed) => {
+    await post('/reports', { kind: 'post', object_id: 'bob/v1', reason }).expect(201);
+    expect((await db().collection('reporteddatas').findOne({})).reason).toBe(filed);
+  });
+
+  test.each([
+    [{ kind: 'post' }, 'object_id must be "<author>/<permlink>"'],
+    [{ kind: 'post', object_id: 'bob' }, 'object_id must be "<author>/<permlink>"'],
+    [{ kind: 'post', object_id: 'bob/' }, 'object_id must be "<author>/<permlink>"'],
+    [{ kind: 'post', object_id: 'bob/a b' }, 'object_id must be "<author>/<permlink>"'],
+    [{ kind: 'comment', object_id: 'x/y' }, 'object_id must be "<author>/<permlink>"'],
+    [{ kind: 'post', object_id: { $gt: '' } }, 'object_id must be "<author>/<permlink>"'],
+    [{ kind: 'user', object_id: 'bob/v1' }, 'object_id must be an account name'],
+    [{ kind: 'user', object_id: 'ab' }, 'object_id must be an account name'],
+    [{ kind: 'video', object_id: 'bob/v1' }, 'kind must be post, short, comment, user or stream'],
+  ])('400 for a target it cannot file (%p)', async (body, error) => {
+    await post('/reports', { reason: 'spam', ...body }).expect(400, { error });
+    expect(await db().collection('reporteddatas').countDocuments()).toBe(0);
   });
 
   test.each([
