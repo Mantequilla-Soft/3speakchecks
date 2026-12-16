@@ -3,10 +3,13 @@
  *
  * Two sources of premium access, unioned every run:
  *
- *   1. RECURRING SUBS — `oki_subs_subscription_current` rows with
- *      `status: 'active'` and `next_billing_at` in the future. The
- *      contract auto-collects from prepaid balance; when balance runs
- *      out the status flips so we don't have to track expiry ourselves.
+ *   1. RECURRING SUBS: `oki_subs_subscription_current` rows with
+ *      `status: 'active'` whose `next_billing_at` is in the future or
+ *      less than the renewal grace ago (renewalGraceMs below). The
+ *      contract bills a due sub from its prepaid balance only when
+ *      collect_subscriptions runs for the offer
+ *      (services/collectSubscriptions.js); when the balance runs out
+ *      the status flips, so we don't have to track that ourselves.
  *
  *   2. ONE-TIME PASSES — `oki_subs_onetime_purchases` rows with
  *      `indexer_ts` newer than `now - ONETIME_VALIDITY_HOURS`. The
@@ -47,6 +50,32 @@ const ONETIME_OFFER_IDS = (process.env.PREMIUM_ONETIME_OFFER_IDS || '4')
 
 const ONETIME_VALIDITY_HOURS = parseFloat(process.env.PREMIUM_ONETIME_VALIDITY_HOURS || '24');
 const ONETIME_VALIDITY_MS = ONETIME_VALIDITY_HOURS * 60 * 60 * 1000;
+
+const HOUR_MS = 60 * 60 * 1000;
+
+// How long after its billing date a recurring sub still counts as paid. A due
+// sub keeps its old next_billing_at until the next collect_subscriptions run
+// (every COLLECT_SUBS_INTERVAL_HOURS, default 1, see collectSubscriptions.js)
+// bills it or turns it inactive. The default covers two runs plus an hour for
+// the indexer, so one missed run does not cost a paying subscriber their Pro.
+// PREMIUM_RENEWAL_GRACE_HOURS overrides it (0 = no grace). Read on every run.
+function renewalGraceMs() {
+    const set = parseFloat(process.env.PREMIUM_RENEWAL_GRACE_HOURS);
+    if (Number.isFinite(set) && set >= 0) return set * HOUR_MS;
+    const collect = parseFloat(process.env.COLLECT_SUBS_INTERVAL_HOURS);
+    const interval = Number.isFinite(collect) && collect > 0 ? collect : 1;
+    return (2 * interval + 1) * HOUR_MS;
+}
+
+// The indexer gives next_billing_at as unix seconds (0 = none). Date.parse() of
+// such a number is NaN, so it is read as a number first; an ISO date also works.
+function billingDate(value) {
+    if (value === null || value === undefined || value === '') return null;
+    const n = Number(value);
+    if (Number.isFinite(n)) return n > 0 ? new Date(n < 1e12 ? n * 1000 : n) : null;
+    const t = Date.parse(value);
+    return Number.isFinite(t) ? new Date(t) : null;
+}
 
 const SUBSCRIBER_PREFIX = 'hive:';
 const PREMIUM_USERS_COLLECTION = process.env.PREMIUM_USERS_COLLECTION || 'embed-users';
@@ -104,12 +133,11 @@ async function fetchActiveSubscribers() {
     `;
     const data = await hasura(query, { offerIds: SUB_OFFER_IDS });
     const now = Date.now();
+    const grace = renewalGraceMs();
     const out = [];
     for (const row of data.rows ?? []) {
-        if (row.next_billing_at) {
-            const expiry = Date.parse(row.next_billing_at);
-            if (Number.isFinite(expiry) && expiry < now) continue;
-        }
+        const paidUntil = billingDate(row.next_billing_at);
+        if (paidUntil && paidUntil.getTime() + grace < now) continue;
         const username = stripPrefix(row.subscriber);
         if (username) out.push({ username, expiresAt: null });
     }
