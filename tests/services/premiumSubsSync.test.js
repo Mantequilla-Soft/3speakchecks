@@ -6,7 +6,7 @@
  */
 const { Collection } = require('mongodb');
 const testDb = require('../helpers/db');
-const { NOW, HOUR, DAY, ago, ahead, fakeFetch } = require('./_fixtures');
+const { NOW, MINUTE, HOUR, DAY, ago, ahead, fakeFetch } = require('./_fixtures');
 const { syncPremiumFromSubs } = require('../../services/premiumSubsSync');
 
 const db = testDb.use();
@@ -40,7 +40,9 @@ afterEach(() => {
   jest.useRealTimers();
 });
 
-const sub = (who, extra = {}) => ({ subscriber: `hive:${who}`, offer_id: 5, status: 'active', next_billing_at: ahead(10 * DAY).toISOString(), ...extra });
+// The indexer gives next_billing_at as unix seconds.
+const unix = (d) => Math.floor(d.getTime() / 1000);
+const sub = (who, extra = {}) => ({ subscriber: `hive:${who}`, offer_id: 5, status: 'active', next_billing_at: unix(ahead(10 * DAY)), ...extra });
 const pass = (who, boughtAt) => ({ buyer: `hive:${who}`, offer_id: 4, indexer_ts: boughtAt.toISOString() });
 
 describe('promoting', () => {
@@ -96,18 +98,18 @@ describe('promoting', () => {
   test.each([
     ['a non-Hive subscriber', sub('x', { subscriber: 'evm:0xabc' })],
     ['an empty Hive name', sub('x', { subscriber: 'hive:' })],
-    ['a subscription whose billing date has passed', sub('erin', { next_billing_at: ago(HOUR).toISOString() })],
+    ['a subscription billed longer ago than the renewal grace', sub('erin', { next_billing_at: unix(ago(DAY)) })],
   ])('ignores %s', async (_name, row) => {
     subs = [row];
     expect((await syncPremiumFromSubs()).active).toBe(0);
     expect(await users().countDocuments()).toBe(0);
   });
 
-  test('a sub with no billing date counts as active; a pass with a junk timestamp does not', async () => {
-    subs = [sub('frank', { next_billing_at: null })];
+  test('a sub with no billing date (null or 0) counts as active; a pass with a junk timestamp does not', async () => {
+    subs = [sub('frank', { next_billing_at: null }), sub('hank', { next_billing_at: 0 })];
     passes = [{ buyer: 'hive:gina', indexer_ts: 'not a date' }, { buyer: 'evm:0x1', indexer_ts: NOW.toISOString() }];
     await syncPremiumFromSubs();
-    expect(await users().distinct('username')).toEqual(['frank']);
+    expect((await users().distinct('username')).sort()).toEqual(['frank', 'hank']);
   });
 
   test('running twice leaves the same rows (one per user, same fields)', async () => {
@@ -117,6 +119,70 @@ describe('promoting', () => {
     const first = await users().find({}, { projection: { _id: 0 } }).sort({ username: 1 }).toArray();
     await syncPremiumFromSubs();
     expect(await users().find({}, { projection: { _id: 0 } }).sort({ username: 1 }).toArray()).toEqual(first);
+  });
+});
+
+describe('renewal grace (a due sub keeps Pro until a collect run bills it)', () => {
+  const ENV = ['COLLECT_SUBS_INTERVAL_HOURS', 'PREMIUM_RENEWAL_GRACE_HOURS'];
+  let saved;
+  beforeEach(() => {
+    saved = Object.fromEntries(ENV.map((k) => [k, process.env[k]]));
+    ENV.forEach((k) => delete process.env[k]);
+  });
+  afterEach(() => {
+    ENV.forEach((k) => (saved[k] === undefined ? delete process.env[k] : (process.env[k] = saved[k])));
+  });
+
+  /** How many subs are active when the one sub's billing date was `billedAgo` ms ago. */
+  const activeWith = async (billedAgo) => {
+    subs = [sub('paid', { next_billing_at: unix(ago(billedAgo)) })];
+    return (await syncPremiumFromSubs()).active;
+  };
+
+  test('reads the indexer unix seconds: a billing date days ago is dropped, one ahead is kept', async () => {
+    expect(await activeWith(10 * DAY)).toBe(0);
+    expect(await activeWith(-10 * DAY)).toBe(1);
+  });
+
+  test('with collect runs every 12h a sub billed 24h ago is still Pro, one billed 26h ago is not', async () => {
+    process.env.COLLECT_SUBS_INTERVAL_HOURS = '12';
+    expect(await activeWith(24 * HOUR)).toBe(1);
+    expect(await activeWith(26 * HOUR)).toBe(0);
+  });
+
+  test('without COLLECT_SUBS_INTERVAL_HOURS it follows the collect default of 1h: 3h of grace', async () => {
+    expect(await activeWith(3 * HOUR - MINUTE)).toBe(1);
+    expect(await activeWith(3 * HOUR + MINUTE)).toBe(0);
+  });
+
+  test('PREMIUM_RENEWAL_GRACE_HOURS overrides it, and 0 means no grace', async () => {
+    process.env.COLLECT_SUBS_INTERVAL_HOURS = '12';
+    process.env.PREMIUM_RENEWAL_GRACE_HOURS = '48';
+    expect(await activeWith(47 * HOUR)).toBe(1);
+    process.env.PREMIUM_RENEWAL_GRACE_HOURS = '0';
+    expect(await activeWith(MINUTE)).toBe(0);
+  });
+
+  test('junk settings fall back to the default', async () => {
+    process.env.COLLECT_SUBS_INTERVAL_HOURS = 'soon';
+    process.env.PREMIUM_RENEWAL_GRACE_HOURS = '-5';
+    expect(await activeWith(2 * HOUR)).toBe(1);
+    expect(await activeWith(4 * HOUR)).toBe(0);
+  });
+
+  test('a subscriber who is already Pro keeps it while their renewal waits for the collect run', async () => {
+    process.env.COLLECT_SUBS_INTERVAL_HOURS = '12';
+    await users().insertOne({ username: 'paid', premium: true, premium_source: 'subs' });
+    subs = [sub('paid', { next_billing_at: unix(ago(HOUR)) })];
+
+    expect(await syncPremiumFromSubs()).toMatchObject({ active: 1, demoted: 0 });
+    expect(await users().findOne({ username: 'paid' })).toMatchObject({ premium: true, premium_source: 'subs' });
+  });
+
+  test('an ISO billing date is read the same way', async () => {
+    subs = [sub('recent', { next_billing_at: ago(2 * HOUR).toISOString() }), sub('old', { next_billing_at: ago(DAY).toISOString() })];
+    await syncPremiumFromSubs();
+    expect(await users().distinct('username')).toEqual(['recent']);
   });
 });
 
