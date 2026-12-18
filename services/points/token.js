@@ -1033,6 +1033,18 @@ const spendCreatedAt = () => { lastSpendAt = Math.max(Date.now(), lastSpendAt + 
  * spend still on its way). `opts.fast` (not for live spends): grant it as soon
  * as the burn is out on Hive instead of waiting for Magi (see "fast spends").
  */
+/**
+ * Why a spend ended in "Points cannot be spent right now": the answer says
+ * nothing, so the log has to (2026-12-18: every spend on two instances failed
+ * for days without a trace). The error's message only; anything shaped like a
+ * Hive private key (WIF) is masked in case a library ever echoes its input.
+ */
+function logSpendNotDone(stage, user, amount, purpose, err) {
+    const raw = err instanceof Error ? err.message : String(err);
+    const why = raw.replace(/\b5[HJK][1-9A-HJ-NP-Za-km-z]{49,50}\b/g, '<key>').replace(/\s+/g, ' ').slice(0, 300);
+    console.warn(`[Points] spend by @${user} (${purpose?.type ?? '?'}, ${amount}) not done at ${stage}: ${why}`);
+}
+
 async function spendOnChain(user, amount, purpose, opts = {}) {
     const u = String(user).toLowerCase();
     const amt = Math.floor(amount);
@@ -1056,7 +1068,7 @@ async function spendOnChain(user, amount, purpose, opts = {}) {
         }
     } else {
         let onChain;
-        try { onChain = await chainBalance(u); } catch { throw unavailable(); }
+        try { onChain = await chainBalance(u); } catch (err) { logSpendNotDone('the Magi balance', u, amt, purpose, err); throw unavailable(); }
         if (onChain < amt) throw await insufficient(u, amt, onChain);
         const key = spendSignerKey();
         if (!key) throw signNeeded(u, amt, purpose);
@@ -1069,7 +1081,11 @@ async function spendOnChain(user, amount, purpose, opts = {}) {
         // Every spend still on its way before this one counts, and this one: of
         // two at once (a double click) the first goes, the second is refused.
         let onItsWay;
-        try { onItsWay = await store.unconfirmedTotal(u, spend); } catch { await notSent('not sent'); throw unavailable(); }
+        try { onItsWay = await store.unconfirmedTotal(u, spend); } catch (err) {
+            logSpendNotDone('the spends on their way', u, amt, purpose, err);
+            await notSent('not sent');
+            throw unavailable();
+        }
         if (onItsWay > onChain) {
             await notSent('Not enough points next to the spends still on their way.');
             throw await insufficient(u, amt, Math.max(0, onChain - (onItsWay - amt)));
@@ -1082,6 +1098,7 @@ async function spendOnChain(user, amount, purpose, opts = {}) {
             await notSent('not sent');
             // The user removed (or never gave) the posting authority: their wallet signs.
             if (MISSING_AUTHORITY_RE.test(err instanceof Error ? err.message : String(err))) throw signNeeded(u, amt, purpose);
+            logSpendNotDone('the broadcast', u, amt, purpose, err);
             throw unavailable();
         }
         spend = (await store.updateSpend(id, ['reserved'], { status: 'sent', tx })) ?? { ...spend, status: 'sent', tx };
@@ -1130,7 +1147,8 @@ async function spendNow(user, amount, purpose, opts = {}) {
     let saved;
     try {
         saved = await store.insertSpend(spend);
-    } catch {
+    } catch (err) {
+        logSpendNotDone('saving the spend', u, amt, purpose, err);
         saved = null;
     }
     if (!saved) {
@@ -1284,7 +1302,7 @@ function resetPointsToken() {
 module.exports = {
     SPEND_WAIT_MS, memoryTokenStore, setTokenStore, tokenStore, setTokenEnabled, tokenConfigured, tokenInfo, tokenLive,
     chainBalance, existingAccounts, mintBatchId, buildMintBatch, mintTick,
-    PointsSpendError, registerSpendCompleter, registerSpendUndo, checkFast, burnOp, spendSignerKey, insufficient, checkSpend, spendOnChain, spendNow,
+    PointsSpendError, registerSpendCompleter, registerSpendUndo, checkFast, burnOp, spendSignerKey, insufficient, checkSpend, spendOnChain, spendNow, logSpendNotDone,
     spendStatus, refundSpend, completeLiveSpend, refundUnfinishedLive, settlePrediction, setLivePolls, setStakeLiveCheck, refundOrphanStakes, spendTick,
     startPointsToken, resetPointsToken, rcTick, minterRc,
 };

@@ -325,6 +325,27 @@ describe('spending: burn first, then grant', () => {
         await expect(spendOnChain('alice', 10, purpose)).rejects.toMatchObject({ status: 503 });
     });
 
+    test('a 503 says in the log why: the stage and the error message, never a key', async () => {
+        const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+        const lines = () => warn.mock.calls.map((c) => c.join(' ')).filter((l) => l.includes('not done'));
+        try {
+            magi.state.down = true;
+            await expect(spendOnChain('alice', 10, purpose)).rejects.toMatchObject({ status: 503 });
+            expect(lines()[0]).toMatch(/^\[Points\] spend by @alice \(boost, 10\) not done at the Magi balance: \S/);
+            magi.state.down = false;
+
+            magi.balances.set('hive:alice', 5000);
+            const wifShaped = `5K${'a'.repeat(49)}`;
+            jest.spyOn(magi.api, 'call').mockRejectedValueOnce(new Error(`could not sign with ${wifShaped}:  node\n down`));
+            await expect(spendOnChain('alice', 10, purpose)).rejects.toMatchObject({ status: 503 });
+            expect(lines()[1]).toBe('[Points] spend by @alice (boost, 10) not done at the broadcast: could not sign with <key>: node down');
+            expect(warn.mock.calls.flat().join(' ')).not.toContain(wifShaped);
+        } finally {
+            magi.state.down = false;
+            warn.mockRestore();
+        }
+    });
+
     test('no posting authority (or no signer key): a 428 with the op for the wallet', async () => {
         magi.balances.set('hive:alice', 5000);
         magi.state.missingAuthority = true;

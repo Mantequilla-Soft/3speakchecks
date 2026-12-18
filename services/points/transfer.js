@@ -17,7 +17,7 @@
  */
 const { pointsStore } = require('./points');
 const { ledgerStore, newRow } = require('./ledger');
-const { PointsSpendError, existingAccounts, registerSpendCompleter, registerSpendUndo, spendOnChain, tokenLive } = require('./token');
+const { PointsSpendError, existingAccounts, logSpendNotDone, registerSpendCompleter, registerSpendUndo, spendOnChain, tokenLive } = require('./token');
 const { recordSupport, setRecordSupport, takeBackSupport } = require('./support');
 
 const TRANSFER_MAX = 10_000_000;
@@ -30,7 +30,8 @@ async function transferPoints(input) {
     if (to === from) throw new PointsSpendError(400, 'invalid', 'You cannot send points to yourself.');
     if (input.post && input.post.split('/')[0] !== to) throw new PointsSpendError(400, 'invalid', 'A tip goes to the post\'s author.');
     let found;
-    try { found = await existingAccounts([to]); } catch {
+    try { found = await existingAccounts([to]); } catch (err) {
+        logSpendNotDone('the account check', from, amount, { type: 'transfer' }, err);
         throw new PointsSpendError(503, 'unavailable', 'Points cannot be sent right now. Try again in a minute.');
     }
     if (!found.has(to)) throw new PointsSpendError(400, 'invalid', `There is no Hive account @${to}.`);
