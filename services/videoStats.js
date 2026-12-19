@@ -150,6 +150,91 @@ async function mutedCommentsFor(keys) {
   return out;
 }
 
+/**
+ * Read these keys from Hive and store them in `video-stats`. Returns what was
+ * stored, key -> { reward, votes, comments }; a key Hive did not answer is
+ * absent (never zeroed). `ttl` goes to fetchHiveVideoStats' in-process cache.
+ */
+async function fetchAndStoreStats(keys, { ttl = 0 } = {}) {
+  const out = new Map();
+  const authorPerms = keys.map((k) => {
+    const i = k.indexOf('/');
+    return { author: k.slice(0, i), permlink: k.slice(i + 1) };
+  });
+  const stats = await fetchHiveVideoStats(authorPerms, { ttl });
+  if (stats.size === 0) return out;
+
+  const mutedBy = await mutedCommentsFor([...stats.keys()]);
+  const now = new Date();
+  const ops = [];
+  for (const [key, s] of stats) {
+    const i = key.indexOf('/');
+    // Replies by accounts on the global comment mutelist (bots) are not shown on
+    // 3Speak, so the card does not count them either.
+    const comments = Math.max(0, (s.comments || 0) - (mutedBy.get(key) || 0));
+    out.set(key, { reward: s.reward || 0, votes: s.votes || 0, comments });
+    ops.push({
+      updateOne: {
+        filter: { _id: key },
+        update: { $set: {
+          author: key.slice(0, i), permlink: key.slice(i + 1),
+          reward: s.reward, votes: s.votes, comments, updatedAt: now,
+        } },
+        upsert: true,
+      },
+    });
+  }
+  if (ENABLE_MONGO_WRITES && ops.length) {
+    await getDb().collection(COLLECTION).bulkWrite(ops, { ordered: false });
+  }
+  return out;
+}
+
+// A channel sorted by votes, rewards or comments (utils/channelSort.js) needs
+// the numbers of EVERY post on it, not only those a feed has shown. Cold keys
+// are read from Hive right then, this many at a time (fetchHiveVideoStats sends
+// them as batches of 20), and at most STATS_FILL_MAX per request.
+const STATS_FILL_CHUNK = 200;
+const STATS_FILL_MAX = 2000;
+
+/**
+ * The stats of every key, for sorting a whole list: from the cache, and the
+ * keys never cached from Hive right away (stored for the feeds too). A stale
+ * row still counts and is queued for its usual refresh. Returns key ->
+ * { reward, votes, comments }; a key with no numbers is absent.
+ */
+async function statsForKeys(keys) {
+  const out = new Map();
+  const unique = [...new Set((keys || []).filter(Boolean))];
+  if (!unique.length) return out;
+
+  let rows = [];
+  try {
+    rows = await getDb().collection(COLLECTION)
+      .find({ _id: { $in: unique } }, { projection: { reward: 1, votes: 1, comments: 1, updatedAt: 1 } })
+      .toArray();
+  } catch (err) {
+    console.error('[videoStats] cache read failed:', err && err.message);
+  }
+  const fresh = Date.now() - ttlMs();
+  for (const row of rows) {
+    out.set(row._id, { reward: row.reward || 0, votes: row.votes || 0, comments: row.comments || 0 });
+    if (VIDEO_STATS_ENABLED && (!row.updatedAt || row.updatedAt.getTime() < fresh)) enqueue(row._id);
+  }
+
+  const cold = unique.filter((k) => !out.has(k)).slice(0, STATS_FILL_MAX);
+  for (let i = 0; i < cold.length; i += STATS_FILL_CHUNK) {
+    try {
+      const got = await fetchAndStoreStats(cold.slice(i, i + STATS_FILL_CHUNK), { ttl: VIDEO_STATS_TTL_MIN * 60 * 1000 });
+      for (const [k, v] of got) out.set(k, v);
+    } catch (err) {
+      console.error('[videoStats] fill for sort failed:', err && err.message);
+      break;
+    }
+  }
+  return out;
+}
+
 /** Refresh a slice of the pending queue from Hive and store it. */
 async function drainVideoStats() {
   if (!VIDEO_STATS_ENABLED || draining || pending.size === 0) return null;
@@ -159,39 +244,11 @@ async function drainVideoStats() {
     const keys = [...pending].slice(0, Math.max(1, VIDEO_STATS_DRAIN_BATCH));
     for (const k of keys) pending.delete(k);
 
-    const authorPerms = keys.map((k) => {
-      const i = k.indexOf('/');
-      return { author: k.slice(0, i), permlink: k.slice(i + 1) };
-    });
-
     // ttl:0 — the queue already decided these need refreshing, so bypass the
     // in-process cache in utils/hive.js rather than re-reading what we just aged out.
-    const stats = await fetchHiveVideoStats(authorPerms, { ttl: 0 });
-    if (stats.size === 0) return { queued: pending.size, fetched: 0, ms: Date.now() - startedAt };
-
-    const mutedBy = await mutedCommentsFor([...stats.keys()]);
-    const now = new Date();
-    const ops = [];
-    for (const [key, s] of stats) {
-      const i = key.indexOf('/');
-      // Replies by accounts on the global comment mutelist (bots) are not shown on
-      // 3Speak, so the card does not count them either.
-      const comments = Math.max(0, (s.comments || 0) - (mutedBy.get(key) || 0));
-      ops.push({
-        updateOne: {
-          filter: { _id: key },
-          update: { $set: {
-            author: key.slice(0, i), permlink: key.slice(i + 1),
-            reward: s.reward, votes: s.votes, comments, updatedAt: now,
-          } },
-          upsert: true,
-        },
-      });
-    }
-    if (ENABLE_MONGO_WRITES && ops.length) {
-      await getDb().collection(COLLECTION).bulkWrite(ops, { ordered: false });
-    }
-    return { requested: keys.length, fetched: ops.length, queued: pending.size, ms: Date.now() - startedAt };
+    const stored = await fetchAndStoreStats(keys, { ttl: 0 });
+    if (stored.size === 0) return { queued: pending.size, fetched: 0, ms: Date.now() - startedAt };
+    return { requested: keys.length, fetched: stored.size, queued: pending.size, ms: Date.now() - startedAt };
   } catch (err) {
     console.error('[videoStats] drain failed:', err && err.message);
     return { error: String((err && err.message) || err) };
@@ -215,5 +272,5 @@ function scheduleVideoStats() {
 }
 
 module.exports = {
-  attachVideoStats, videoStatsMiddleware, drainVideoStats, scheduleVideoStats, keyOf,
+  attachVideoStats, videoStatsMiddleware, drainVideoStats, scheduleVideoStats, keyOf, statsForKeys,
 };

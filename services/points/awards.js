@@ -302,14 +302,18 @@ function awardsConfig() {
 // ── store ─────────────────────────────────────────────────────────────────
 //
 // An award document: { id, user, kind, ref?, units?, amount, at } (`at` ms here,
-// a Date in Mongo). A query: { user, kind, since?, until?, ref? }.
+// a Date in Mongo). A query: { user, kind, since?, until?, ref?, idPrefix? }
+// (idPrefix: only ids that start with it, e.g. `upload:short:`).
 // A store: insert(a) -> false when that id was paid already; has(id);
 // count(q); sumUnits(q) the total of their `units`; list(q, limit) newest
 // first; remove(id).
 
 const matches = (a, q) => a.user === q.user && a.kind === q.kind
     && (q.since === undefined || a.at >= q.since) && (q.until === undefined || a.at < q.until)
-    && (q.ref === undefined || a.ref === q.ref);
+    && (q.ref === undefined || a.ref === q.ref)
+    && (q.idPrefix === undefined || String(a.id).startsWith(q.idPrefix));
+
+const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 function memoryAwardStore() {
     const awards = new Map();
@@ -346,6 +350,7 @@ const filterOf = (q) => ({
         at: { ...(q.since !== undefined ? { $gte: new Date(q.since) } : {}), ...(q.until !== undefined ? { $lt: new Date(q.until) } : {}) },
     } : {}),
     ...(q.ref !== undefined ? { ref: q.ref } : {}),
+    ...(q.idPrefix !== undefined ? { id: { $regex: `^${escapeRegex(q.idPrefix)}` } } : {}),
 });
 
 const fallback = memoryAwardStore();
@@ -427,7 +432,7 @@ function isoWeek(now) {
 }
 
 /** Kinds a weekly quest counts (services/points/quests.js): a paid one may finish a quest. */
-const QUEST_KINDS = new Set(['finish', 'listen', 'pollvote', 'tag']);
+const QUEST_KINDS = new Set(['finish', 'listen', 'pollvote', 'tag', 'upload', 'remix']);
 
 /**
  * Pay the awards that are new and within their limits. Items:
@@ -492,7 +497,7 @@ async function awardPoints(items, now = Date.now(), { external = false } = {}) {
         out.push({ id, awarded: true, points: paid });
         if (QUEST_KINDS.has(kind)) {
             // Loaded here, not at the top: services/points/quests.js pays through this file.
-            await Promise.resolve().then(() => require('./quests').checkQuests(user, now)).catch(() => undefined);
+            await Promise.resolve().then(() => require('./quests').checkQuests(user, now, { kind })).catch(() => undefined);
         }
     }
     return out;

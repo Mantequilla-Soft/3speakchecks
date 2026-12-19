@@ -4,12 +4,14 @@
  * 1:1 from the hangouts server (lib/pointsQuests.ts).
  *
  * Progress is counted from the account's award rows of that week (videos
- * watched to the end, listening minutes, poll votes, tags), and for live
- * watching from the minutes the hangouts sampler reports (services/points/live.js
- * calls noteLiveWatch for the `watch` rows of POST /points/internal/earn, past
- * the daily cap too). A quest pays when the award or
- * minute that completes it arrives, and again on GET /points/quests if that
- * failed.
+ * watched to the end, listening minutes, poll votes, tags, uploads, remixes),
+ * for live watching from the minutes the hangouts sampler reports
+ * (services/points/live.js calls noteLiveWatch for the `watch` rows of
+ * POST /points/internal/earn, past the daily cap too), and for comments, hypes
+ * and audio uploads by reading them (services/points/questCounters.js). A quest
+ * pays when the award or minute that completes it arrives, and on
+ * GET /points/quests (the only way for the counted ones, and the retry for the
+ * rest).
  *
  * Three of the built-in quests run each week, rotating by week number;
  * POINTS_QUESTS (a comma list of quest ids, read per call) runs a fixed set
@@ -22,16 +24,29 @@ const QUESTS_PER_WEEK = 3;
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 
 /**
- * { id, kind, target, units? }: `kind` is an award kind or `watch` (minutes of
- * live streams); `units` sums the awards' units (minutes) instead of counting
- * them. The frontend owns the text: `wallet.points.quests.<id>`.
+ * { id, kind, target, units?, idPrefix?, counted? }: `kind` is an award kind,
+ * `watch` (minutes of live streams) or, with `counted`, a counter of
+ * services/points/questCounters.js (comment, hype, audio). `units` sums the
+ * awards' units (minutes) instead of counting them; `idPrefix` counts only the
+ * awards whose id starts with it (`upload:short:`). The frontend owns the text:
+ * `wallet.points.quests.<id>`.
+ *
+ * The ORDER is the rotation: week N runs the three from N mod the count on.
+ * Viewer and creator quests alternate so no week is creators only, and
+ * 2026-W51 (when the list grew from 5 to 11) kept its three.
  */
 const QUESTS = [
     { id: 'finish3', kind: 'finish', target: 3 },
+    { id: 'short4', kind: 'upload', target: 4, idPrefix: 'upload:short:' },
+    { id: 'comment10', kind: 'comment', target: 10, counted: true },
+    { id: 'live30', kind: 'watch', target: 30 },
+    { id: 'video2', kind: 'upload', target: 2, idPrefix: 'upload:video:' },
+    { id: 'hype5', kind: 'hype', target: 5, counted: true },
+    { id: 'audio1', kind: 'audio', target: 1, counted: true },
     { id: 'listen30', kind: 'listen', target: 30, units: true },
     { id: 'pollvote2', kind: 'pollvote', target: 2 },
     { id: 'tag5', kind: 'tag', target: 5 },
-    { id: 'live30', kind: 'watch', target: 30 },
+    { id: 'remix1', kind: 'remix', target: 1 },
 ];
 
 const weekNumber = (week) => Number(week.slice(6));
@@ -93,18 +108,35 @@ async function noteLiveWatch(users, now = Date.now(), minutes = 1) {
 
 // ── progress ──────────────────────────────────────────────────────────────
 
+// The counted quests' readers: services/points/questCounters.js, loaded when
+// first needed (so this file never loads the database layer itself), or a
+// stand-in from setQuestCounters (tests).
+let counters = null;
+/** Swap the counters (tests); null goes back to services/points/questCounters.js. */
+function setQuestCounters(next) { counters = next; }
+const questCounters = () => counters || require('./questCounters');
+
 async function progressOf(q, user, now) {
     const week = isoWeek(now);
     if (q.kind === 'watch') return watchStore.get(user, week);
     const since = isoWeekStart(now);
-    const query = { user, kind: q.kind, since, until: since + WEEK_MS };
+    if (q.counted) {
+        // A reader that fails shows no progress for now; the next look counts again.
+        return Promise.resolve().then(() => questCounters()[q.kind](user, since, since + WEEK_MS)).catch((err) => {
+            console.warn(`[Points] quest ${q.id} count failed:`, err && err.message);
+            return 0;
+        });
+    }
+    const query = { user, kind: q.kind, since, until: since + WEEK_MS, ...(q.idPrefix ? { idPrefix: q.idPrefix } : {}) };
     return q.units ? awardStore().sumUnits(query) : awardStore().count(query);
 }
 
 /** This week's quests of `user` with their progress (capped at the target):
- *  { week, quests: [{ id, kind, target, progress, done, points, title_key }] }. */
-async function questProgress(user, now = Date.now()) {
-    const quests = await Promise.all(activeQuests(now).map(async (q) => {
+ *  { week, quests: [{ id, kind, target, progress, done, points, title_key }] }.
+ *  `kind`: only the quests of that kind. */
+async function questProgress(user, now = Date.now(), { kind } = {}) {
+    const active = activeQuests(now).filter((q) => kind === undefined || q.kind === kind);
+    const quests = await Promise.all(active.map(async (q) => {
         const n = await progressOf(q, user, now);
         return {
             id: q.id, kind: q.kind, target: q.target, progress: Math.min(n, q.target), done: n >= q.target,
@@ -114,9 +146,11 @@ async function questProgress(user, now = Date.now()) {
     return { week: isoWeek(now), quests };
 }
 
-/** Pay this week's done quests of `user` (each once). What it paid. */
-async function checkQuests(user, now = Date.now()) {
-    const { week, quests } = await questProgress(user, now);
+/** Pay this week's done quests of `user` (each once). What it paid. `kind`:
+ *  only the quests of that kind (an award just paid: the others did not move,
+ *  and the counted ones are not read on every award). */
+async function checkQuests(user, now = Date.now(), { kind } = {}) {
+    const { week, quests } = await questProgress(user, now, { kind });
     const done = quests.filter((q) => q.done);
     if (done.length === 0) return 0;
     const out = await awardPoints(done.map((q) => ({ id: `quest:${q.id}:${week}:${user}`, user, kind: 'quest', ref: q.id })), now);
@@ -128,5 +162,5 @@ function resetQuestMemory() { watchPaid.clear(); }
 module.exports = {
     QUEST_POINTS, QUESTS_PER_WEEK, QUESTS, activeQuests,
     memoryWatchMinuteStore, setWatchMinuteStore, noteLiveWatch,
-    questProgress, checkQuests, resetQuestMemory,
+    questProgress, checkQuests, resetQuestMemory, setQuestCounters,
 };
