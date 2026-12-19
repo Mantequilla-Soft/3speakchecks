@@ -23,6 +23,7 @@ const { getFollowSet, applyFollowBoost } = require('../utils/followBoost');
 const { getPremiumSet, applyPremiumBoost } = require('../utils/premiumBoost');
 const { getShortsPool } = require('../utils/feedPools');
 const { checkedEntryKeys } = require('../utils/shortsChallenge');
+const { parseChannelSort, sortChannelList } = require('../utils/channelSort');
 
 // Endpoint to get shorts feed (original)
 router.get('/shorts', async (req, res) => {
@@ -283,6 +284,14 @@ router.get('/shorts/stories', async (req, res) => {
 
 // Endpoint to get all shorts by a specific user, sorted by date descending
 // Same response shape as /shortssorted but no weighted scoring, no time window, no dedup
+// A short's `## Title` first line (the frontend's utils/shortTitle.js), for
+// sorting a channel's shorts by title. No such line: ''.
+function shortHeadingOf(body) {
+    const first = String(body || '').split(/\r?\n/).find((l) => l.trim());
+    const m = first ? first.trim().match(/^##(?!#)[ \t]*(.*)$/) : null;
+    return m ? m[1].replace(/[*_`~]+/g, '').replace(/\s+#+\s*$/, '').trim() : '';
+}
+
 router.get('/shorts/:username', async (req, res) => {
     try {
         const db = getDb();
@@ -334,15 +343,42 @@ router.get('/shorts/:username', async (req, res) => {
             query.story_members_only = { $ne: true };
         }
 
-        const [total, shortsData] = await Promise.all([
-            embedVideoCollection.countDocuments(query),
-            embedVideoCollection
+        // The Content tab's order (utils/channelSort.js). Newest first is Mongo's
+        // own sort and page; any other order reads the creator's whole list
+        // (one channel's shorts), sorts it here and pages after.
+        const sort = parseChannelSort(req.query.sort);
+        let total;
+        let shortsData;
+        let sortStats = null;
+        const embedKey = (s) => {
+            const parts = String(s.embed_url || '').replace(/^@/, '').split('/');
+            return parts[0] && parts[1] ? `${parts[0].toLowerCase()}/${parts[1]}` : null;
+        };
+        if (sort === 'newest') {
+            [total, shortsData] = await Promise.all([
+                embedVideoCollection.countDocuments(query),
+                embedVideoCollection
+                    .find(query)
+                    .sort({ createdAt: -1 })
+                    .skip(skip)
+                    .limit(limit)
+                    .toArray()
+            ]);
+        } else {
+            const all = await embedVideoCollection
                 .find(query)
                 .sort({ createdAt: -1 })
-                .skip(skip)
-                .limit(limit)
-                .toArray()
-        ]);
+                .toArray();
+            ({ stats: sortStats } = await sortChannelList(all, sort, {
+                key: embedKey,
+                date: (s) => new Date(s.createdAt || 0).getTime(),
+                // A `## Title` first line is the short's title, as the cards show it.
+                title: (s) => shortHeadingOf(s.hive_body) || s.hive_title || s.embed_title || '',
+                views: (s) => s.views,
+            }));
+            total = all.length;
+            shortsData = all.slice(skip, skip + limit);
+        }
 
         const totalPages = Math.ceil(total / limit);
 
@@ -353,6 +389,7 @@ router.get('/shorts/:username', async (req, res) => {
                 limit,
                 total,
                 totalPages,
+                sort,
                 shorts: []
             });
         }
@@ -422,6 +459,8 @@ router.get('/shorts/:username', async (req, res) => {
             limit,
             total,
             totalPages,
+            // The order applied (a checker without ?sort= support sends none).
+            sort,
             shorts
         });
 

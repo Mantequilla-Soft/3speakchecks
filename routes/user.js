@@ -15,6 +15,7 @@ const { asText } = require('../utils/input');
 const { ENABLE_MONGO_WRITES } = require('../utils/config');
 const { isStreamVod } = require('../utils/streamVod');
 const { checkPrivateRead } = require('../utils/privateReads');
+const { parseChannelSort, sortChannelList, stampStats } = require('../utils/channelSort');
 
 const HIVE_ACCOUNT_RE = /^[a-z][a-z0-9.-]{2,15}$/;
 
@@ -571,6 +572,8 @@ router.get('/api/my-videos', async (req, res) => {
         // uploaded by the live server, flagged by the old studio path, or the
         // recorder's `stream-<room>-<n>s.<ext>` filename from before the flag.
         const openpodOnly = req.query.openpod === '1' || req.query.openpod === 'true';
+        // The Content tab's order (utils/channelSort.js); newest first by default.
+        const sort = parseChannelSort(req.query.sort);
 
         if (!username) {
             return res.status(400).json({
@@ -658,6 +661,8 @@ router.get('/api/my-videos', async (req, res) => {
                 // As on the embed rows below: lets the owner's profile badge it.
                 listed_on_3speak: video.listed_on_3speak !== false,
                 unlisted: video.listed_on_3speak === false,
+                // The count /views serves for this post, so the card needs no extra call.
+                views: Number(video.views) || 0,
                 _sortDate: new Date(video.created || video.created_at || video.createdAt || 0).getTime()
             };
         });
@@ -705,6 +710,7 @@ router.get('/api/my-videos', async (req, res) => {
                     isOpenpodStream: isStreamVod(ev),
                     streamVod: isStreamVod(ev),
                     openpodRoom: ev.openpod_room || null,
+                    views: Number(ev.views) || 0,
                     _sortDate: new Date(ev.createdAt || 0).getTime()
                 };
             });
@@ -727,10 +733,18 @@ router.get('/api/my-videos', async (req, res) => {
             if (!byKey.has(key)) byKey.set(key, v);
         }
         const allVideos = [...byKey.values()];
-        allVideos.sort((a, b) => b._sortDate - a._sortDate);
+        const hiveKey = (v) => `${String(v.author || v.owner || '').toLowerCase()}/${v.permlink}`;
+        const { stats: sortStats } = await sortChannelList(allVideos, sort, {
+            key: hiveKey,
+            date: (v) => v._sortDate,
+            title: (v) => v.title,
+            views: (v) => v.views,
+        });
 
         const total = allVideos.length;
         const paginatedVideos = allVideos.slice(offset, offset + limit);
+        // Sorted by votes, rewards or comments: the cards show those very numbers.
+        stampStats(paginatedVideos, sortStats, hiveKey);
 
         // Clean up internal sort field
         paginatedVideos.forEach(v => { delete v._sortDate; delete v._source; });
@@ -757,6 +771,8 @@ router.get('/api/my-videos', async (req, res) => {
                 total,
                 limit,
                 offset,
+                // The order applied (a checker without ?sort= support sends none).
+                sort,
                 videos: paginatedVideos
             }
         });
