@@ -55,6 +55,7 @@ const { getCurationCounts, curationBoost, keyOf, EMPTY } = require('../utils/cur
 const { getCommentCounts, commentBoost, keyOf: commentKeyOf } = require('../utils/commentBoost');
 const { getFollowSetForReq, applyFollowBoost } = require('../utils/followBoost');
 const { getPremiumSet, applyPremiumBoost } = require('../utils/premiumBoost');
+const { getHelperMap, applyHelperBoost } = require('../utils/helperBoost');
 const { getEngagementAffinity, applyEngagementBoost } = require('../utils/engagementBoost');
 const { getSuggestedCreators } = require('../utils/suggestedCreators');
 const { attachTopicTags } = require('../utils/topicTag');
@@ -128,6 +129,7 @@ router.get('/interests', async (req, res) => {
         }));
         applyFollowBoost(scored, followSet, { scoreField: 'discover_score' });
         applyPremiumBoost(scored, getPremiumSet(db), { scoreField: 'discover_score' });
+        applyHelperBoost(scored, getHelperMap(db), { scoreField: 'discover_score' });
         // Creators you replied to / reshared / saved, and the topics you do that in.
         // AFTER applyFollowBoost: a creator you both follow and engage with takes the
         // larger of the two multipliers, not their product (see engagementBoost.js).
@@ -482,6 +484,7 @@ router.get('/discover', async (req, res) => {
         // this only tilts (×1.6, below the 2.5 interest multiplier), never filters.
         applyFollowBoost(scored, followSet, { scoreField: 'discover_score' });
         applyPremiumBoost(scored, getPremiumSet(db), { scoreField: 'discover_score' });
+        applyHelperBoost(scored, getHelperMap(db), { scoreField: 'discover_score' });
         // Creators you engaged with in the last 90 days (commented / reshared / saved),
         // and the topics you engage with, rank higher. Capped below the hand-picked
         // interest multipliers, and applied AFTER the follow boost so the two don't
@@ -589,6 +592,7 @@ router.get('/discover', async (req, res) => {
                 v.follow_match = !!p.follow_match;
                 v.engagement_match = !!p.engagement_match;
                 v.engagement_boost = p.engagement_boost;
+                v.helper_lift = p.helper_lift || 0;
                 v.retention_mult = p.retentionMult;
                 v.retention_relq = p.relQ;
                 v.retention_viewers = p.retentionViewers;
@@ -711,6 +715,7 @@ router.get('/related/:author/:permlink', async (req, res) => {
         });
         applyFollowBoost(scored, followSet, { scoreField: '_relScore' });
         applyPremiumBoost(scored, getPremiumSet(db), { scoreField: '_relScore' });
+        applyHelperBoost(scored, getHelperMap(db), { scoreField: '_relScore' });
         scored.sort((a, b) => b._relScore - a._relScore);
 
         // 5. Drop dismissed / already-watched, then take the page.
@@ -989,6 +994,7 @@ router.get('/trendingSorted', async (req, res) => {
         // filter — trending must stay trending, not turn into a follow feed.
         applyFollowBoost(candidateVideos, getFollowSetForReq(req), { scoreField: 'trending_score' });
         applyPremiumBoost(candidateVideos, getPremiumSet(db), { scoreField: 'trending_score' });
+        applyHelperBoost(candidateVideos, getHelperMap(db), { scoreField: 'trending_score' });
 
         // Retention re-rank: multiply trending_score by each video's bounded
         // retention factor (cached in video-retention; no-op for videos without a

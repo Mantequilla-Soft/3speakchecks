@@ -61,6 +61,9 @@ const OWNED = [
   { coll: 'snap-interactions', field: 'user', scope: 'user-filters' },
   // What the feeds learned the account likes (topics, creators), from its watching.
   { coll: 'user-engagement', field: '_id', scope: 'recommendations' },
+  // Helper score: how many other creators the account helped in the last 30 days and
+  // the feed lift that gives (services/helperScore.js). Worked out from public actions.
+  { coll: 'creator-pushers', field: '_id', scope: 'helper' },
   // Replies to the opening-popup announcements. Only the VOUCHED name lives in
   // `username`; an unproven one sits in `claimed_username` and is matched too.
   { coll: 'announcement_replies', field: 'username', scope: 'announcement_replies' },

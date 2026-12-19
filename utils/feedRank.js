@@ -14,6 +14,7 @@ const {
 } = require('./interests');
 const { applyRetention } = require('./retentionRank');
 const { getPremiumSet, applyPremiumBoost } = require('./premiumBoost');
+const { getHelperMap, applyHelperBoost } = require('./helperBoost');
 const { normUser, getUserFilters, applyUserFilters } = require('./userFilters');
 const { getWinners } = require('./effectiveTags');
 
@@ -117,6 +118,7 @@ async function rankFeed(db, req, videos, opts = {}) {
   }
   await applyInterestBoost(db, req, videos, subKey, scoreField);
   applyPremiumBoost(videos, getPremiumSet(db), { scoreField });
+  applyHelperBoost(videos, getHelperMap(db), { scoreField });
   await applyRetention(db, videos, { scoreField, keyFn: opts.retentionKeyFn });
   videos.sort((a, b) => (Number(b[scoreField]) || 0) - (Number(a[scoreField]) || 0));
   return filterForUser(db, req, videos, wkey, opts.ukey || defaultUserKey);
