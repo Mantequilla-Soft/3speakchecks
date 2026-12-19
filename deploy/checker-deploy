@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Deploy one commit of Mantequilla-Soft/3speakchecks `main` to the checker on THIS box.
-# Installed root-owned at /usr/local/sbin/checker-deploy; the GitHub Action reaches it
-# only through the `deploy-checker` SSH user's forced command (checker-deploy-entry).
+# Installed root-owned at /usr/local/sbin/checker-deploy by deploy/setup.sh. The pull
+# deploy (checker-autodeploy, every 2 minutes) calls it once Tests passed for a commit;
+# a human can run it by hand too.
 #
 #   checker-deploy check  <40-hex sha>   verify everything, change nothing
 #   checker-deploy deploy <40-hex sha>   fast-forward to <sha>, restart, smoke test,

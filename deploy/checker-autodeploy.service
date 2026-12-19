@@ -1,0 +1,11 @@
+[Unit]
+Description=Checker pull deploy: one tick (fetch main, Tests gate, canary, deploy)
+Documentation=https://github.com/Mantequilla-Soft/3speakchecks/blob/main/deploy/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/checker-autodeploy
+# Room for checker-deploy: its lock wait, npm ci, restart, smoke test and a rollback.
+TimeoutStartSec=30min

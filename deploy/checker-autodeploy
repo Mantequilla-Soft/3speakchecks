@@ -1,0 +1,302 @@
+#!/usr/bin/env bash
+# Pull deploy of Mantequilla-Soft/3speakchecks `main` to the checker on THIS box.
+# checker-autodeploy.timer runs one tick every 2 minutes, as root:
+#
+#   1. git fetch origin main (public HTTPS: no key on the box, no secret in GitHub)
+#   2. main has nothing newer than the running commit: done
+#   3. the Tests workflow must have passed for exactly that commit (a push to main),
+#      read from the public GitHub API without a token
+#   4. CANARY_URL set (the primary): the instance there must have been running that
+#      commit (or a newer one) for CANARY_SETTLE_SECONDS, read from its /health/latency
+#   5. /usr/local/sbin/checker-deploy deploy <commit>: the checks, restart, smoke test
+#      and rollback all live in that script
+#
+#   checker-autodeploy           one tick (what the timer runs)
+#   checker-autodeploy status    running commit, main, what the next tick waits for
+#   checker-autodeploy retry     try a commit whose deploy failed again (next tick)
+#   checker-autodeploy force     next tick deploys without waiting for the canary
+#                                (never without Tests)
+#   checker-autodeploy pause     ticks do nothing until `resume`
+#   checker-autodeploy resume
+#
+# Settings: /etc/checker-deploy.conf, shared with checker-deploy (parsed, never sourced):
+#   NAME REPO RUN_AS NODE_BIN         as for checker-deploy
+#   CANARY_URL=https://<instance>     optional; set on the primary only
+#   CANARY_WAIT_MAX_MIN=30            past this, warn (log + webhook) and keep waiting
+#   CANARY_SETTLE_SECONDS=180         how long the canary must have run the commit
+#   NOTIFY_WEBHOOK_FILE=/root/<file>  optional: root-only file, first line a Discord
+#                                     webhook URL (deployed / failed / stuck messages)
+#
+# Only the newest commit on main is deployed. A commit whose Tests failed or whose
+# deploy failed is not tried again until a newer commit lands (or `retry`).
+set -euo pipefail
+umask 022
+
+CONF=/etc/checker-deploy.conf
+STATE_DIR=/var/lib/checker-autodeploy
+LOG=/var/log/checker-deploy.log
+LOCK=/run/lock/checker-autodeploy.lock
+DEPLOY=/usr/local/sbin/checker-deploy
+SYS_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+GITHUB_API=https://api.github.com
+REPO_SLUG=Mantequilla-Soft/3speakchecks
+TESTS_WORKFLOW=tests.yml
+# A failed or cancelled Tests run is looked at again this often (someone may re-run it).
+TESTS_RECHECK_SECONDS=900
+
+cmd="${1:-tick}"
+[[ "$cmd" =~ ^(tick|status|retry|force|pause|resume)$ ]] \
+  || { echo "usage: checker-autodeploy [status|retry|force|pause|resume]" >&2; exit 2; }
+
+# The conf is data, not code: parse KEY=VALUE lines, never `source` it.
+NAME= REPO= RUN_AS= NODE_BIN= CANARY_URL= CANARY_WAIT_MAX_MIN= CANARY_SETTLE_SECONDS= NOTIFY_WEBHOOK_FILE=
+[ -f "$CONF" ] || { echo "missing $CONF" >&2; exit 2; }
+while IFS='=' read -r k v; do
+  [[ "$k" =~ ^[A-Z_]+$ ]] || continue
+  v="${v%\"}"; v="${v#\"}"
+  case "$k" in
+    NAME|REPO|RUN_AS|NODE_BIN|CANARY_URL|CANARY_WAIT_MAX_MIN|CANARY_SETTLE_SECONDS|NOTIFY_WEBHOOK_FILE) printf -v "$k" '%s' "$v" ;;
+  esac
+done < <(grep -E '^[A-Z_]+=' "$CONF")
+for k in NAME REPO RUN_AS NODE_BIN; do
+  [ -n "${!k}" ] || { echo "$CONF: $k is not set" >&2; exit 2; }
+done
+CANARY_WAIT_MAX_MIN=${CANARY_WAIT_MAX_MIN:-30}
+CANARY_SETTLE_SECONDS=${CANARY_SETTLE_SECONDS:-180}
+[[ "$CANARY_WAIT_MAX_MIN" =~ ^[0-9]+$ ]] || { echo "$CONF: CANARY_WAIT_MAX_MIN must be a number" >&2; exit 2; }
+[[ "$CANARY_SETTLE_SECONDS" =~ ^[0-9]+$ ]] || { echo "$CONF: CANARY_SETTLE_SECONDS must be a number" >&2; exit 2; }
+if [ -n "$CANARY_URL" ] && ! [[ "$CANARY_URL" =~ ^https?://[A-Za-z0-9.-]+(:[0-9]+)?$ ]]; then
+  echo "$CONF: CANARY_URL must be a bare origin like https://host (no path)" >&2; exit 2
+fi
+
+export PATH="$NODE_BIN:$SYS_PATH"
+mkdir -p "$STATE_DIR"
+
+log() { printf '%s [%s auto %s] %s\n' "$(date -u +%FT%TZ)" "$NAME" "${short:--}" "$*" | tee -a "$LOG" >&2; }
+# The same message under the same key is logged once, not on every tick.
+log_once() {
+  local key=$1; shift
+  [ "$(cat "$STATE_DIR/said.$key" 2>/dev/null)" = "${short:-} $*" ] && return 0
+  printf '%s\n' "${short:-} $*" > "$STATE_DIR/said.$key"
+  log "$*"
+}
+quiet() { rm -f "$STATE_DIR/said.$1"; }
+as() { runuser -u "$RUN_AS" -- env HOME="$(getent passwd "$RUN_AS" | cut -d: -f6)" PATH="$PATH" "$@"; }
+g() { as git -C "$REPO" "$@"; }
+now() { date +%s; }
+
+# Discord message, if a webhook file is configured. The URL goes to curl through a
+# config on stdin's sibling fd, never on the command line (ps would show it).
+notify() {
+  local f=$NOTIFY_WEBHOOK_FILE hook body
+  [ -n "$f" ] && [ -f "$f" ] || return 0
+  hook=$(head -1 "$f")
+  [[ "$hook" =~ ^https://[A-Za-z0-9./_-]+$ ]] || { log "NOTIFY_WEBHOOK_FILE: first line is not a webhook URL, not sending"; return 0; }
+  body=$(node -e 'process.stdout.write(JSON.stringify({ content: process.argv[1].slice(0, 1900) }))' "checker $NAME: $*")
+  curl -fsS -o /dev/null --max-time 10 -H 'content-type: application/json' -d "$body" \
+    -K <(printf 'url = "%s"\n' "$hook") || log "webhook message failed"
+}
+
+# Tests workflow result for one commit pushed to main:
+# success | pending | none | <conclusion> (failure, cancelled, ...). Returns 1 when the
+# API cannot be read.
+tests_result() {
+  local body
+  body=$(curl -fsS --max-time 20 -H 'Accept: application/vnd.github+json' \
+    "$GITHUB_API/repos/$REPO_SLUG/actions/workflows/$TESTS_WORKFLOW/runs?head_sha=$1&event=push&branch=main&per_page=20") || return 1
+  node -e '
+    let j; try { j = JSON.parse(require("fs").readFileSync(0, "utf8")); } catch (_) { process.exit(1); }
+    if (!Array.isArray(j.workflow_runs)) process.exit(1);
+    const runs = j.workflow_runs.filter((r) => r.head_sha === process.argv[1] && r.event === "push" && r.head_branch === "main");
+    if (!runs.length) console.log("none");
+    else if (runs.some((r) => r.status === "completed" && r.conclusion === "success")) console.log("success");
+    else if (runs.some((r) => r.status !== "completed")) console.log("pending");
+    else console.log(String(runs[0].conclusion || "unknown").replace(/[^a-z_]/g, ""));
+  ' "$1" <<<"$body"
+}
+
+# What the canary instance runs: "<ok> <commit|none> <uptime seconds>", or nothing.
+canary_report() {
+  local body
+  body=$(curl -fsS --max-time 15 "$CANARY_URL/health/latency" 2>/dev/null) || return 0
+  node -e '
+    let j; try { j = JSON.parse(require("fs").readFileSync(0, "utf8")); } catch (_) { process.exit(0); }
+    const c = /^[0-9a-f]{40}$/.test(j.commit || "") ? j.commit : "none";
+    const u = Number.isInteger(j.uptime_s) && j.uptime_s >= 0 ? j.uptime_s : 0;
+    console.log(`${j.ok === true} ${c} ${u}`);
+  ' <<<"$body"
+}
+
+# 0 when the canary has been running <target> (or a newer main commit) long enough.
+# Sets canary_why otherwise.
+canary_ready() {
+  local ok commit up rep
+  rep=$(canary_report)
+  [ -n "$rep" ] || { canary_why="$CANARY_URL does not answer"; return 1; }
+  read -r ok commit up <<<"$rep"
+  [ "$ok" = true ] || { canary_why="$CANARY_URL reports ok:false"; return 1; }
+  [ "$commit" != none ] || { canary_why="$CANARY_URL does not report a commit yet"; return 1; }
+  if [ "$commit" != "$target" ]; then
+    if ! g cat-file -e "$commit^{commit}" 2>/dev/null || ! g merge-base --is-ancestor "$target" "$commit"; then
+      canary_why="$CANARY_URL runs ${commit:0:8}, not ${short} yet"; return 1
+    fi
+  fi
+  [ "$up" -ge "$CANARY_SETTLE_SECONDS" ] \
+    || { canary_why="$CANARY_URL runs ${commit:0:8}, waiting until it has run ${CANARY_SETTLE_SECONDS}s"; return 1; }
+  return 0
+}
+
+origin_ok() {
+  local url
+  url=$(g config --get remote.origin.url 2>/dev/null) || return 1
+  [[ "$url" =~ ^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)$REPO_SLUG(\.git)?$ ]]
+}
+
+# ── small commands ──────────────────────────────────────────────────────────────────
+short=
+case "$cmd" in
+  retry) rm -f "$STATE_DIR/failed" "$STATE_DIR/tests"; echo "the next tick tries the newest main commit again"; exit 0 ;;
+  force) touch "$STATE_DIR/force"; echo "the next tick deploys without waiting for the canary (Tests must still pass)"; exit 0 ;;
+  pause) touch "$STATE_DIR/pause"; log "paused by hand: no deploys until 'checker-autodeploy resume'"; exit 0 ;;
+  resume) rm -f "$STATE_DIR/pause"; quiet paused; log "resumed"; exit 0 ;;
+esac
+
+if [ "$cmd" = status ]; then
+  [ -d "$REPO/.git" ] || { echo "$REPO is not a git checkout"; exit 1; }
+  g fetch -q origin main 2>/dev/null || echo "(git fetch failed: showing the last fetched main)"
+  head=$(g rev-parse HEAD); tip=$(g rev-parse origin/main 2>/dev/null || echo none)
+  echo "box:       $NAME, checkout $REPO"
+  echo "running:   ${head:0:8} $(g log -1 --format=%s "$head")"
+  echo "main:      ${tip:0:8} $(g log -1 --format=%s "$tip" 2>/dev/null)"
+  if [ "$head" = "$tip" ] || g merge-base --is-ancestor "$tip" "$head" 2>/dev/null; then
+    echo "deploy:    up to date"
+  else
+    echo "deploy:    $(g rev-list --count "$head..$tip" 2>/dev/null || echo '?') commit(s) behind main"
+  fi
+  [ -n "$CANARY_URL" ] && echo "canary:    $CANARY_URL ($(canary_report || true))"
+  [ -f "$STATE_DIR/pause" ] && echo "state:     PAUSED (checker-autodeploy resume)"
+  [ -f "$STATE_DIR/failed" ] && echo "state:     deploy of $(cut -c1-8 "$STATE_DIR/failed") FAILED, not tried again until a newer commit (or checker-autodeploy retry)"
+  [ -f "$STATE_DIR/tests" ] && echo "state:     Tests $(cut -d' ' -f2 "$STATE_DIR/tests") for $(cut -c1-8 "$STATE_DIR/tests")"
+  [ -f "$STATE_DIR/canary_since" ] && echo "state:     waiting for the canary since $(date -u -d "@$(cut -d' ' -f2 "$STATE_DIR/canary_since")" +%FT%TZ)"
+  [ -f "$STATE_DIR/force" ] && echo "state:     force: the next tick does not wait for the canary"
+  systemctl list-timers --all --no-pager checker-autodeploy.timer 2>/dev/null | sed -n 2p | sed 's/^/timer:     /' || true
+  echo "log:"
+  grep -F "[$NAME " "$LOG" 2>/dev/null | tail -8 | sed 's/^/  /' || true
+  exit 0
+fi
+
+# ── one tick ────────────────────────────────────────────────────────────────────────
+exec 8>"$LOCK"
+flock -n 8 || exit 0   # the previous tick is still deploying
+
+if [ -f "$STATE_DIR/pause" ]; then log_once paused "paused (checker-autodeploy resume)"; exit 0; fi
+quiet paused
+
+[ -d "$REPO/.git" ] || { log_once repo "$REPO is not a git checkout"; exit 1; }
+origin_ok || { log_once origin "origin of $REPO is not github.com/$REPO_SLUG: not deploying"; exit 1; }
+quiet repo; quiet origin
+
+# git runs as the service user, so it must own .git: a root `git status` in this
+# checkout leaves a root-owned index or FETCH_HEAD that makes the next fetch or
+# fast-forward fail. -h: never follow a link out of .git.
+if [ -n "$(find "$REPO/.git" ! -user "$RUN_AS" -print -quit)" ]; then
+  n=$(find "$REPO/.git" ! -user "$RUN_AS" | wc -l)
+  find "$REPO/.git" ! -user "$RUN_AS" -exec chown -h "$RUN_AS:" {} +
+  log "gave $n file(s) in .git back to $RUN_AS"
+fi
+
+if ! g fetch -q origin main 2>"$STATE_DIR/fetch.err"; then
+  log_once fetch "git fetch failed, trying again next tick: $(head -c 300 "$STATE_DIR/fetch.err")"
+  exit 0
+fi
+quiet fetch
+
+head=$(g rev-parse HEAD)
+target=$(g rev-parse origin/main)
+short=${target:0:8}
+
+# Nothing new (or this box already runs something newer, deployed by hand).
+if [ "$head" = "$target" ] || g merge-base --is-ancestor "$target" "$head"; then
+  rm -f "$STATE_DIR/canary_since" "$STATE_DIR/force"
+  exit 0
+fi
+if ! g merge-base --is-ancestor "$head" "$target"; then
+  log_once diverged "running ${head:0:8} is not an ancestor of main ${short} (history diverged): fix by hand"
+  exit 0
+fi
+quiet diverged
+
+[ "$(cat "$STATE_DIR/failed" 2>/dev/null)" = "$target" ] && exit 0
+
+# ── Tests gate (the cached answer avoids one API call per tick) ─────────────────────
+t_sha= t_res= t_at=
+read -r t_sha t_res t_at 2>/dev/null < "$STATE_DIR/tests" || true
+[[ "$t_at" =~ ^[0-9]+$ ]] || t_at=0
+if [ "$t_sha" != "$target" ] || [ "$t_res" = pending ] || [ "$t_res" = none ] \
+   || { [ "$t_res" != success ] && [ $(( $(now) - t_at )) -ge "$TESTS_RECHECK_SECONDS" ]; }; then
+  if ! res=$(tests_result "$target"); then
+    log_once api "GitHub API not readable, trying again next tick"
+    exit 0
+  fi
+  quiet api
+  printf '%s %s %s\n' "$target" "$res" "$(now)" > "$STATE_DIR/tests"
+  t_res=$res
+fi
+case "$t_res" in
+  success) quiet tests ;;
+  pending|none) log_once tests "waiting for Tests on ${short}"; exit 0 ;;
+  *)
+    if [ "$(cat "$STATE_DIR/said.tests" 2>/dev/null)" != "$short Tests $t_res" ]; then
+      notify "Tests $t_res for ${short} ($(g log -1 --format=%s "$target")): not deploying it"
+    fi
+    log_once tests "Tests $t_res"
+    exit 0 ;;
+esac
+
+# ── canary (the primary only) ───────────────────────────────────────────────────────
+gate=
+if [ -n "$CANARY_URL" ]; then
+  if [ -f "$STATE_DIR/force" ]; then
+    gate=", canary skipped (force)"
+  elif canary_ready; then
+    gate=", canary ok"
+    quiet canary
+  else
+    c_sha= c_since=
+    read -r c_sha c_since 2>/dev/null < "$STATE_DIR/canary_since" || true
+    if [ "$c_sha" != "$target" ] || ! [[ "$c_since" =~ ^[0-9]+$ ]]; then
+      c_since=$(now); printf '%s %s\n' "$target" "$c_since" > "$STATE_DIR/canary_since"
+      quiet stuck
+    fi
+    log_once canary "waiting for the canary: $canary_why"
+    waited=$(( ($(now) - c_since) / 60 ))
+    if [ "$waited" -ge "$CANARY_WAIT_MAX_MIN" ] && [ ! -f "$STATE_DIR/said.stuck" ]; then
+      log_once stuck "the canary still does not run ${short} after ${waited} min ($canary_why). NOT deploying it here. Deploy anyway: checker-autodeploy force"
+      notify "waiting ${waited} min for the canary to run ${short}: $canary_why. Not deploying it here; 'checker-autodeploy force' deploys anyway"
+    fi
+    exit 0
+  fi
+fi
+
+# ── deploy ──────────────────────────────────────────────────────────────────────────
+title=$(g log -1 --format=%s "$target")
+log "Tests passed$gate: deploying ${short} ($title)"
+set +e
+out=$("$DEPLOY" deploy "$target" 2>&1)
+rc=$?
+set -e
+printf '%s\n' "$out" >&2
+rm -f "$STATE_DIR/force" "$STATE_DIR/canary_since"
+quiet canary; quiet stuck
+if [ "$rc" = 0 ]; then
+  rm -f "$STATE_DIR/failed"
+  notify "deployed ${short} ($title)"
+elif [ "$rc" = 3 ]; then
+  log "another deploy holds the lock, trying again next tick"
+else
+  printf '%s\n' "$target" > "$STATE_DIR/failed"
+  why=$(grep -E 'FAILED|ROLL|STOPPED|not healthy|smoke' <<<"$out" | tail -3 | sed -E 's/^[^]]*\] //' | tr '\n' ' ')
+  log "deploy of ${short} failed (rc $rc): not tried again until a newer commit or 'checker-autodeploy retry'"
+  notify "deploy of ${short} FAILED ($title): ${why:-see the deploy log}"
+fi
+exit 0

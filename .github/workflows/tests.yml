@@ -71,9 +71,9 @@ jobs:
           retention-days: 14
 
   deploy-scripts:
-    # deploy/: the box-side deploy script and its SSH forced command, in a sandbox
-    # (throwaway git origin, stubbed systemctl/curl/npm). Part of Tests, so a broken
-    # deploy script also blocks the Deploy workflow.
+    # deploy/: the box-side deploy script and the pull tick that calls it, in a sandbox
+    # (throwaway git origin, stubbed GitHub API, systemctl, curl and npm). Part of Tests,
+    # so the boxes never deploy a commit that breaks them.
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

@@ -1,0 +1,9 @@
+[Unit]
+Description=Checker pull deploy: look for a new main commit every 2 minutes
+
+[Timer]
+OnActiveSec=2min
+OnUnitInactiveSec=2min
+
+[Install]
+WantedBy=timers.target

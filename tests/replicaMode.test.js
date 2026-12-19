@@ -116,4 +116,34 @@ describe('GET /health/latency', () => {
     const res = await request(app()).get('/health/latency').expect(503);
     expect(res.body.ok).toBe(false);
   });
+
+  // deploy/checker-autodeploy on the primary waits until a replica has run a commit
+  // for a few minutes, and reads both from this route.
+  test('reports the commit the checkout is at and the process uptime', async () => {
+    db.__command.mockResolvedValue({ ok: 1 });
+    const head = require('child_process').execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: path.join(__dirname, '..'),
+    }).toString().trim();
+    const res = await request(app()).get('/health/latency').expect(200);
+    expect(res.body.commit).toBe(head);
+    expect(Number.isInteger(res.body.uptime_s)).toBe(true);
+    expect(res.body.uptime_s).toBeGreaterThanOrEqual(0);
+  });
+
+  test('commit is null when the code is not a git checkout', async () => {
+    jest.resetModules();
+    jest.doMock('child_process', () => ({
+      execFileSync: () => { throw new Error('not a git repository'); },
+    }));
+    try {
+      db = require('../utils/db');
+      const router = require('../routes/health');
+      db.__command.mockResolvedValue({ ok: 1 });
+      const res = await request(buildApp(['/', router])).get('/health/latency').expect(200);
+      expect(res.body.commit).toBeNull();
+      expect(res.body.ok).toBe(true);
+    } finally {
+      jest.dontMock('child_process');
+    }
+  });
 });
