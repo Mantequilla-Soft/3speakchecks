@@ -52,6 +52,7 @@ const DATA_SCOPE = [
   { key: 'share_earn', label: 'Share & earn', detail: 'The views counted for the share links you sent out. Who watched is never stored with them.', onChain: false },
   { key: 'user-filters', label: 'Feed preferences', detail: 'Creators, videos and Snaps you hid, and your selected interests.', onChain: false },
   { key: 'recommendations', label: 'Recommendation profile', detail: 'The topics and creators your feeds learned you like from what you watched.', onChain: false },
+  { key: 'helper', label: 'Helper score', detail: 'How many other creators you helped in the last 30 days with long comments, remixes, boosts and tags, and the small ranking lift that gives your own videos. It is worked out again from your public activity.', onChain: false },
   { key: 'announcement_replies', label: 'Announcement replies', detail: 'What you wrote back to an announcement popup on 3Speak.', onChain: false },
   { key: 'push', label: 'Browser notifications', detail: 'The browsers you turned notifications on in, and which notifications you chose.', onChain: false },
   { key: 'social', label: 'Notification levels, poll votes and collabs', detail: 'Which creators you set to Highlights or Off, up to when you have seen each section of the notification bell (only the dates, not what you opened), how you voted in polls, collab invites you sent or answered, and the badges you follow.', onChain: false },

@@ -41,6 +41,7 @@ const adSettings = require('./utils/adSettings');
 const { scheduleDiscover } = require('./services/discover');
 const { scheduleCommentCounts } = require('./services/commentCounts');
 const { scheduleEngagementSync } = require('./services/engagementSync');
+const { scheduleHelperScores } = require('./services/helperScore');
 
 // Routes
 const healthRoutes = require('./routes/health');
@@ -154,6 +155,7 @@ app.use('/', require('./routes/commentInbox')); // creator comment inbox (vouche
 app.use('/', require('./routes/askBot'));  // Ask 3Speak chat bot (vouched, streamed); same ordering rule
 app.use('/', require('./routes/clipIdeas'));  // Shorts from this video: clip ranges for the owner (vouched); same ordering rule
 app.use('/', require('./routes/derived'));    // "Made from this": clips, audiograms, remixes, reactions of a post; same ordering rule
+app.use('/', require('./routes/helper'));     // helper score of one account (profile popup); same ordering rule
 app.use('/', require('./routes/creatorEarnings')); // creator earnings per day and source; same ordering rule
 app.use('/', require('./routes/curation'));    // GET /curation/:user, the curator page; same ordering rule
 app.use('/', require('./routes/boosts'));      // GET /boosts/:author/:permlink, a post's boost wall; same ordering rule
@@ -640,6 +642,11 @@ async function startServer() {
     // stamp them into video-comment-counts, so the feeds can apply a comment boost
     // cheaply. In-process (network I/O, not CPU) — see services/commentCounts.js.
     scheduleCommentCounts();
+
+    // Helper score: who helped OTHER creators (long comments, remixes, boosts, tags)
+    // in the last 30 days, into creator-pushers for the feeds' helper lift.
+    // In-process (Hive I/O), every HELPER_SYNC_INTERVAL_MIN. See services/helperScore.js.
+    scheduleHelperScores();
 
     // Continue watching: copy opted-in viewers' player sessions into viewer_progress
     // before they expire. See services/viewerProgress.js.

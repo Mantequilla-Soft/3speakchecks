@@ -21,6 +21,7 @@ const { applyRetention } = require('../utils/retentionRank');
 const { getCurationCounts, curationBoost, keyOf, EMPTY } = require('../utils/curation');
 const { getFollowSet, applyFollowBoost } = require('../utils/followBoost');
 const { getPremiumSet, applyPremiumBoost } = require('../utils/premiumBoost');
+const { getHelperMap, applyHelperBoost } = require('../utils/helperBoost');
 const { getShortsPool } = require('../utils/feedPools');
 const { checkedEntryKeys } = require('../utils/shortsChallenge');
 
@@ -679,6 +680,10 @@ router.get('/shortssorted', async (req, res) => {
                 authorOf: hiveAuthor,
             });
             applyPremiumBoost(candidateShorts, getPremiumSet(db), {
+                scoreField: 'sort_score',
+                authorOf: hiveAuthor,
+            });
+            applyHelperBoost(candidateShorts, getHelperMap(db), {
                 scoreField: 'sort_score',
                 authorOf: hiveAuthor,
             });

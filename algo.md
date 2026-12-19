@@ -672,6 +672,71 @@ outrank a stated one.
 
 ---
 
+# Helper score (`utils/helperScore.js` + `services/helperScore.js` + `utils/helperBoost.js`)
+
+Creators who help OTHER creators rank a bit higher. Owner idea and decisions,
+2026-12-19: max lift +33%, comments count only when written on 3Speak itself, under
+3Speak videos, Shorts and audio,
+and the score is shown in the profile popup next to the points balance.
+
+## What counts (last `HELPER_WINDOW_DAYS`, 30)
+
+| Help | Source | Weight |
+|---|---|---|
+| Remix, reaction, clip or other post made from someone's post | `derived-content` | `HELPER_W_REMIX` 3 |
+| Boost or tip sent to someone, promotion paid for their post | `supports`, `promotion_payments` | `HELPER_W_BOOST` 2.5 |
+| Long comment written on 3Speak under someone's video, Short or audio | Hive replies (`get_content_replies`), `json_metadata.app` names 3Speak | `HELPER_W_COMMENT` 2 |
+| Viewer tag on someone's video | `viewer-tags` | `HELPER_W_TAG` 1 |
+
+Each kind counts **distinct creators helped**, never actions and never your own posts:
+fifty comments on one friend's videos are one point.
+
+    raw  = Σ W · ln(1 + distinct creators)
+    lift = HELPER_MAX_LIFT (0.33) · (1 − e^(−raw / HELPER_SCALE (6)))
+    feed score × (1 + lift)
+
+Examples: one long comment ×1.06, long comments on 10 creators ×1.18,
+10 comments + 5 tags + 2 boosts ×1.26. The lift approaches 33% and never passes it.
+
+## What does not count
+
+- A comment written anywhere but 3Speak (PeakD, Ecency, hive.blog...): its
+  `json_metadata.app` must name 3Speak (`isNative3SpeakComment`, the same test the
+  comment boost uses).
+- A comment under `HELPER_LONG_COMMENT_CHARS` (150) characters of real text: links,
+  images, mentions, hashtags and markup are stripped first; Chinese, Japanese and
+  Korean characters count 3.
+- A comment that opens with the same 8 words (numbers dropped) as one the same person
+  already posted: copy-paste and templates ("Congratulations @x! You have completed
+  the following achievement...") count once.
+- Comments written before the window, and comments under posts older than the
+  window (only the window's posts are fetched).
+- Accounts on the global comment mutelist, and `HELPER_EXCLUDE` (default: hivebuzz,
+  askrafiki, hscr-isrc, pollenpatron: the badge, welcome, scrobble and contest bots
+  that topped the first dry run).
+
+## Where it applies
+
+Wherever a ranked feed already applies the Pro creator boost (`applyPremiumBoost`):
+discover, interests, related, trendingSorted, Shorts, and `rankFeed` (follow feed,
+first uploads, community trending). Popular audio (`/audio?sort=popular` and the
+grouped `popular` row) multiplies inside the aggregation (`helperMultExpr`). Literal
+sorts are left alone: newest, community "top" by views, legacy `/feeds/trending`.
+
+## Runs
+
+The job runs on the primary only (background jobs), boot + 5 min then every
+`HELPER_SYNC_INTERVAL_MIN` (120). First dry run on prod data: 2,047 posts, 3,206
+replies, 103 Hive batches, ~19 s; 314 helpers, 203 at 1-9%, 98 at 10-19%, 13 at
+20-29%. More than half the Hive batches failing → nothing written. Rows not refreshed
+by a good run are deleted (no help left = no lift). The feeds read the whole
+`creator-pushers` map behind `HELPER_CACHE_MS` (5 min, stale-while-revalidate).
+`GET /helper/:username` serves one row for the profile popup. GDPR: `creator-pushers`
+is OWNED (scope `helper`).
+
+Kill switches: `HELPER_ENABLED=false` (no lift, route answers 0),
+`HELPER_SYNC_ENABLED=false` (job off).
+
 # Discover feed (`GET /feeds/discover`)
 
 An independent ranking whose job is to surface what the popularity signals bury —

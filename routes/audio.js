@@ -12,6 +12,7 @@ const { excludeHiddenCreators, hiddenCreatorsOf } = require('../utils/userFilter
 const { asText } = require('../utils/input');
 const { validateApiKey } = require('../utils/middleware');
 const { resyncAudioPost } = require('../services/audioHiveSync');
+const { getHelperMap, helperMultExpr } = require('../utils/helperBoost');
 
 // Treat docs with no category as `voice_message` — the default snap-style
 // upload doesn't always set the field. Filtering for voice should catch them.
@@ -677,7 +678,9 @@ router.get('/', async (req, res) => {
         const hypes = await hypeStages(db);
         const pipeline = [{ $match: audioQuery }];
         if (popularSort) {
-            pipeline.push(...listenCountStages, ...hypes, { $addFields: { _rank: popularityExpr } },
+            // Creators who help other creators get their small lift here too
+            // (utils/helperBoost.js), so it reaches popular audio like the video feeds.
+            pipeline.push(...listenCountStages, ...hypes, { $addFields: { _rank: { $multiply: [popularityExpr, helperMultExpr(getHelperMap(db))] } } },
                 { $sort: sort }, { $skip: skip }, { $limit: limit }, { $project: { _rank: 0 } });
         } else {
             pipeline.push({ $sort: sort }, { $skip: skip }, { $limit: limit }, ...listenCountStages, ...hypes);
@@ -837,6 +840,7 @@ router.get('/grouped', async (req, res) => {
                     _score: {
                         $multiply: [
                             popularityExpr,
+                            helperMultExpr(getHelperMap(db)),
                             {
                                 $add: [
                                     1,

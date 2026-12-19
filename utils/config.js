@@ -515,6 +515,39 @@ module.exports = {
     COMMENT_SYNC_MAX_VIDEOS: parseInt(process.env.COMMENT_SYNC_MAX_VIDEOS) || 8000,     // hard cap per run (safety)
     COMMENT_CACHE_MS: parseInt(process.env.COMMENT_CACHE_MS) || 5 * 60 * 1000,          // in-process count-map TTL (follow feed)
 
+    // ─── Helper score (utils/helperScore.js + services/helperScore.js) ──────────
+    // Creators who help OTHER creators rank a bit higher everywhere the feeds rank.
+    // Counted over the last HELPER_WINDOW_DAYS, one point per DISTINCT creator helped
+    // per kind of help (log-damped), never the helper's own posts:
+    //   long comments written ON 3Speak under 3Speak videos, Shorts, audio  (HELPER_W_COMMENT)
+    //   remixes, reactions and clips of someone's post     (HELPER_W_REMIX)
+    //   boosts, tips and paid promotions                   (HELPER_W_BOOST)
+    //   viewer tags                                         (HELPER_W_TAG)
+    //   raw  = Σ W·ln(1 + distinct creators)
+    //   lift = HELPER_MAX_LIFT · (1 − e^(−raw / HELPER_SCALE))   → feed score × (1 + lift)
+    // Owner 2026-12-19: max lift +33%; a comment counts only when it was written on
+    // 3Speak itself (json_metadata.app), under a 3Speak video, Short or audio post.
+    HELPER_ENABLED: parseBool(process.env.HELPER_ENABLED, true),
+    HELPER_SYNC_ENABLED: parseBool(process.env.HELPER_SYNC_ENABLED, true),
+    HELPER_SYNC_INTERVAL_MIN: parseInt(process.env.HELPER_SYNC_INTERVAL_MIN) || 120,
+    HELPER_WINDOW_DAYS: parseInt(process.env.HELPER_WINDOW_DAYS) || 30,
+    HELPER_MAX_POSTS: parseInt(process.env.HELPER_MAX_POSTS) || 6000,                  // comment fetch safety cap per run
+    HELPER_MAX_LIFT: parseFloat(process.env.HELPER_MAX_LIFT ?? '0.33'),
+    HELPER_SCALE: parseFloat(process.env.HELPER_SCALE ?? '6'),
+    HELPER_W_REMIX: parseFloat(process.env.HELPER_W_REMIX ?? '3'),
+    HELPER_W_BOOST: parseFloat(process.env.HELPER_W_BOOST ?? '2.5'),
+    HELPER_W_COMMENT: parseFloat(process.env.HELPER_W_COMMENT ?? '2'),
+    HELPER_W_TAG: parseFloat(process.env.HELPER_W_TAG ?? '1'),
+    // A comment is "long" from this many characters of real text (links, images,
+    // mentions and markup stripped; Chinese, Japanese and Korean characters count 3).
+    HELPER_LONG_COMMENT_CHARS: parseInt(process.env.HELPER_LONG_COMMENT_CHARS) || 150,
+    HELPER_CACHE_MS: parseInt(process.env.HELPER_CACHE_MS) || 5 * 60 * 1000,             // in-process lift-map TTL (feeds)
+    // Bot and service accounts that never earn a helper score (on top of the global
+    // comment mutelist): badge, welcome, scrobble and contest bots seen in the 2026-12-19
+    // dry run. Comma list; setting the variable replaces this default.
+    HELPER_EXCLUDE: (process.env.HELPER_EXCLUDE ?? 'hivebuzz,askrafiki,hscr-isrc,pollenpatron')
+        .split(',').map((s) => s.trim().toLowerCase().replace(/^@/, '')).filter(Boolean),
+
     // ─── Small-collection feed caches (utils/feedCache.js) ───────────────────
     // Mongo is not in this datacentre: the measured round trip to the replica-set
     // primary swings between 110ms and 389ms, so a route's cost is (round trips) ×
