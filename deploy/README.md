@@ -1,45 +1,60 @@
-# Automatic deploys
+# Automatic deploys (pull)
 
-A PR merged into `main` deploys itself to both production checkers once **Tests** has passed for that commit (`.github/workflows/deploy.yml`):
+Every production checker deploys `main` by itself. Nothing in GitHub can reach the boxes: there is no deploy key, no SSH user and no secret in the repo settings.
 
-1. **US** (`checker-us.3speak.tv`, replica, `BACKGROUND_JOBS=false`) goes first, as the canary.
-2. **Helsinki** (`checker.3speak.tv`, the primary that runs payouts and Hive broadcasts) follows, but only if the US deploy succeeded.
+On each box, `checker-autodeploy.timer` runs one tick every 2 minutes (as root):
 
-The Action can do exactly one thing on each box: SSH as `deploy-checker`, whose key is forced to `checker-deploy-entry`. That allows only `deploy <sha>` or `check <sha>` and calls `sudo /usr/local/sbin/checker-deploy`.
+1. `git fetch origin main` over public HTTPS.
+2. If `main` has nothing newer than the running commit, the tick stops there.
+3. **Tests must have passed** for exactly that commit (the run for the push to `main`). The tick reads this from the public GitHub API, without a token. A run for a pull request does not count.
+4. **Canary (primary only):** with `CANARY_URL` set, the box waits until that instance has been running the commit (or a newer one) for `CANARY_SETTLE_SECONDS` (default 180). It reads this from `/health/latency` (`commit`, `uptime_s`). So a replica deploys first, and the primary, which runs payouts and Hive broadcasts, follows only once the replica is up on the new code.
+5. `/usr/local/sbin/checker-deploy deploy <commit>` does the deploy (see below).
+
+Only the newest commit on `main` is deployed. Some commits are not tried again until a newer one lands:
+
+- a commit whose Tests failed (a re-run that passes is picked up within 15 minutes);
+- a commit whose deploy failed and was rolled back (`checker-autodeploy retry` tries it again).
 
 ## What `checker-deploy` does
 
-- **Deploys exactly the tested commit.** It must be on `origin/main`. It never deploys a newer, untested tip, and never goes backwards (an older commit is a no-op).
-- **Keeps local patches.** Files listed in `ALLOWED_LOCAL` (today only `routes/adServe.js`, the temporary ad caps-off switch) keep their patch. If upstream changed one of those files, it **refuses**, and a human merges it by hand. Any other local edit to a tracked file also refuses.
+- **Deploys exactly the given commit.** It must be on `origin/main`. It never goes backwards: an older commit is a no-op.
+- **Keeps local patches.** Files listed in `ALLOWED_LOCAL` keep their patch. If upstream changed one of those files, it **refuses**, and a human merges it by hand. Any other local edit to a tracked file also refuses.
 - **Checks before touching disk.** Every changed JS file gets `node --check`. `npm ci --omit=dev` runs only when a package file changed.
 - **Restarts and smoke tests.** It checks `/health/latency` (`primary` must match the box), `/healthz`, `/feeds/new`, `/feeds/trending` and `/audio/creators`, then confirms the unit stays up for 20 s.
 - **Rolls back** to the previous commit on any failure (`git reset --keep`, patches intact).
 - 🚨 **A replica that reports `primary:true` is STOPPED** and left stopped, because it would be running payouts and broadcasts a second time.
 
-Each box has its own settings in `/etc/checker-deploy.conf`: checkout, unit, user, port and `EXPECT_PRIMARY`. Each box also has a log at `/var/log/checker-deploy.log` and records the last deployed commit in `/var/lib/checker-deploy/deployed_sha`.
-
-## Setup (once, as root)
+## On the box
 
 ```bash
-# 1. Helsinki: creates the key, the GitHub environment `checker-production`, prints a public key line
-sudo US_HOST=15.204.229.29 US_SSH_PORT=<US sshd port> bash deploy/setup.sh helsinki
-# 2. US box (git pull first): installs the same user + script with that public key
-sudo bash deploy/setup.sh us '<the line printed by step 1>'
-# 3. merge the PR adding deploy.yml, then Actions > Deploy > Run workflow > mode: check
+sudo checker-autodeploy status    # running commit, main, what the next tick waits for, last log lines
+sudo checker-autodeploy retry     # try a commit whose deploy failed again
+sudo checker-autodeploy force     # next tick deploys without waiting for the canary (never without Tests)
+sudo checker-autodeploy pause     # no deploys until: sudo checker-autodeploy resume
+tail -f /var/log/checker-deploy.log
 ```
 
-Run setup **before** the workflow reaches `main`, or the first run fails (no environment yet). The US step prints its host key fingerprint, and it must match the one the Helsinki step pinned.
+A deploy by hand is still possible: `sudo checker-deploy check <sha>` changes nothing, and `sudo checker-deploy deploy <sha>` deploys that commit. Pause the timer first if the commit is not on `main` yet, so that a tick does not interfere.
 
-## Manual runs
+Each box keeps its settings in `/etc/checker-deploy.conf`: checkout, unit, user, port, `EXPECT_PRIMARY`, and optionally `CANARY_URL` and `NOTIFY_WEBHOOK_FILE`. The webhook file is root-only, and its first line is a Discord webhook URL. When it is set, the box posts a message for each deploy, each failure, each failed Tests run, and when the canary keeps it waiting for more than `CANARY_WAIT_MAX_MIN` (default 30).
 
-Go to Actions > Deploy > Run workflow:
+## Setup (once per box, as root)
 
-- `mode: check` verifies both boxes and changes nothing.
-- `mode: deploy` deploys the selected `main` commit.
-- `target` limits the run to one box.
+```bash
+# a box that already has /etc/checker-deploy.conf (replica)
+sudo bash deploy/setup.sh
+# the primary: also wait for a replica
+sudo bash deploy/setup.sh --canary-url https://<replica host>
+# a new box: give its settings once
+sudo bash deploy/setup.sh --name <box> --repo <checkout> --unit <unit> --user <service user> --port <port> --primary false
+```
+
+`setup.sh` installs both scripts and the timer, writes the conf, and makes the service user own the checkout. It also removes what the earlier push deploy left on the box: the `deploy-checker` SSH user, its sudoers rule, its sshd drop-in and its forced command. It then runs a self-test (`status` plus a `check` of the main tip) and starts the timer.
+
+Set up the replicas before the primary, or the primary waits for its canary. Run it from a fresh clone, so the checkout it deploys is not touched by hand.
+
+The installed scripts never update themselves from `main`: code from `main` only ever runs as the service user, never as root. After a change to `deploy/`, re-run `setup.sh` on each box.
 
 ## Tests
 
-`bash deploy/tests/run.sh` runs a sandbox (throwaway git origin, stubbed systemctl, curl and npm). It also runs in CI as part of Tests.
-
-Changing `deploy/checker-deploy` in the repo does **not** change the installed copy. Re-run `setup.sh` on each box to install a new version.
+`bash deploy/tests/run.sh` runs both scripts in a sandbox: a throwaway git origin standing in for GitHub, and stubs for the GitHub API, the canary, systemctl, curl and npm. It also runs in CI as part of Tests.

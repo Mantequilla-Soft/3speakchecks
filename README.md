@@ -687,9 +687,9 @@ Maintenance and backfill scripts live in [scripts/](scripts/README.md).
 ├── public/rss/            # XSL stylesheet so feeds render in a browser
 ├── scripts/               # maintenance, backfill and ad check scripts
 ├── tests/                 # Jest suite
-├── deploy/                # deploy tooling for the production instances
+├── deploy/                # pull deploy of the production instances (deploy/README.md)
 ├── nginx/                 # example reverse proxy config
-├── .github/workflows/     # tests.yml (CI) and deploy.yml
+├── .github/workflows/     # tests.yml (CI)
 ├── algo.md                # how the retention ranking works
 ├── WATCH-REWARDS-PLAN.md  # parked design for viewer watch-time rewards
 ├── .env.example           # configuration template
