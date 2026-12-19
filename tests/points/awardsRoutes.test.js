@@ -15,6 +15,8 @@ jest.mock('../../services/points/shopAccount', () => ({
 }));
 jest.mock('../../services/points/config', () => require('./fakeCore').config);
 jest.mock('../../utils/pointsAuth', () => require('./fakeCore').auth);
+// The week's quests may include comment10 (read from HafSQL): never the network here.
+jest.mock('../../utils/hafsql', () => ({ query: async () => [] }));
 
 const request = require('supertest');
 const fake = require('./fakeCore');

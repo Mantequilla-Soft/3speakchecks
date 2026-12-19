@@ -614,6 +614,18 @@ describe('the Mongo store (points-awards)', () => {
         expect(await s.has('remix:alice/r1')).toBe(false);
     });
 
+    test('idPrefix counts only the ids that start with it (Shorts apart from videos), taken literally', async () => {
+        expect(await pay([
+            { id: 'upload:short:alice/s1', user: 'alice', kind: 'upload' },
+            { id: 'upload:short:alice/s2', user: 'alice', kind: 'upload' },
+            { id: 'upload:video:alice/v1', user: 'alice', kind: 'upload' },
+        ])).toEqual(['ok:25', 'ok:25', 'ok:50']);
+        const s = awards.awardStore();
+        expect(await s.count({ user: 'alice', kind: 'upload', idPrefix: 'upload:short:' })).toBe(2);
+        expect(await s.count({ user: 'alice', kind: 'upload', idPrefix: 'upload:video:' })).toBe(1);
+        expect(await s.count({ user: 'alice', kind: 'upload', idPrefix: 'upload:.' })).toBe(0);
+    });
+
     test('one tip award a day per creator tipped, counted by ref and UTC day in Mongo', async () => {
         expect(await pay([
             { id: 'tip:lnd-mongo1', user: 'alice', kind: 'tip', ref: 'bob', units: 1000 },

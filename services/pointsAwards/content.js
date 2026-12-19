@@ -245,6 +245,6 @@ async function uploadAwards({ db, now, launch }) {
 }
 
 module.exports = {
-    newFirsts, firstAwards, storyStreakAwards, challengeAwards, remixedAwards, tipAwards, tipMilliHbd, uploadAwards,
+    newFirsts, firstAwards, storyStreakAwards, challengeAwards, remixedAwards, tipAwards, tipMilliHbd, uploadAwards, publishedUploads,
     SATS_PER_HBD, TIP_MIN_MILLI_HBD,
 };
