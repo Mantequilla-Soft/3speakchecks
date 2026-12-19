@@ -1,8 +1,29 @@
 const express = require('express');
 const router = express.Router();
 const os = require('os');
+const path = require('path');
+const { execFileSync } = require('child_process');
 const { getDb } = require('../utils/db');
 const { CHECKER_INSTANCE, BACKGROUND_JOBS } = require('../utils/config');
+
+// ── The commit this process runs, read once at boot ──────────────────────────
+// Each production box deploys `main` by itself (deploy/checker-autodeploy). The
+// primary waits until a replica has been running a commit for a few minutes before
+// it deploys that commit too, and reads both from /health/latency below.
+// null when the code does not run from a git checkout.
+function readCommit() {
+    try {
+        const out = execFileSync('git', ['rev-parse', 'HEAD'], {
+            cwd: path.join(__dirname, '..'),
+            timeout: 3000,
+            stdio: ['ignore', 'pipe', 'ignore'],
+        }).toString().trim();
+        return /^[0-9a-f]{40}$/.test(out) ? out : null;
+    } catch (_) {
+        return null;
+    }
+}
+const RUNNING_COMMIT = readCommit();
 
 // ── Liveness probe for the frontend maintenance gate ─────────────────────────
 // The web app hits /healthz on load and shows its maintenance takeover when this
@@ -88,6 +109,8 @@ router.get('/healthz', async (req, res) => {
 // the request time already holds one trip, db_ms lets the client weigh the rest.
 // Never cached (that would hide the trip it exists to measure). 503 when the
 // database is unreachable, so the client picks another instance.
+// Also reports the running commit and the process uptime for the deploy canary
+// (see RUNNING_COMMIT above).
 router.get('/health/latency', async (req, res) => {
     res.set('Cache-Control', 'no-store');
     res.set('Timing-Allow-Origin', '*');
@@ -96,9 +119,15 @@ router.get('/health/latency', async (req, res) => {
     try {
         await pingMongo();
         const dbMs = Number(process.hrtime.bigint() - started) / 1e6;
-        res.json({ ok: true, instance, primary: BACKGROUND_JOBS, db_ms: Math.round(dbMs * 10) / 10 });
+        res.json({
+            ok: true, instance, primary: BACKGROUND_JOBS, db_ms: Math.round(dbMs * 10) / 10,
+            commit: RUNNING_COMMIT, uptime_s: Math.floor(process.uptime()),
+        });
     } catch (_) {
-        res.status(503).json({ ok: false, instance, primary: BACKGROUND_JOBS, error: 'database unreachable' });
+        res.status(503).json({
+            ok: false, instance, primary: BACKGROUND_JOBS, error: 'database unreachable',
+            commit: RUNNING_COMMIT, uptime_s: Math.floor(process.uptime()),
+        });
     }
 });
 
