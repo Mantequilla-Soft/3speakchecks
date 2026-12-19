@@ -592,6 +592,7 @@ router.get('/discover', async (req, res) => {
                 v.follow_match = !!p.follow_match;
                 v.engagement_match = !!p.engagement_match;
                 v.engagement_boost = p.engagement_boost;
+                v.helper_lift = p.helper_lift || 0;
                 v.retention_mult = p.retentionMult;
                 v.retention_relq = p.relQ;
                 v.retention_viewers = p.retentionViewers;
