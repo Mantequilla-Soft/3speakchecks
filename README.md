@@ -151,6 +151,7 @@ an instance behaves:
 | `POINTS_WRITER` | `true` on exactly ONE instance: only it runs the points timers (the award finders) | unset |
 | `POINTS_INTERNAL_SECRET` | Shared secret of the hangouts server for the internal points routes and `POST /points/awards` | unset (404) |
 | `POINTS_DOUBLE_WEEKENDS`, `POINTS_DOUBLE_WINDOWS` | Double points every weekend (`true`), and/or in `<ISO start>/<ISO end>` windows, comma separated | off |
+| `RELATED_PRO_OWN_MAX` | On a Pro creator's watch page, "Up next" shows up to this many of their other videos first (`0` = off) | `8` |
 | `POINTS_PRO_BONUS` | What a Pro member's points earnings are multiplied by, on top of double points (`1` = off, at most `5`) | `1.25` |
 | `POINTS_PRO_SHOP_DISCOUNT_PCT` | Percent off badges and frames in the points shop for Pro buyers (`0` = off, at most `90`) | `20` |
 | `POINTS_PRO_FREE_PROMOTE_DAYS` | A Pro member gets one free 24 h "Promote with points" per this many days, rolling (`0` = off) | `7` |
