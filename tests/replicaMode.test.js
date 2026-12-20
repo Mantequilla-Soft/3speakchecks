@@ -9,7 +9,8 @@ const request = require('supertest');
 
 jest.mock('../utils/db', () => {
   const command = jest.fn();
-  return { getDb: () => ({ command }), __command: command };
+  const mirror = { pref: null };
+  return { getDb: () => ({ command }), mirrorReadPreference: () => mirror.pref, __command: command, __mirror: mirror };
 });
 
 const { buildApp } = require('./helpers/app');
@@ -102,6 +103,33 @@ describe('GET /health/latency', () => {
     expect(typeof res.body.instance).toBe('string');
     expect(res.headers['cache-control']).toBe('no-store');
     expect(res.headers['access-control-allow-origin']).toBe('*');
+  });
+
+  test('no mirror: db_read is primary', async () => {
+    db.__command.mockResolvedValue({ ok: 1 });
+    const res = await request(app()).get('/health/latency').expect(200);
+    expect(res.body.db_read).toBe('primary');
+  });
+
+  // With a mirror (MONGO_READ_TAGS) the feeds read from it, so the trip measured is
+  // the one to the mirror: hello with the mirror's read preference, and its reply
+  // says whether a secondary (the mirror) or the primary (fallback) answered.
+  test('with a mirror: the trip goes where the feeds read, and says where that was', async () => {
+    const pref = { mode: 'secondaryPreferred', tags: [{ dc: 'eu1' }] };
+    db.__mirror.pref = pref;
+    try {
+      db.__command.mockResolvedValue({ ok: 1, secondary: true });
+      let res = await request(app()).get('/health/latency').expect(200);
+      expect(db.__command).toHaveBeenCalledWith({ hello: 1 }, { readPreference: pref });
+      expect(res.body.db_read).toBe('mirror');
+      expect(typeof res.body.db_ms).toBe('number');
+
+      db.__command.mockResolvedValue({ ok: 1, isWritablePrimary: true, secondary: false });
+      res = await request(app()).get('/health/latency').expect(200);
+      expect(res.body.db_read).toBe('primary');
+    } finally {
+      db.__mirror.pref = null;
+    }
   });
 
   test('every request pings again (a cached answer would hide the trip)', async () => {

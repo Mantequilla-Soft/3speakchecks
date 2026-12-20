@@ -1,5 +1,6 @@
-const { MongoClient } = require('mongodb');
+const { MongoClient, ReadPreference } = require('mongodb');
 const { MONGODB_URI, DATABASE_NAME, SOCIAL_LINKS_COLLECTION, UNVERIFIED_TTL_DAYS } = require('./config');
+const dbRouting = require('./dbRouting');
 const searchWeights = require('../config/search-weights.json');
 
 // Social-link verifier indexes (merged from mantequilla-social-verifier):
@@ -33,6 +34,10 @@ async function ensureSocialLinkIndexes(database) {
 
 let db;
 let mongoClient;
+// With MONGO_READ_TAGS set: the Db handed out by getDb() (public GET reads go to the
+// tagged mirror, see utils/dbRouting.js) and the read preference that selects it.
+let routedDb;
+let mirrorPref = null;
 // The background index builds started by connectToMongo, so closeMongo can let
 // them finish instead of cutting them off mid-build.
 let indexBuilds = Promise.resolve();
@@ -83,6 +88,17 @@ async function connectToMongo() {
         mongoClient = client;
         db = client.db(DATABASE_NAME);
         console.log('Connected to MongoDB successfully');
+
+        const readTags = dbRouting.parseReadTags(process.env.MONGO_READ_TAGS);
+        if (readTags) {
+            const maxStalenessSeconds = dbRouting.maxStalenessSeconds(process.env.MONGO_READ_MAX_STALENESS_S);
+            mirrorPref = new ReadPreference('secondaryPreferred', [readTags], { maxStalenessSeconds });
+            routedDb = dbRouting.routeDb(db, client.db(DATABASE_NAME, { readPreference: mirrorPref }));
+            dbRouting.setActive(true);
+            console.log(`[db] public GET reads from the member tagged ${JSON.stringify(readTags)} while it is up and at most ${maxStalenessSeconds}s behind, else the primary`);
+        } else if (process.env.MONGO_READ_TAGS) {
+            console.warn('[db] MONGO_READ_TAGS is not "key:value[,key:value]", every read goes to the primary');
+        }
 
         // Create text indexes for search (non-blocking — may take a while on large collections)
         const textIndexes = Promise.all(
@@ -152,7 +168,12 @@ async function connectToMongo() {
 }
 
 function getDb() {
-    return db;
+    return routedDb || db;
+}
+
+/** The read preference of the mirror (MONGO_READ_TAGS), or null when there is none. */
+function mirrorReadPreference() {
+    return mirrorPref;
 }
 
 function getLinksCollection() {
@@ -166,6 +187,9 @@ async function closeMongo() {
     if (mongoClient) await mongoClient.close();
     mongoClient = undefined;
     db = undefined;
+    routedDb = undefined;
+    mirrorPref = null;
+    dbRouting.setActive(false);
 }
 
-module.exports = { connectToMongo, closeMongo, getDb, getLinksCollection };
+module.exports = { connectToMongo, closeMongo, getDb, mirrorReadPreference, getLinksCollection };

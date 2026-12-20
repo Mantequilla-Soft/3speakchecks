@@ -3,7 +3,7 @@ const router = express.Router();
 const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
-const { getDb } = require('../utils/db');
+const { getDb, mirrorReadPreference } = require('../utils/db');
 const { CHECKER_INSTANCE, BACKGROUND_JOBS } = require('../utils/config');
 
 // ── The commit this process runs, read once at boot ──────────────────────────
@@ -48,12 +48,14 @@ const HEALTH_DOWN_AFTER_MS = parseInt(process.env.HEALTH_DOWN_AFTER_MS, 10) || 3
 const HEALTH_DOWN_MIN_FAILS = parseInt(process.env.HEALTH_DOWN_MIN_FAILS, 10) || 3;
 let failStreak = { since: 0, count: 0 };
 
-async function pingMongo() {
+// `ping` on the primary by default. /health/latency passes the mirror's read
+// preference instead (see below); the reply says which member answered.
+async function pingMongo(readPreference = null) {
     const db = getDb(); // throws if we never connected
     let timer;
     try {
-        await Promise.race([
-            db.command({ ping: 1 }),
+        return await Promise.race([
+            readPreference ? db.command({ hello: 1 }, { readPreference }) : db.command({ ping: 1 }),
             new Promise((_, reject) => {
                 timer = setTimeout(() => reject(new Error('ping timeout')), HEALTH_PING_TIMEOUT_MS);
             }),
@@ -109,6 +111,9 @@ router.get('/healthz', async (req, res) => {
 // the request time already holds one trip, db_ms lets the client weigh the rest.
 // Never cached (that would hide the trip it exists to measure). 503 when the
 // database is unreachable, so the client picks another instance.
+// With a mirror (MONGO_READ_TAGS, utils/dbRouting.js) the trip goes where the feeds'
+// reads go: to the mirror, or to the primary while the mirror cannot serve. db_read
+// says which ('mirror' / 'primary').
 // Also reports the running commit and the process uptime for the deploy canary
 // (see RUNNING_COMMIT above).
 router.get('/health/latency', async (req, res) => {
@@ -117,10 +122,12 @@ router.get('/health/latency', async (req, res) => {
     const instance = CHECKER_INSTANCE || os.hostname();
     const started = process.hrtime.bigint();
     try {
-        await pingMongo();
+        const readPreference = typeof mirrorReadPreference === 'function' ? mirrorReadPreference() : null;
+        const reply = await pingMongo(readPreference);
         const dbMs = Number(process.hrtime.bigint() - started) / 1e6;
         res.json({
             ok: true, instance, primary: BACKGROUND_JOBS, db_ms: Math.round(dbMs * 10) / 10,
+            db_read: readPreference && reply && reply.secondary === true ? 'mirror' : 'primary',
             commit: RUNNING_COMMIT, uptime_s: Math.floor(process.uptime()),
         });
     } catch (_) {
