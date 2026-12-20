@@ -51,6 +51,17 @@ async function getPremiumStatus(username) {
     };
 }
 
+/**
+ * Pro right now, from a getPremiumStatus answer: `premium` and no end date, or
+ * one still ahead (an expired pass is switched off by the sync a minute later;
+ * a perk does not wait for that).
+ */
+function isProNow(status, now = Date.now()) {
+    if (!status || !status.premium) return false;
+    const exp = status.premium_expires_at ? Date.parse(status.premium_expires_at) : NaN;
+    return !status.premium_expires_at || !Number.isFinite(exp) || exp > now;
+}
+
 /** Pro from a subscription or given by hand (no end date, or not a pass): a pass must not touch it. */
 function passCannotExtend(u, now = Date.now()) {
     if (!u.premium) return false;
@@ -96,4 +107,4 @@ async function grantProPass(username, hours, now = new Date()) {
     }
 }
 
-module.exports = { isUserPremium, getPremiumStatus, passCannotExtend, grantProPass };
+module.exports = { isUserPremium, getPremiumStatus, isProNow, passCannotExtend, grantProPass };

@@ -267,3 +267,136 @@ describe('PUT /promote/points still books for the points server of old', () => {
     }
   });
 });
+
+describe('the free 24 h promotion of a Pro member', () => {
+  const freeState = (who = 'fan') => request(app).get('/points/promote/free').set('x-test-user', who);
+  const free = (body = {}, who = 'fan') => promote({ days: 1, free: true, ...body }, who);
+  const makePro = (fields = {}) => db().collection('embed-users').insertOne({ username: 'fan', premium: true, premium_source: 'subs', ...fields });
+
+  beforeEach(() => { core.state.balances.set('fan', 1234); });
+  afterEach(() => { delete process.env.POINTS_PRO_FREE_PROMOTE_DAYS; });
+
+  test('GET: not Pro is never available; Pro is, until it is used, then nextAt is 7 days on', async () => {
+    expect((await request(app).get('/points/promote/free')).status).toBe(401);
+    const none = await freeState().expect(200);
+    expect(none.body).toEqual({ pro: false, available: false, nextAt: null, days: 1 });
+    expect(none.headers['cache-control']).toBe('no-store');
+    await makePro();
+    expect((await freeState()).body).toEqual({ pro: true, available: true, nextAt: null, days: 1 });
+    expect((await free()).status).toBe(201);
+    expect((await freeState()).body).toEqual({ pro: true, available: false, nextAt: NOW.getTime() + 7 * DAY, days: 1 });
+  });
+
+  test('POST free: booked without spending a point, 201 with free: true and the balance unchanged', async () => {
+    await makePro();
+    const res = await free();
+    expect(res.status).toBe(201);
+    expect(res.body).toEqual({ promotedUntil: new Date(NOW.getTime() + DAY).toISOString(), balance: 1234, free: true });
+    expect(core.bal('fan')).toBe(1234);
+    expect(core.state.ledger).toEqual([]);
+    expect(await payments().find({}, { projection: { _id: 0 } }).toArray()).toEqual([{
+      trx_id: 'pro-free:fan:1', author: 'alice', permlink: 'my-video-1', method: 'pro_free', free: true, seq: 1,
+      user: 'fan', days: 1, points: 0, processedAt: NOW,
+    }]);
+    expect(await until()).toEqual(new Date(NOW.getTime() + DAY));
+  });
+
+  test('one per 7 days, rolling from the last free one: 409 free_used with nextAt', async () => {
+    await makePro();
+    expect((await free()).status).toBe(201);
+    await db().collection('embed-video').updateOne({}, { $unset: { promotedUntil: '' } });
+    jest.setSystemTime(new Date(NOW.getTime() + 7 * DAY - 1));
+    const again = await free();
+    expect(again.status).toBe(409);
+    expect(again.body).toMatchObject({ code: 'free_used', nextAt: NOW.getTime() + 7 * DAY });
+    jest.setSystemTime(new Date(NOW.getTime() + 7 * DAY));
+    expect((await free()).status).toBe(201);
+    expect((await payments().find({}, { sort: { seq: 1 } }).toArray()).map((p) => p.trx_id)).toEqual(['pro-free:fan:1', 'pro-free:fan:2']);
+    // A paid promotion in between does not count against the free one, nor the other way round.
+    core.state.balances.set('fan', 20000);
+    expect((await promote({ days: 1 })).status).toBe(201);
+  });
+
+  test('two at once: one wins, the other gets free_used, one day booked', async () => {
+    await makePro();
+    const [a, b] = await Promise.all([free(), free()]);
+    expect([a.status, b.status].sort()).toEqual([201, 409]);
+    expect((a.status === 409 ? a : b).body.code).toBe('free_used');
+    expect(await payments().countDocuments({ free: true })).toBe(1);
+    expect(await until()).toEqual(new Date(NOW.getTime() + DAY));
+  });
+
+  test('the race lost at the insert itself answers free_used too', async () => {
+    await makePro();
+    // The other request's row lands between the check and the insert.
+    const real = credit.lastFreePromotion;
+    jest.spyOn(credit, 'lastFreePromotion').mockImplementationOnce(async () => null).mockImplementationOnce(async () => null)
+      .mockImplementation(real);
+    await payments().insertOne({ trx_id: 'pro-free:fan:1', user: 'fan', free: true, seq: 1, processedAt: new Date(NOW.getTime() - 1000) });
+    const res = await free();
+    expect(res.status).toBe(409);
+    expect(res.body).toMatchObject({ code: 'free_used', nextAt: NOW.getTime() - 1000 + 7 * DAY });
+  });
+
+  test('not Pro: 403 pro_required; an expired pass is not Pro; days must be 1', async () => {
+    const res = await free();
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe('pro_required');
+    await makePro({ premium_source: 'points', premium_expires_at: new Date(NOW.getTime() - 1000) });
+    expect((await free()).body.code).toBe('pro_required');
+    await db().collection('embed-users').updateOne({ username: 'fan' }, { $set: { premium_expires_at: new Date(NOW.getTime() + 1000) } });
+    for (const days of [2, 7, undefined, '1']) {
+      const r = await free({ days });
+      expect([days, r.status, r.body.code]).toEqual([days, 400, 'free_days']);
+    }
+    expect((await promote({ days: 1, free: 'yes' })).status).toBe(400);
+    expect(await payments().countDocuments()).toBe(0);
+  });
+
+  test('the rules of a paid promotion still hold: ineligible, too long, banned, unavailable', async () => {
+    await makePro();
+    await db().collection('embed-video').updateOne({}, { $set: { short: true } });
+    expect((await free()).body).toMatchObject({ code: 'ineligible', reason: 'short' });
+    await db().collection('embed-video').updateOne({}, { $set: { short: false, promotedUntil: new Date(NOW.getTime() + 7 * DAY) } });
+    expect((await free()).body).toMatchObject({ code: 'too_long', maxDays: 0 });
+    core.state.banned.add('fan');
+    expect((await free()).status).toBe(403);
+    core.state.banned.clear();
+    expect(await payments().countDocuments()).toBe(0);
+    jest.spyOn(require('../../utils/db'), 'getDb').mockReturnValue(undefined);
+    expect((await free()).status).toBe(503);
+    expect((await freeState()).status).toBe(503);
+  });
+
+  test('the video changed between the check and the booking: ineligible, the free one stays unused', async () => {
+    await makePro();
+    jest.spyOn(credit, 'bookFreePromotion').mockResolvedValueOnce({ status: 409, body: { code: 'ineligible', reason: 'hidden' } })
+      .mockResolvedValueOnce({ status: 409, body: { code: 'too_long', maxDays: 0 } })
+      .mockResolvedValueOnce({ status: 404, body: { code: 'not_found' } });
+    expect((await free()).body).toMatchObject({ code: 'ineligible', reason: 'hidden' });
+    expect((await free()).body).toMatchObject({ code: 'too_long', maxDays: 0 });
+    expect((await free()).body).toMatchObject({ code: 'ineligible', reason: 'not_found' });
+    expect((await freeState()).body.available).toBe(true);
+  });
+
+  test('a booking write that fails gives the free one back', async () => {
+    await makePro();
+    // The promotedUntil write is the first update on the way.
+    jest.spyOn(require('mongodb').Collection.prototype, 'updateOne').mockRejectedValueOnce(new Error('down'));
+    expect((await free()).status).toBe(503);
+    expect(await payments().countDocuments()).toBe(0);
+    expect((await freeState()).body.available).toBe(true);
+  });
+
+  test('POINTS_PRO_FREE_PROMOTE_DAYS: another interval, or 0 = off (never available, POST 403 free_off)', async () => {
+    await makePro();
+    process.env.POINTS_PRO_FREE_PROMOTE_DAYS = '3';
+    expect((await free()).status).toBe(201);
+    expect((await freeState()).body.nextAt).toBe(NOW.getTime() + 3 * DAY);
+    process.env.POINTS_PRO_FREE_PROMOTE_DAYS = '0';
+    expect((await freeState()).body).toEqual({ pro: true, available: false, nextAt: null, days: 1 });
+    const off = await free();
+    expect(off.status).toBe(403);
+    expect(off.body.code).toBe('free_off');
+  });
+});

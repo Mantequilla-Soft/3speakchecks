@@ -36,6 +36,18 @@ describe('Pro status', () => {
   });
 });
 
+describe('isProNow', () => {
+  test('premium with no end, or an end still ahead; a pass past its end is not Pro any more', () => {
+    const now = Date.now();
+    expect(U.isProNow(null)).toBe(false);
+    expect(U.isProNow({ premium: false })).toBe(false);
+    expect(U.isProNow({ premium: true, premium_expires_at: null })).toBe(true);
+    expect(U.isProNow({ premium: true, premium_expires_at: new Date(now + HOUR).toISOString() }, now)).toBe(true);
+    expect(U.isProNow({ premium: true, premium_expires_at: new Date(now - HOUR).toISOString() }, now)).toBe(false);
+    expect(U.isProNow({ premium: true, premium_expires_at: 'not a date' }, now)).toBe(true);
+  });
+});
+
 describe('grantProPass', () => {
   test('a new row, or a day from the end of a pass still running', async () => {
     const now = new Date('2026-11-28T12:00:00Z');
