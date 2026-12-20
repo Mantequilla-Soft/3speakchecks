@@ -53,7 +53,7 @@ describe('POST /scripts and GET /scripts/:id', () => {
       owner: 'badadib', role: 'owner', title: 'How I edit', stage: 'idea', kind: 'video', color: '', metaRev: 0,
       idea: { note: '', hook: '', titles: [], tags: [], links: [], score: 0 },
       script: { format: 'single', wpm: 150, blocks: [], rev: 0, updatedAt: null, updatedBy: '' },
-      shots: { items: [], rev: 0 }, frames: { items: [], rev: 0 }, collaborators: [], video: null,
+      shots: { items: [], rev: 0 }, frames: { items: [], rev: 0 }, mood: { items: [], rev: 0 }, collaborators: [], video: null,
     });
     expect(p.id).toMatch(/^[0-9a-f]{24}$/);
     const got = (await api('get', `/scripts/${p.id}`).expect(200)).body;
@@ -141,7 +141,7 @@ describe('GET /scripts', () => {
     expect(res.mine.map((p) => p.title)).toEqual(['A', 'B']);
     expect(res.mine[0]).toMatchObject({
       id: a.id, owner: 'badadib', role: 'owner', score: 3, tags: ['hive'], words: 7, blocks: 2, shots: 2, shotsDone: 1,
-      frames: 2, cover: 'https://images.3speak.tv/x.jpg', openComments: 1, collaborators: ['alice'],
+      frames: 2, mood: 0, cover: 'https://images.3speak.tv/x.jpg', openComments: 1, collaborators: ['alice'],
     });
     expect(res.mine[1]).toMatchObject({ id: b.id, words: 0, openComments: 0, cover: '' });
     expect(res.shared).toEqual([expect.objectContaining({ id: c.id, owner: 'carol', role: 'comment' })]);
@@ -267,6 +267,124 @@ describe('PUT script, shots and frames', () => {
   });
 });
 
+describe('PUT mood (the mood board)', () => {
+  const COMMONS = 'https://upload.wikimedia.org/wikipedia/commons/thumb/d/d7/Film_noir.jpg/960px-Film_noir.jpg';
+  const COMMONS_THUMB = 'https://upload.wikimedia.org/wikipedia/commons/thumb/d/d7/Film_noir.jpg/500px-Film_noir.jpg';
+  const PLAIN = 'https://upload.wikimedia.org/wikipedia/commons/a/a1/Moons.jpg';
+  const commons = (extra = {}) => ({
+    id: 'm1', kind: 'image', image: COMMONS, thumb: COMMONS_THUMB, w: 960, h: 640.4, palette: ['#1A1A1A', '#c0ffee'], note: 'the light',
+    source: { provider: 'commons', title: ' Film noir ', credit: 'madras91', license: 'CC BY 2.0', licenseUrl: 'https://creativecommons.org/licenses/by/2.0', page: 'https://commons.wikimedia.org/wiki/File:Film_noir.jpg' },
+    ...extra,
+  });
+
+  test('images, colours and notes keep their fields; what a kind does not use is stored empty', async () => {
+    const p = await create();
+    const saved = (await api('put', `/scripts/${p.id}/mood`).send({ rev: 0, items: [
+      commons(),
+      { id: 'm2', kind: 'image', image: PLAIN, source: { provider: 'commons', title: 'Moons', license: 'Public domain', page: 'https://commons.wikimedia.org/wiki/File:Moons.jpg' } },
+      { id: 'm3', kind: 'image', image: 'https://images.3speak.tv/own.jpg' },
+      { id: 'm4', kind: 'color', color: ' #FF8800 ', note: 'warm', image: COMMONS, palette: ['#000000'], source: { provider: 'commons', title: 'x' } },
+      { id: 'm5', kind: 'note', note: 'Rain on neon, slow pushes', color: '#ffffff', w: 3 },
+    ] }).expect(200)).body;
+    expect(saved).toEqual({ rev: 1, updatedAt: expect.any(String), updatedBy: 'badadib' });
+    const empty = { provider: 'upload', title: '', credit: '', license: '', licenseUrl: '', page: '' };
+    const got = (await api('get', `/scripts/${p.id}`).expect(200)).body;
+    expect(got.mood).toMatchObject({ rev: 1, updatedBy: 'badadib' });
+    expect(got.mood.items).toEqual([
+      { id: 'm1', kind: 'image', image: COMMONS, thumb: COMMONS_THUMB, w: 960, h: 640, color: '', palette: ['#1a1a1a', '#c0ffee'], note: 'the light',
+        source: { provider: 'commons', title: 'Film noir', credit: 'madras91', license: 'CC BY 2.0', licenseUrl: 'https://creativecommons.org/licenses/by/2.0', page: 'https://commons.wikimedia.org/wiki/File:Film_noir.jpg' } },
+      { id: 'm2', kind: 'image', image: PLAIN, thumb: '', w: 0, h: 0, color: '', palette: [], note: '',
+        source: { ...empty, provider: 'commons', title: 'Moons', license: 'Public domain', page: 'https://commons.wikimedia.org/wiki/File:Moons.jpg' } },
+      { id: 'm3', kind: 'image', image: 'https://images.3speak.tv/own.jpg', thumb: '', w: 0, h: 0, color: '', palette: [], note: '', source: empty },
+      { id: 'm4', kind: 'color', image: '', thumb: '', w: 0, h: 0, color: '#ff8800', palette: [], note: 'warm', source: empty },
+      { id: 'm5', kind: 'note', image: '', thumb: '', w: 0, h: 0, color: '', palette: [], note: 'Rain on neon, slow pushes', source: empty },
+    ]);
+  });
+
+  test('the list card counts the board and, with no storyboard picture, shows its first image', async () => {
+    const a = await create({ title: 'A' });
+    await api('put', `/scripts/${a.id}/mood`).send({ rev: 0, items: [{ id: 'c', kind: 'color', color: '#000000' }, commons({ id: 'i' })] }).expect(200);
+    expect((await api('get', '/scripts').expect(200)).body.mine[0]).toMatchObject({ mood: 2, frames: 0, cover: COMMONS_THUMB });
+    // An image without a small copy is the cover itself; a storyboard picture wins.
+    await api('put', `/scripts/${a.id}/mood`).send({ rev: 1, items: [{ id: 'i', kind: 'image', image: PLAIN }] }).expect(200);
+    expect((await api('get', '/scripts').expect(200)).body.mine[0].cover).toBe(PLAIN);
+    await api('put', `/scripts/${a.id}/frames`).send({ rev: 0, items: [{ id: 'f', image: 'https://images.3speak.tv/x.jpg' }] }).expect(200);
+    expect((await api('get', '/scripts').expect(200)).body.mine[0]).toMatchObject({ mood: 1, cover: 'https://images.3speak.tv/x.jpg' });
+    await api('put', `/scripts/${a.id}/mood`).send({ rev: 2, items: [] }).expect(200);
+    await api('put', `/scripts/${a.id}/frames`).send({ rev: 1, items: [] }).expect(200);
+    expect((await api('get', '/scripts').expect(200)).body.mine[0]).toMatchObject({ mood: 0, cover: '' });
+  });
+
+  test('a project made before the mood board saves its first board on rev 0, and the next rev-0 save is stale', async () => {
+    const p = await create();
+    await share(p.id, 'carol', 'edit');
+    await projects().updateOne({ _id: new ObjectId(p.id) }, { $unset: { mood: '', 'stats.mood': '', 'stats.moodCover': '' } });
+    const old = (await api('get', `/scripts/${p.id}`).expect(200)).body;
+    expect(old.mood).toEqual({ items: [], rev: 0, updatedAt: null, updatedBy: '' });
+    expect((await api('post', `/scripts/${p.id}/ping`).send({ part: 'mood' }).expect(200)).body.mood).toBe(0);
+    expect((await api('get', '/scripts').expect(200)).body.mine[0]).toMatchObject({ mood: 0, cover: '' });
+
+    const first = (await api('put', `/scripts/${p.id}/mood`).send({ rev: 0, items: [{ id: 'n', kind: 'note', note: 'first' }] }).expect(200)).body;
+    expect(first).toEqual({ rev: 1, updatedAt: expect.any(String), updatedBy: 'badadib' });
+    const stale = (await api('put', `/scripts/${p.id}/mood`, 'carol').send({ rev: 0, items: [] }).expect(409)).body;
+    expect(stale).toMatchObject({ code: 'stale', message: '@badadib saved this in the meantime.', current: { rev: 1, items: [expect.objectContaining({ id: 'n', note: 'first' })] } });
+    expect((await api('post', `/scripts/${p.id}/ping`, 'carol').send({ part: 'mood' }).expect(200)).body.mood).toBe(1);
+  });
+
+  test.each([
+    [{ id: 'm', kind: 'picture', image: COMMONS }, 'items[0].kind'],
+    [{ id: 'm', image: COMMONS }, 'items[0].kind'],
+    [{ id: 'm', kind: 'image' }, 'items[0].image'],
+    [{ id: 'm', kind: 'image', image: 'https://evil.example/x.jpg' }, 'items[0].image'],
+    [{ id: 'm', kind: 'image', image: 'http://upload.wikimedia.org/x.jpg' }, 'items[0].image'],
+    [{ id: 'm', kind: 'image', image: COMMONS, thumb: 'https://evil.example/t.jpg' }, 'items[0].thumb'],
+    [{ id: 'm', kind: 'image', image: COMMONS, w: -1 }, 'items[0].w'],
+    [{ id: 'm', kind: 'image', image: COMMONS, h: '640' }, 'items[0].h'],
+    [{ id: 'm', kind: 'image', image: COMMONS, w: 20001 }, 'items[0].w'],
+    [{ id: 'm', kind: 'image', image: COMMONS, palette: ['#000000', '#111111', '#222222', '#333333', '#444444', '#555555', '#666666'] }, 'items[0].palette'],
+    [{ id: 'm', kind: 'image', image: COMMONS, palette: '#000000' }, 'items[0].palette'],
+    [{ id: 'm', kind: 'image', image: COMMONS, palette: ['red'] }, 'items[0].palette[0]'],
+    [{ id: 'm', kind: 'image', image: COMMONS, source: 'commons' }, 'items[0].source'],
+    [{ id: 'm', kind: 'image', image: COMMONS, source: { provider: 'flickr' } }, 'items[0].source.provider'],
+    // NASA's library was taken out of the board's search: its provider, image host and pages are refused.
+    [{ id: 'm', kind: 'image', image: COMMONS, source: { provider: 'nasa' } }, 'items[0].source.provider'],
+    [{ id: 'm', kind: 'image', image: 'https://images-assets.nasa.gov/image/PIA09897/PIA09897~large.jpg' }, 'items[0].image'],
+    [{ id: 'm', kind: 'image', image: COMMONS, source: { page: 'https://images.nasa.gov/details/PIA09897' } }, 'items[0].source.page'],
+    [{ id: 'm', kind: 'image', image: COMMONS, source: { page: 'https://evil.example/wiki/File:x.jpg' } }, 'items[0].source.page'],
+    [{ id: 'm', kind: 'image', image: COMMONS, source: { page: 'http://commons.wikimedia.org/wiki/File:x.jpg' } }, 'items[0].source.page'],
+    [{ id: 'm', kind: 'image', image: COMMONS, source: { licenseUrl: 'javascript:alert(1)' } }, 'items[0].source.licenseUrl'],
+    [{ id: 'm', kind: 'image', image: COMMONS, source: { credit: 'x'.repeat(201) } }, 'items[0].source.credit'],
+    [{ id: 'm', kind: 'image', image: COMMONS, source: { license: 'x'.repeat(81) } }, 'items[0].source.license'],
+    [{ id: 'm', kind: 'image', image: COMMONS, source: { title: 7 } }, 'items[0].source.title'],
+    [{ id: 'm', kind: 'color' }, 'items[0].color'],
+    [{ id: 'm', kind: 'color', color: '#fff' }, 'items[0].color'],
+    [{ id: 'm', kind: 'color', color: 'orange' }, 'items[0].color'],
+    [{ id: 'm', kind: 'note', note: 'x'.repeat(1001) }, 'items[0].note'],
+    [{ kind: 'note' }, 'items[0].id'],
+    ['note', 'items[0]'],
+  ])('refuses %j', async (item, field) => {
+    const p = await create();
+    expect((await api('put', `/scripts/${p.id}/mood`).send({ rev: 0, items: [item] }).expect(400)).body).toMatchObject({ code: 'invalid', field });
+  });
+
+  test('ids are unique, and a board holds at most 200 items', async () => {
+    const p = await create();
+    const note = (id) => ({ id, kind: 'note' });
+    expect((await api('put', `/scripts/${p.id}/mood`).send({ rev: 0, items: [note('a'), note('a')] }).expect(400)).body).toMatchObject({ field: 'items[1].id' });
+    await api('put', `/scripts/${p.id}/mood`).send({ rev: 0, items: Array.from({ length: 200 }, (_, i) => note(`n${i}`)) }).expect(200);
+    expect((await api('put', `/scripts/${p.id}/mood`).send({ rev: 1, items: Array.from({ length: 201 }, (_, i) => note(`n${i}`)) }).expect(409)).body).toMatchObject({ code: 'limit', limit: 200 });
+  });
+
+  test('only editors save it; a comment can point at a board item', async () => {
+    const p = await create();
+    await share(p.id, 'bob', 'comment');
+    await api('put', `/scripts/${p.id}/mood`, 'bob').send({ rev: 0, items: [] }).expect(403);
+    const c = (await api('post', `/scripts/${p.id}/comments`, 'bob').send({ target: { kind: 'mood', id: 'm1' }, text: 'Too dark?' }).expect(201)).body;
+    expect(c.target).toEqual({ kind: 'mood', id: 'm1' });
+    await api('post', `/scripts/${p.id}/comments`, 'bob').send({ target: { kind: 'mood', id: 'no way' }, text: 'x' }).expect(400);
+  });
+});
+
 describe('versions', () => {
   test('the first script save stores one, the next within 15 minutes does not, a later one does', async () => {
     const p = await create();
@@ -331,13 +449,13 @@ describe('POST /scripts/:id/ping', () => {
     await projects().updateOne({ _id: new ObjectId(p.id), 'here.user': 'alice' }, { $set: { 'here.$.at': new Date(Date.now() - 60000) } });
     const revs = (await api('post', `/scripts/${p.id}/ping`).send({ part: 'board' }).expect(200)).body;
     expect(revs).toEqual({
-      metaRev: 2, script: 0, shots: 1, frames: 0, comments: 1, openComments: 1,
+      metaRev: 2, script: 0, shots: 1, frames: 0, mood: 0, comments: 1, openComments: 1,
       here: [{ user: 'carol', part: 'script', at: expect.any(String) }],
     });
     // A second ping replaces the first; the expired entry is gone.
-    await api('post', `/scripts/${p.id}/ping`, 'carol').send({ part: 'frames' }).expect(200);
+    await api('post', `/scripts/${p.id}/ping`, 'carol').send({ part: 'mood' }).expect(200);
     const here = (await projects().findOne({ _id: new ObjectId(p.id) })).here;
-    expect(here.map((h) => `${h.user}:${h.part}`).sort()).toEqual(['badadib:board', 'carol:frames']);
+    expect(here.map((h) => `${h.user}:${h.part}`).sort()).toEqual(['badadib:board', 'carol:mood']);
     expect((await api('get', `/scripts/${p.id}`).expect(200)).body.here).toBeUndefined();
   });
 

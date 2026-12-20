@@ -20,7 +20,7 @@ const OWN_PARSER = new Set([
 
 // PUT paths whose router parses its own, larger body.
 const OWN_PARSER_PUT = [
-  /^\/scripts\/[0-9a-f]{24}\/(?:script|shots|frames)$/i, // routes/scripts.js, 1 MB (a whole script)
+  /^\/scripts\/[0-9a-f]{24}\/(?:script|shots|frames|mood)$/i, // routes/scripts.js, 1 MB (a whole script)
 ];
 
 const defaultJson = express.json();
