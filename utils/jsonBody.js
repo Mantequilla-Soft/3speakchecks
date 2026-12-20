@@ -18,11 +18,17 @@ const OWN_PARSER = new Set([
   '/push/chat-event',         // routes/push.js, 64 kB, keeps the raw body for the signature
 ]);
 
+// PUT paths whose router parses its own, larger body.
+const OWN_PARSER_PUT = [
+  /^\/scripts\/[0-9a-f]{24}\/(?:script|shots|frames)$/i, // routes/scripts.js, 1 MB (a whole script)
+];
+
 const defaultJson = express.json();
 
 function jsonBody(req, res, next) {
   if (req.method === 'POST' && OWN_PARSER.has(req.path)) return next();
+  if (req.method === 'PUT' && OWN_PARSER_PUT.some((re) => re.test(req.path))) return next();
   return defaultJson(req, res, next);
 }
 
-module.exports = { jsonBody, OWN_PARSER };
+module.exports = { jsonBody, OWN_PARSER, OWN_PARSER_PUT };
