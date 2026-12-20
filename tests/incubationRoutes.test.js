@@ -18,6 +18,7 @@ const { hiveRpcBatch } = require('../utils/hive');
 const seen = [];
 let feedItems = [];
 let feedFail = false;
+let userPosts = [];
 let stubServer;
 let app;
 let followingOf;
@@ -36,6 +37,14 @@ beforeAll(async () => {
     : res.status(404).json({ error: 'No such user' })));
   stub.post('/public/likes/for', (_req, res) => res.json({ items: { 'a/p': { count: 1, liked: true } } }));
   stub.get('/public/user/:h/following', (_req, res) => res.json({ items: [{ name: 'carol' }, { name: 'dave' }] }));
+  stub.get('/public/user/:h/posts', (req, res) => res.json({
+    author: { handle: req.params.h, status: 'incubating' },
+    items: userPosts.filter((p) => p.handle === req.params.h),
+  }));
+  stub.get('/public/post/:h/:p', (req, res) => {
+    const post = userPosts.find((p) => p.handle === req.params.h && p.permlink === req.params.p);
+    return post ? res.json({ author: { handle: req.params.h, status: 'incubating' }, post }) : res.status(404).json({ error: 'Not found' });
+  });
   stubServer = stub.listen(0, '127.0.0.1');
   await new Promise((r) => stubServer.once('listening', r));
   process.env.INCUBATION_HOSTED_URL = `http://127.0.0.1:${stubServer.address().port}`;
@@ -57,6 +66,7 @@ beforeEach(async () => {
   seen.length = 0;
   feedItems = [];
   feedFail = false;
+  userPosts = [];
   require('../routes/incubation')._feedPools.clear();
   // Nobody exists on Hive unless a test says so.
   hiveRpcBatch.mockResolvedValue([{ result: [] }]);
@@ -161,9 +171,10 @@ describe('GET /incubation/feed: the warm-up rail', () => {
     expect(await shown()).toEqual(['p1']);
   });
 
-  test('hidden-from-feed and unlisted uploads stay out even when approved', async () => {
-    feedItems = [warmupPost('alice', 'p1'), warmupPost('alice', 'hid'), warmupPost('alice', 'unl')];
-    await approve(['alice', 'p1'], ['alice', 'hid', { hiddenFromFeed: true }], ['alice', 'unl', { listed_on_3speak: false }]);
+  test('hidden-from-feed, unlisted and banned uploads stay out even when approved', async () => {
+    feedItems = [warmupPost('alice', 'p1'), warmupPost('alice', 'hid'), warmupPost('alice', 'unl'), warmupPost('alice', 'ban')];
+    await approve(['alice', 'p1'], ['alice', 'hid', { hiddenFromFeed: true }], ['alice', 'unl', { listed_on_3speak: false }],
+      ['alice', 'ban', { banned: true }]);
     expect(await shown()).toEqual(['p1']);
   });
 
@@ -199,6 +210,66 @@ describe('GET /incubation/feed: the warm-up rail', () => {
     feedItems = [warmupPost('alice', 'p1'), warmupPost('alice', 'old', { created: '2026-01-01T00:00:00Z' })];
     await approve(['alice', 'p1'], ['alice', 'old']);
     expect(await shown()).toEqual(['p1']);
+  });
+});
+
+describe('banned warm-up posts (banned: true on the embed-video asset)', () => {
+  // beforeEach puts alice's uploads v1 and v2 in embed-video; v2 gets banned here.
+  const banV2 = () => db().collection('embed-video').updateOne({ owner: 'alice', permlink: 'v2' }, { $set: { banned: true } });
+  const alicePosts = () => {
+    userPosts = [
+      warmupPost('alice', 'v1', { assetAuthor: 'alice', assetPermlink: 'v1' }),
+      warmupPost('alice', 'v2', { assetAuthor: 'alice', assetPermlink: 'v2' }),
+    ];
+  };
+  const postsRead = () => seen.filter((x) => x.url.startsWith('/public/user/alice/posts')).length;
+
+  test('the profile list leaves them out and keeps the rest', async () => {
+    alicePosts();
+    await banV2();
+    const res = await request(app).get('/incubation/user/alice/posts').expect(200);
+    expect(res.body.items.map((i) => i.permlink)).toEqual(['v1']);
+    expect(res.body.author.handle).toBe('alice');
+  });
+
+  test('nothing banned: the list is passed through as it was', async () => {
+    alicePosts();
+    const res = await request(app).get('/incubation/user/alice/posts').expect(200);
+    expect(res.body.items.map((i) => i.permlink)).toEqual(['v1', 'v2']);
+  });
+
+  test('the profile post count leaves them out too', async () => {
+    alicePosts();
+    await banV2();
+    const res = await request(app).get('/incubation/profile/alice').expect(200);
+    expect(res.body.counts.posts).toBe(1);
+    expect(res.body.handle).toBe('alice');
+  });
+
+  test('a profile with nothing banned costs no extra read', async () => {
+    alicePosts();
+    const res = await request(app).get('/incubation/profile/alice').expect(200);
+    expect(res.body.counts.posts).toBe(2);
+    expect(postsRead()).toBe(0);
+  });
+
+  test('the single post answers 404, the others still open', async () => {
+    alicePosts();
+    await banV2();
+    await request(app).get('/incubation/post/alice/v2').expect(404);
+    const ok = await request(app).get('/incubation/post/alice/v1').expect(200);
+    expect(ok.body.post.permlink).toBe('v1');
+  });
+
+  test('the review queue says which posts are banned', async () => {
+    feedItems = [
+      warmupPost('alice', 'v1', { assetAuthor: 'alice', assetPermlink: 'v1' }),
+      warmupPost('alice', 'v2', { assetAuthor: 'alice', assetPermlink: 'v2' }),
+    ];
+    await banV2();
+    const res = await request(app).get('/incubation/review?state=all').expect(200);
+    const byPermlink = Object.fromEntries(res.body.items.map((i) => [i.permlink, i.banned]));
+    expect(byPermlink).toEqual({ v1: false, v2: true });
   });
 });
 
