@@ -144,3 +144,70 @@ describe('what the rail never shows', () => {
     expect(F.permlinks(res.body.videos)).toEqual(['hive-alice-new']);
   });
 });
+
+describe('a Pro creator\'s own videos first (RELATED_PRO_OWN_MAX, 8)', () => {
+  const { getProMembers } = require('../../utils/premiumBoost');
+  const makePro = async (username) => {
+    await db().collection('embed-users').insertOne({ username, premium: true, premium_source: 'subs' });
+    require('../../utils/premiumBoost').invalidate();
+    getProMembers(db());
+    await F.waitFor(() => getProMembers(null) !== null);
+  };
+
+  test('the author is Pro: their other videos lead, then the rest in the usual order', async () => {
+    await seedWatchPage();
+    await makePro('alice');
+    const res = await related('alice', 'hive-cur').expect(200);
+    expect(F.permlinks(res.body.videos)).toEqual(['hive-alice-new', 'hive-bob-music', 'hive-carol-food']);
+    expect(res.body.total).toBe(3);
+  });
+
+  test('not Pro (or the Pro set not warm yet): nothing changes', async () => {
+    await seedWatchPage();
+    await makePro('bob');
+    expect(F.permlinks((await related('alice', 'hive-cur').expect(200)).body.videos))
+      .toEqual(['hive-bob-music', 'hive-alice-new', 'hive-carol-food']);
+    require('../../utils/premiumBoost').invalidate();
+    await db().collection('embed-users').insertOne({ username: 'alice', premium: true });
+    expect(F.permlinks((await related('alice', 'hive-cur').expect(200)).body.videos))
+      .toEqual(['hive-bob-music', 'hive-alice-new', 'hive-carol-food']);
+  });
+
+  test('at most 8 lead, in their score order; the rest keep the usual order; the limit holds', async () => {
+    await seedWatchPage();
+    // Ten more uploads of alice, an hour apart, none in the pool.
+    await db().collection('embed-video').insertMany(Array.from({ length: 10 }, (_, i) => F.embedVideo({
+      owner: 'alice', permlink: `more-${i}`, createdAt: F.hoursAgo(2 + i),
+    })));
+    // The usual rail first (same seed, same scores), while alice is not Pro.
+    const usual = F.permlinks((await related('alice', 'hive-cur', { limit: 40 }).expect(200)).body.videos);
+    const hers = usual.filter((p) => p.startsWith('hive-alice') || p.startsWith('hive-more'));
+    expect(hers).toHaveLength(11);
+    expect(usual[0]).toBe('hive-bob-music');
+
+    await makePro('alice');
+    const list = F.permlinks((await related('alice', 'hive-cur', { limit: 40 }).expect(200)).body.videos);
+    expect(list.slice(0, 8)).toEqual(hers.slice(0, 8));
+    expect(list.slice(8)).toEqual(usual.filter((p) => !hers.slice(0, 8).includes(p)));
+    expect(list).toHaveLength(usual.length);
+    expect(list).not.toContain('hive-cur');
+    const short = await related('alice', 'hive-cur', { limit: 3 }).expect(200);
+    expect(F.permlinks(short.body.videos)).toEqual(hers.slice(0, 3));
+    expect(short.body.total).toBe(usual.length);
+  });
+
+  test('their videos pass the same filters: NSFW needs the opt-in, a watched one is left out', async () => {
+    await seedWatchPage();
+    await db().collection('embed-video').insertOne(F.embedVideo({ owner: 'alice', permlink: 'alice-nsfw', createdAt: F.hoursAgo(1), isNsfwContent: true }));
+    await db().collection('embed-video').insertOne(F.embedVideo({ owner: 'alice', permlink: 'alice-seen', createdAt: F.hoursAgo(1) }));
+    await db().collection('watch_history').insertOne(F.watched('viewer', 'alice', 'hive-alice-seen'));
+    await makePro('alice');
+    const res = await related('alice', 'hive-cur', { currentuser: 'viewer' }).expect(200);
+    const list = F.permlinks(res.body.videos);
+    expect(list[0]).toBe('hive-alice-new');
+    expect(list).not.toContain('hive-alice-nsfw');
+    expect(list).not.toContain('hive-alice-seen');
+    const nsfw = await related('alice', 'hive-cur', { nsfw: 'true' }).expect(200);
+    expect(F.permlinks(nsfw.body.videos).slice(0, 3).sort()).toEqual(['hive-alice-new', 'hive-alice-nsfw', 'hive-alice-seen']);
+  });
+});

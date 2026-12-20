@@ -761,6 +761,12 @@ module.exports = {
     RELATED_CREATOR_MULT: parseFloat(process.env.RELATED_CREATOR_MULT ?? '2.5'), // same creator (recency already in base)
     RELATED_CREATOR_POOL: parseInt(process.env.RELATED_CREATOR_POOL) || 12,      // how many recent same-creator videos to consider
     RELATED_JITTER: parseFloat(process.env.RELATED_JITTER ?? '0.15'),
+    // A Pro creator's watch page shows up to this many of their OTHER videos
+    // first in "Up next" (0 = off). Nothing changes for creators who are not Pro.
+    RELATED_PRO_OWN_MAX: (() => {
+        const n = parseInt(process.env.RELATED_PRO_OWN_MAX, 10);
+        return Number.isFinite(n) && n >= 0 ? n : 8;
+    })(),
 
     COMMUNITY_SYNC_DELAY_H: parseInt(process.env.COMMUNITY_SYNC_DELAY_H) || 4,
     // Hourly, to match the badge index: a community's name, picture or

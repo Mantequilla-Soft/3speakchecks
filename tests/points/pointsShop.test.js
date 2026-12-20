@@ -76,11 +76,15 @@ describe('GET /points/shop', () => {
     expect(res.body.items.publishslot).toMatchObject({ enabled: true, price: 10000 });
     expect(res.body.items.spotlight).toMatchObject({ enabled: true, min: 20000, step: 1000 });
     expect(res.body.items.adcredit).toBeUndefined();
+    // Badges and frames (animated too) show what a Pro member pays; colours do not.
     expect(res.body.cosmetics['color-gold']).toEqual({ kind: 'color', price: 2000 });
-    expect(res.body.cosmetics['badge-taco']).toEqual({ kind: 'badge', price: 3000 });
-    expect(res.body.cosmetics['frame-gold']).toEqual({ kind: 'frame', price: 4000 });
-    expect(res.body.cosmetics['frame-anim-disco']).toEqual({ kind: 'frame', price: 5000 });
-    expect(res.body.cosmetics['frame-anim-tvoff']).toEqual({ kind: 'frame', price: 5000 });
+    expect(res.body.cosmetics['badge-taco']).toEqual({ kind: 'badge', price: 3000, proPrice: 2400 });
+    expect(res.body.cosmetics['frame-gold']).toEqual({ kind: 'frame', price: 4000, proPrice: 3200 });
+    expect(res.body.cosmetics['frame-anim-disco']).toEqual({ kind: 'frame', price: 5000, proPrice: 4000 });
+    expect(res.body.cosmetics['frame-anim-tvoff']).toEqual({ kind: 'frame', price: 5000, proPrice: 4000 });
+    expect(res.body.items.cosmetic.items['badge-taco']).toEqual({ kind: 'badge', price: 3000, proPrice: 2400 });
+    expect(res.body.items.proday).not.toHaveProperty('proPrice');
+    expect(res.body.proDiscountPct).toBe(20);
     expect(res.body.cosmetics['frame-anim-onair']).toBeUndefined();
     expect(Object.keys(res.body.cosmetics).some((id) => id.startsWith('theme-'))).toBe(false);
     expect(res.body.stickers.fire).toBe('🔥');
@@ -382,6 +386,47 @@ describe('account items', () => {
     expect(bal('fan')).toBe(100000 - 2000 - 4000 - 5000);
     expect((await send('put', '/points/cosmetics', 'fan', { frame: 'frame-anim-pulse' })).body.equipped).toEqual({ frame: 'frame-anim-pulse' });
     expect((await get('/users/A!/cosmetics')).status).toBe(400);
+  });
+
+  test('cosmetics for Pro: badges and frames at 20% off, gifts by the buyer\'s Pro, colours at full price', async () => {
+    await db().collection('embed-users').insertOne({ username: 'fan', premium: true, premium_source: 'subs' });
+    const badge = await shop('cosmetic', { id: 'badge-taco' });
+    expect(badge.status).toBe(201);
+    expect(badge.body.price).toBe(2400);
+    expect(badge.body.order).toMatchObject({ price: 2400, fullPrice: 3000, proDiscountPct: 20 });
+    expect(bal('fan')).toBe(100000 - 2400);
+    // A gift to someone who is not Pro: the Pro buyer's price.
+    const gift = await shop('cosmetic', { id: 'frame-anim-pulse', to: 'bob' });
+    expect(gift.body).toMatchObject({ price: 4000, order: { target: 'bob', price: 4000 } });
+    const color = await shop('cosmetic', { id: 'color-gold' });
+    expect(color.body.price).toBe(2000);
+    expect(color.body.order).not.toHaveProperty('proDiscountPct');
+    expect(bal('fan')).toBe(100000 - 2400 - 4000 - 2000);
+    // Not Pro (bob), or a pass that ran out: the full price, also as a gift to a Pro member.
+    const full = await shop('cosmetic', { id: 'frame-gold', to: 'fan' }, 'bob');
+    expect(full.body).toMatchObject({ price: 4000, order: { price: 4000 } });
+    expect(full.body.order).not.toHaveProperty('fullPrice');
+    await db().collection('embed-users').insertOne({ username: 'carol', premium: true, premium_source: 'points', premium_expires_at: new Date(Date.now() - 1000) });
+    expect((await shop('cosmetic', { id: 'badge-star' }, 'carol')).body.price).toBe(3000);
+    // Pro that cannot be read: the full price.
+    jest.spyOn(require('../../services/points/users'), 'getPremiumStatus').mockRejectedValueOnce(new Error('down'));
+    expect((await shop('cosmetic', { id: 'badge-star' })).body.price).toBe(3000);
+  });
+
+  test('POINTS_PRO_SHOP_DISCOUNT_PCT: another percent, or 0 = no proPrice and the full price', async () => {
+    await db().collection('embed-users').insertOne({ username: 'fan', premium: true });
+    try {
+      process.env.POINTS_PRO_SHOP_DISCOUNT_PCT = '50';
+      expect((await get('/points/shop')).body.cosmetics['badge-taco']).toEqual({ kind: 'badge', price: 3000, proPrice: 1500 });
+      expect((await shop('cosmetic', { id: 'badge-taco' })).body.price).toBe(1500);
+      process.env.POINTS_PRO_SHOP_DISCOUNT_PCT = '0';
+      const off = (await get('/points/shop')).body;
+      expect(off.proDiscountPct).toBe(0);
+      expect(off.cosmetics['badge-star']).toEqual({ kind: 'badge', price: 3000 });
+      expect((await shop('cosmetic', { id: 'badge-star' })).body.price).toBe(3000);
+    } finally {
+      delete process.env.POINTS_PRO_SHOP_DISCOUNT_PCT;
+    }
   });
 
   test('proday: a day of Pro, also as a gift; never over a subscription', async () => {
@@ -803,6 +848,18 @@ describe('with the 3SP token', () => {
     const order = await orders().findOne({ item: 'readaloud' });
     expect(order.status).toBe('refunded');
     expect(core.state.ledger.some((r) => r.kind === 'refund' && r.user === 'fan' && r.delta === 1000)).toBe(true);
+  });
+
+  test('a Pro buyer burns the Pro price; the burn a non-Pro buyer is asked for is the full price', async () => {
+    await db().collection('embed-users').insertOne({ username: 'fan', premium: true });
+    expect((await shop('cosmetic', { id: 'badge-star' })).status).toBe(201);
+    expect((await shop('cosmetic', { id: 'badge-star' }, 'bob')).status).toBe(201);
+    const [pro, full] = [...core.state.spends.values()];
+    expect([pro.user, pro.amount, full.user, full.amount]).toEqual(['fan', 2400, 'bob', 3000]);
+    core.state.pending = true;
+    const waiting = await shop('cosmetic', { id: 'frame-gold' });
+    expect(waiting.status).toBe(202);
+    expect(waiting.body.price).toBe(3200);
   });
 
   test('a slow chain answers 202; the order happens when the burn is confirmed', async () => {

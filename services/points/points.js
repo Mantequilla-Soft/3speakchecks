@@ -24,6 +24,7 @@
  */
 const { lazyCollections, ensureIndex } = require('./db');
 const { ledgerStore, logPendingToChain, newRow } = require('./ledger');
+const { baseOf, proAccounts, proBonusFor, withProBonus } = require('./pro');
 
 const num = (name, fallback) => {
     const v = process.env[name];
@@ -44,7 +45,8 @@ const STREAM_POINTS_PER_MIN = 100;
 /** Watching and streaming stop paying for the day at these (an hour at the
  *  full rate), so a tab left open or a second account watching your own stream
  *  cannot farm points all day (owner 2026-11-28). A double-points window
- *  doubles what is paid, the cap counts the minutes' base points. */
+ *  doubles what is paid (and the Pro bonus adds to it), the cap counts the
+ *  minutes' base points. */
 const WATCH_POINTS_PER_DAY = Math.max(0, num('POINTS_WATCH_PER_DAY', 1200) || 0);
 const STREAM_POINTS_PER_DAY = Math.max(0, num('POINTS_STREAM_PER_DAY', 6000) || 0);
 const CHAT_POINTS_PER_MESSAGE_MAX = 20;
@@ -308,15 +310,35 @@ async function spendPoints(user, amount, ref) {
     return left;
 }
 
+/**
+ * Which of the accounts earning now get the Pro bonus, and its factor:
+ * { factor, pro: Set }. Nothing is asked when the bonus is off or `kind` is
+ * not an earning.
+ */
+async function proBonusOf(users, kind) {
+    const factor = proBonusFor(kind);
+    if (factor === 1 || !users.length) return { factor: 1, pro: new Set() };
+    return { factor, pro: await proAccounts([...new Set(users)]) };
+}
+
 /** Move points now, with their ledger rows (a prediction's payouts, a refund,
  *  an award). An award is an earning, so it pays x2 inside a double-points
- *  window; payouts and refunds never do. What was applied. */
+ *  window and the Pro bonus on top for a Pro member (services/points/pro.js);
+ *  payouts and refunds never do. A row with the bonus records its factor
+ *  (`proBonus`), so the wallet can say so. What was applied. */
 async function applyPointsNow(deltas, kind, ref, at = Date.now()) {
     if (deltas.size === 0) return deltas;
     const x = pointsMultiplier(kind, at);
-    const applied = x === 1 ? deltas : new Map([...deltas].map(([u, d]) => [u, d > 0 ? d * x : d]));
+    const bonus = await proBonusOf([...deltas].filter(([, d]) => d > 0).map(([u]) => u), kind);
+    const boosted = (u, d) => d > 0 && bonus.pro.has(u);
+    const applied = x === 1 && bonus.pro.size === 0 ? deltas : new Map([...deltas].map(([u, d]) => {
+        if (!(d > 0)) return [u, d];
+        return [u, boosted(u, d) ? withProBonus(d * x, bonus.factor) : d * x];
+    }));
     await store.apply(applied);
-    await ledgerStore().insert([...applied].map(([u, d]) => newRow(u, d, kind, at, ref))).catch(() => undefined);
+    await ledgerStore().insert([...applied].map(([u, d]) => ({
+        ...newRow(u, d, kind, at, ref), ...(boosted(u, deltas.get(u)) ? { proBonus: bonus.factor } : {}),
+    }))).catch(() => undefined);
     return applied;
 }
 
@@ -361,8 +383,11 @@ async function liveSoFar(user, kind, at) {
         // Newest first: today's rows come before anything older.
         for (const r of await ledgerStore().history(user, 500)) {
             if (r.at < midnight) break;
-            // The ledger has what was paid (doubled in a window): count the base.
-            if (r.kind === kind && r.delta > 0 && liveDay(r.at) === day) points += r.delta / pointsMultiplier(kind, r.at);
+            // The ledger has what was paid (doubled in a window, the Pro bonus on
+            // top): count the base, so a Pro member's cap is not reached early.
+            if (r.kind === kind && r.delta > 0 && liveDay(r.at) === day) {
+                points += baseOf(r.delta, pointsMultiplier(kind, r.at) * (r.proBonus > 1 ? r.proBonus : 1));
+            }
         }
     } catch { /* unknown: count from now */ }
     const fresh = { day, points };
@@ -416,7 +441,7 @@ module.exports = {
     CHAT_POINTS_PER_MESSAGE_MAX, CHAT_POINTS_PER_MIN_MAX, RAID_POINTS, BATTLE_POINTS, PAIR_REWARD_GAP_MS, BOOST_POINTS_BASE,
     BOOST_POINTS_PER_HBD, BOOST_POINTS_MAX, POINTS_BOOST_MIN, POINTS_BOOST_MAX, POINTS_PER_HBD, POINTS_BATCH_MIN,
     pointsAccount, boostReward, chatWords,
-    setPointsMultiplier, pointsMultiplier,
+    setPointsMultiplier, pointsMultiplier, proBonusOf,
     memoryPointsStore, setPointsStore, pointsStore,
     setPointsExpiryOff, pointsExpire, pointsDetails, pointsBalance, pointsHistory, accountStarts,
     spendPoints, applyPointsNow, expirePoints, flushPoints,

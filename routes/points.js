@@ -10,6 +10,7 @@
  *   GET  /points                          user          { balance }
  *   GET  /users/:account/points           none          { account, balance, expiresAt, start, ttlDays, earn, boostMin, token? }
  *   GET  /users/:account/points/history   none          { account, items, next }   ?before=<ms>&limit=
+ *                                                         (an item: { id, delta, kind, ref?, at, tx, proBonus? })
  *   POST /points/transfer                 user + ban    201 { balance, to, amount } | 202 | 400 | 428 | 503
  *   GET  /points/spends/:id               user          the spend (a pending one is polled here)
  *   GET  /points/:channel                 user          { channel, balance }  (routes/pointsChannel.js, mounted last)
@@ -163,7 +164,11 @@ router.get('/users/:account/points/history', pointsGate, pointsLimiter(60), asyn
     noStore(res);
     return res.json({
         account,
-        items: rows.map((r) => ({ id: r.id, delta: r.delta, kind: r.kind, ...(r.ref ? { ref: r.ref } : {}), at: new Date(r.at).toISOString(), tx: r.tx })),
+        items: rows.map((r) => ({
+            id: r.id, delta: r.delta, kind: r.kind, ...(r.ref ? { ref: r.ref } : {}), at: new Date(r.at).toISOString(), tx: r.tx,
+            // An earning that got the Pro bonus: its factor (1.25).
+            ...(r.proBonus ? { proBonus: r.proBonus } : {}),
+        })),
         next: rows.length === limit ? rows[rows.length - 1].at : null,
     });
 });

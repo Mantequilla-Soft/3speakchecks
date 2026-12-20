@@ -197,6 +197,7 @@ describe('GET /points/awards/config', () => {
                 streak: { amounts: { 7: 20, 30: 100 } }, reach: { amount: 100, minViewers: 20 }, quest: 300, pwa: 50,
             },
             double: { factor: 2 },
+            pro: { bonus: 1.25 },
             quests: { points: 300, perWeek: 3 },
             transfer: { min: 1, max: 10000000 },
             memberships: false,

@@ -13,16 +13,26 @@
  *
  * The spend's ledger ref is 'promote:<author>/<permlink>', so the wallet history
  * can say which video it was for.
+ *
+ * Pro perk: one free 24 h promotion every POINTS_PRO_FREE_PROMOTE_DAYS (7),
+ * rolling from the last free one (promoteFree, `free: true` on the route). It
+ * spends no points and is booked as a payment row of its own
+ * (utils/promoteCredit.js bookFreePromotion), which is also what the limit reads.
  */
 const crypto = require('crypto');
 const dbModule = require('../../utils/db');
 const { ENABLE_MONGO_WRITES } = require('../../utils/config');
 const { promotionEligibility } = require('../../utils/promoted');
 const promoteCredit = require('../../utils/promoteCredit');
-const { applyPointsNow, spendPoints } = require('./points');
+const { applyPointsNow, pointsBalance, spendPoints } = require('./points');
 const { PointsSpendError, registerSpendCompleter, registerSpendUndo, spendOnChain, tokenLive } = require('./token');
+const { proFreePromoteDays } = require('./pro');
+const users = require('./users');
 
 const PROMOTE_MAX_DAYS = 7;
+/** A free Pro promotion runs this long, no more. */
+const FREE_PROMOTE_DAYS = 1;
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 const perDay = () => {
     const n = Math.floor(Number(process.env.PROMOTE_POINTS_PER_24H || 5000));
@@ -159,6 +169,90 @@ async function promoteWithPoints(input) {
     }
 }
 
+// ── the free Pro promotion ────────────────────────────────────────────────
+
+/** Is `user` Pro now (a fresh read: a decision, not a feed)? Throws 503 when the database does not answer. */
+async function proNow(user) {
+    try {
+        return users.isProNow(await users.getPremiumStatus(user));
+    } catch (_) {
+        throw unavailable();
+    }
+}
+
+/** When `user` may have the next free promotion (ms), or null when it is free now. */
+async function freeNextAt(user, intervalMs, now) {
+    let last;
+    try {
+        const db = dbModule.getDb();
+        if (!db) throw new Error('no database');
+        last = await promoteCredit.lastFreePromotion(db, user);
+    } catch (_) {
+        throw unavailable();
+    }
+    const at = last ? new Date(last.processedAt).getTime() + intervalMs : null;
+    return at !== null && at > now ? at : null;
+}
+
+/**
+ * GET /points/promote/free: { pro, available, nextAt, days }. With the perk
+ * off (POINTS_PRO_FREE_PROMOTE_DAYS=0) nothing is available, nextAt null.
+ */
+async function freePromoteState(user, now = Date.now()) {
+    const u = String(user).toLowerCase();
+    const pro = await proNow(u);
+    const days = proFreePromoteDays();
+    if (!pro || days === 0) return { pro, available: false, nextAt: null, days: FREE_PROMOTE_DAYS };
+    const nextAt = await freeNextAt(u, days * DAY_MS, now);
+    return { pro, available: nextAt === null, nextAt, days: FREE_PROMOTE_DAYS };
+}
+
+/**
+ * The free Pro promotion ({ user, author, permlink, days }): { promotedUntil,
+ * balance, free: true }, the balance untouched. Every check of a paid one
+ * still applies. Throws PromoteError: 400 free_days (not 1 day), 403
+ * pro_required, 403 free_off (the perk is off), 409 free_used (+ nextAt), and
+ * the paid one's ineligible / too_long / unavailable.
+ */
+async function promoteFree(input, now = Date.now()) {
+    if (!promoteEnabled()) throw new PromoteError(404, 'not_found', 'Not found');
+    const user = String(input.user).toLowerCase();
+    const author = String(input.author).toLowerCase();
+    const permlink = input.permlink;
+    if (input.days !== FREE_PROMOTE_DAYS) {
+        throw new PromoteError(400, 'free_days', `A free promotion runs ${FREE_PROMOTE_DAYS} day.`);
+    }
+    const intervalDays = proFreePromoteDays();
+    if (intervalDays === 0) throw new PromoteError(403, 'free_off', 'Free promotions are switched off right now.');
+    if (!(await proNow(user))) throw new PromoteError(403, 'pro_required', 'A free promotion comes with 3Speak Pro.');
+    const intervalMs = intervalDays * DAY_MS;
+    const nextAt = await freeNextAt(user, intervalMs, now);
+    if (nextAt !== null) throw new PromoteError(409, 'free_used', 'You used your free promotion already.', { nextAt });
+
+    const e = await promoteEligibility(author, permlink);
+    if (!e.eligible) throw new PromoteError(409, 'ineligible', 'This video cannot be promoted.', { reason: e.reason || 'unavailable' });
+    if (FREE_PROMOTE_DAYS > e.maxDays) {
+        throw new PromoteError(400, 'too_long', 'This video is already promoted for as long as it can be.', { maxDays: e.maxDays });
+    }
+    if (!ENABLE_MONGO_WRITES) throw unavailable();
+
+    let out;
+    try {
+        const db = dbModule.getDb();
+        if (!db) throw new Error('no database');
+        out = await promoteCredit.bookFreePromotion(db, { user, author, permlink, days: FREE_PROMOTE_DAYS, intervalMs, now });
+    } catch (_) {
+        throw unavailable();
+    }
+    const b = out.body;
+    if (out.status === 200) return { promotedUntil: b.promotedUntil, balance: await pointsBalance(user), free: true };
+    // Lost the race to another request of the same account, or the video changed meanwhile.
+    if (b.code === 'free_used') throw new PromoteError(409, 'free_used', 'You used your free promotion already.', { nextAt: b.nextAt });
+    if (b.code === 'too_long') throw new PromoteError(400, 'too_long', 'This video is already promoted for as long as it can be.', { maxDays: b.maxDays });
+    if (b.code === 'not_found') throw new PromoteError(409, 'ineligible', 'This video cannot be promoted.', { reason: 'not_found' });
+    throw new PromoteError(409, 'ineligible', 'This video cannot be promoted.', { reason: b.reason || 'unavailable' });
+}
+
 // A confirmed promote burn: book it under the spend id. A throw (turned down, or
 // failing after the retries) refunds the points.
 registerSpendCompleter('promote', async (spend) => {
@@ -175,6 +269,6 @@ registerSpendUndo('promote', async (spend) => {
 });
 
 module.exports = {
-    PROMOTE_MAX_DAYS, PromoteError, PromoteCreditError, promoteEnabled, promoteQuote, promoteRef,
-    promoteEligibility, creditPromotion, promoteWithPoints, setPromoteRetryDelays,
+    PROMOTE_MAX_DAYS, FREE_PROMOTE_DAYS, PromoteError, PromoteCreditError, promoteEnabled, promoteQuote, promoteRef,
+    promoteEligibility, creditPromotion, promoteWithPoints, setPromoteRetryDelays, freePromoteState, promoteFree,
 };

@@ -218,6 +218,11 @@ const EXPORT_ONLY = [
   { coll: 'home_spotlight', field: 'user', scope: 'points' },
   // Pro status, upload limits and account standing (bans, restrictions).
   { coll: 'embed-users', field: 'username', scope: 'subscriptions' },
+  // Pro day passes one member gave another (services/proGift.js): the record of a
+  // grant between two accounts, on both sides. Kept, like a payment: it is what
+  // the receiver's Pro came from, and what limits the giver to one a month.
+  { coll: 'pro_gifts', field: 'giver', scope: 'pro_gifts' },
+  { coll: 'pro_gifts', field: 'to', scope: 'pro_gifts' },
   { coll: 'contentcreators', field: 'username', scope: 'subscriptions' },
   // Reports the account filed about videos or other accounts (safety records).
   { coll: 'reporteddatas', field: 'reportedBy', scope: 'feedback' },

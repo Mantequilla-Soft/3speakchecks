@@ -9,8 +9,13 @@
  * internal secret and the user). Every route answers 404 while POINTS_ENABLED is
  * off. Mounted at '/' before the streamStats gate (server.js).
  *
- *   GET  /points/shop                       the catalog (public, cached 300 s)
+ *   GET  /points/shop                       the catalog (public, cached 300 s): { items, stickers,
+ *                                           cosmetics, supporterMin, proDiscountPct }; a badge or
+ *                                           frame carries `proPrice` while the Pro discount is on
  *   POST /points/shop/buy                   { item, burnTx?, ...the item's fields } (user + ban, 20/min)
+ *                                           201 { order, balance, price }; 202 { pending, spendId,
+ *                                           orderId, price, message }. `price`: what was charged
+ *                                           (a Pro buyer's badge or frame: its proPrice)
  *   GET  /points/shop/orders[?item=]        your last 50 orders
  *   GET  /points/shop/orders/:id            one of yours
  *   GET  /channels/:owner/rewards           the channel's rewards (public, cached 30 s)
@@ -34,6 +39,7 @@ const {
 const { sendSpendError } = require('../services/points/http');
 const { PointsSpendError } = require('../services/points/token');
 const { buy, monthOf, orderFor, shopCatalog, shopStores, ShopError } = require('../services/points/shopItems');
+const { proShopDiscountPct } = require('../services/points/pro');
 const { STICKERS, channelRewards, saveChannelRewards, streamExtraMs } = require('../services/points/shopLive');
 const {
     actOnRequest, audioGrants, channelSupporters, cosmeticsCatalog, cosmeticsOf, equipCosmetics, wornRoster,
@@ -68,7 +74,11 @@ const body = (req) => (req.body && typeof req.body === 'object' && !Array.isArra
 
 router.get('/points/shop', pointsGate, (_req, res) => {
     res.set('Cache-Control', 'public, max-age=300');
-    return res.json({ items: shopCatalog(), stickers: STICKERS, cosmetics: cosmeticsCatalog(), supporterMin: SUPPORTER_MIN() });
+    // The same for everyone (a public cache): what a Pro member pays is decided at the buy.
+    return res.json({
+        items: shopCatalog(), stickers: STICKERS, cosmetics: cosmeticsCatalog(), supporterMin: SUPPORTER_MIN(),
+        proDiscountPct: proShopDiscountPct(),
+    });
 });
 
 router.post('/points/shop/buy', pointsGate, pointsLimiter(20), requirePointsSpender, checkPointsBan, async (req, res) => {
@@ -79,11 +89,11 @@ router.post('/points/shop/buy', pointsGate, pointsLimiter(20), requirePointsSpen
         const out = await buy(req.pointsUser, b.item, b);
         if (out.pending) {
             return res.status(202).json({
-                pending: true, spendId: out.spendId, orderId: out.orderId,
+                pending: true, spendId: out.spendId, orderId: out.orderId, price: out.price,
                 message: 'Your points are being spent. It goes through as soon as that is confirmed.',
             });
         }
-        return res.status(201).json({ order: out.order, balance: out.balance });
+        return res.status(201).json({ order: out.order, balance: out.balance, price: out.order.price });
     } catch (err) { return fail(res, err); }
 });
 

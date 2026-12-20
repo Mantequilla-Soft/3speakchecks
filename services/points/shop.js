@@ -17,6 +17,11 @@
  * Every order paid for something on a channel counts toward that channel's
  * supporters (`points-support`, per month), with points boosts and tips.
  *
+ * Pro members pay less for what an item's `prepare` marks `proDiscount: true`
+ * (badges and frames): POINTS_PRO_SHOP_DISCOUNT_PCT (20) off, decided here at
+ * buy time from the buyer's own Pro, whatever the client shows. The order keeps
+ * `fullPrice` and `proDiscountPct`, and its `price` is what was charged.
+ *
  * An item is { id, quote(), prepare(user, input), fulfil(order), onResolved?(order),
  * onExpired?(order), memberDiscount? } (registerShopItem). The items live in
  * shopLive.js (live rooms), shopAccount.js and shopChecker.js; requiring
@@ -27,6 +32,8 @@ const { mongoCol, memoryCol } = require('./shopDb');
 const { discounted, memberDiscountPct } = require('./memberships');
 const { applyPointsNow, spendPoints } = require('./points');
 const { PointsSpendError, registerSpendCompleter, registerSpendUndo, spendOnChain, tokenLive } = require('./token');
+const { proPrice, proShopDiscountPct } = require('./pro');
+const users = require('./users');
 
 class ShopError extends Error {
     constructor(status, code, message, extra = {}) {
@@ -105,9 +112,18 @@ async function takeBackSupport(user, channel, points, at = Date.now()) {
 const shopRef = (item, what) => `shop:${item}:${what}`;
 const newOrderId = () => `so-${Date.now().toString(36)}-${crypto.randomBytes(5).toString('hex')}`;
 
+/** Is the buyer Pro right now? A fresh read; one that fails is "no" (the full price). */
+async function buyerIsPro(user) {
+    try {
+        return users.isProNow(await users.getPremiumStatus(user));
+    } catch (_) {
+        return false;
+    }
+}
+
 /**
  * Turn the request into a paid, fulfilled (or held) order:
- * { order, balance }, or { pending: true, spendId, orderId } while a burn waits.
+ * { order, balance }, or { pending: true, spendId, orderId, price } while a burn waits.
  */
 async function buy(user, itemId, input = {}) {
     const item = items.get(itemId);
@@ -121,10 +137,14 @@ async function buy(user, itemId, input = {}) {
     // whatever the client shows.
     const discountPct = item.memberDiscount !== false && p.channel
         ? await memberDiscountPct(p.channel, u).catch(() => 0) : 0;
-    const price = discounted(fullPrice, discountPct);
+    const memberPrice = discounted(fullPrice, discountPct);
+    // A Pro buyer pays less for a badge or a frame; of two discounts the bigger one counts.
+    const proPct = p.proDiscount === true ? proShopDiscountPct() : 0;
+    const proOff = proPct > 0 && proPrice(fullPrice, proPct) < memberPrice && await buyerIsPro(u);
+    const price = proOff ? proPrice(fullPrice, proPct) : memberPrice;
     const order = {
         id: newOrderId(), user: u, item: item.id, price, ref: p.ref,
-        ...(discountPct > 0 ? { fullPrice, discountPct } : {}),
+        ...(proOff ? { fullPrice, proDiscountPct: proPct } : discountPct > 0 ? { fullPrice, discountPct } : {}),
         ...(p.target ? { target: p.target } : {}),
         ...(p.channel ? { channel: p.channel.toLowerCase() } : {}),
         data: p.data || {}, status: 'paying', createdAt: Date.now(),
@@ -146,7 +166,7 @@ async function buy(user, itemId, input = {}) {
         }
         if (res.state === 'pending') {
             await shopStores().orders.update({ id: order.id }, { $set: { spendId: res.spend.id } });
-            return { pending: true, spendId: res.spend.id, orderId: order.id };
+            return { pending: true, spendId: res.spend.id, orderId: order.id, price };
         }
         const done = await shopStores().orders.findOne({ id: order.id });
         return { order: done || order, balance: res.balance };

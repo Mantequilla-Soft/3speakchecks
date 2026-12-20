@@ -51,7 +51,7 @@ describe('promoting', () => {
 
     const run = await syncPremiumFromSubs();
 
-    expect(run).toEqual({ active: 1, promoted: 1, demoted: 0, expiredTrials: 0, expiredPoints: 0, errors: 0 });
+    expect(run).toEqual({ active: 1, promoted: 1, demoted: 0, expiredTrials: 0, expiredPoints: 0, expiredGifts: 0, errors: 0 });
     const row = await users().findOne({ username: 'alice' });
     expect(row).toMatchObject({ username: 'alice', premium: true, premium_source: 'subs', premium_synced_at: NOW, banned: false });
     expect(row).not.toHaveProperty('premium_expires_at');
@@ -282,6 +282,43 @@ describe('demoting', () => {
       .toMatchObject({ premium: true, premium_source: 'points', premium_expires_at: ahead(2 * DAY) });
   });
 
+  test('an expired gifted Pro day is switched off like a points day pass; a running one stays', async () => {
+    await users().insertMany([
+      { username: 'gift-done', premium: true, premium_source: 'gift', premium_expires_at: ago(1000), premium_gift_from: 'giver' },
+      { username: 'gift-on', premium: true, premium_source: 'gift', premium_expires_at: ahead(HOUR), premium_gift_from: 'giver' },
+    ]);
+
+    const run = await syncPremiumFromSubs();
+
+    expect(run).toMatchObject({ expiredGifts: 1, expiredPoints: 0, expiredTrials: 0, demoted: 0 });
+    const done = await users().findOne({ username: 'gift-done' }, { projection: { _id: 0 } });
+    expect(done).toEqual({ username: 'gift-done', premium: false, premium_synced_at: NOW });
+    expect(await users().findOne({ username: 'gift-on' }))
+      .toMatchObject({ premium: true, premium_source: 'gift', premium_expires_at: ahead(HOUR), premium_gift_from: 'giver' });
+  });
+
+  test('a real subscription takes over a gifted Pro day; a one-time pass only when it ends later', async () => {
+    await users().insertMany([
+      { username: 'gift-sub', premium: true, premium_source: 'gift', premium_expires_at: ahead(HOUR), premium_gift_from: 'giver' },
+      { username: 'gift-short', premium: true, premium_source: 'gift', premium_expires_at: ahead(2 * HOUR), premium_gift_from: 'giver' },
+      { username: 'gift-long', premium: true, premium_source: 'gift', premium_expires_at: ahead(2 * DAY), premium_gift_from: 'giver' },
+    ]);
+    subs = [sub('gift-sub')];
+    passes = [pass('gift-short', ago(HOUR)), pass('gift-long', ago(HOUR))];
+
+    await syncPremiumFromSubs();
+
+    const subbed = await users().findOne({ username: 'gift-sub' });
+    expect(subbed).toMatchObject({ premium: true, premium_source: 'subs' });
+    expect(subbed).not.toHaveProperty('premium_expires_at');
+    expect(subbed).not.toHaveProperty('premium_gift_from');
+    const short = await users().findOne({ username: 'gift-short' });
+    expect(short).toMatchObject({ premium: true, premium_source: 'subs', premium_expires_at: ahead(DAY - HOUR) });
+    expect(short).not.toHaveProperty('premium_gift_from');
+    expect(await users().findOne({ username: 'gift-long' }))
+      .toMatchObject({ premium: true, premium_source: 'gift', premium_expires_at: ahead(2 * DAY), premium_gift_from: 'giver' });
+  });
+
   test('a manually granted premium survives a subscription that later lapses', async () => {
     // Regression: the promote pass used to set premium_source: 'subs' on EVERY active
     // subscriber, including one whose premium was granted by hand (no source tag).
@@ -346,10 +383,10 @@ describe('when Mongo fails', () => {
     expect((await users().findOne({ username: 'lapsed' })).premium).toBe(true);
   });
 
-  test('failed demote, trial and points pass sweeps are counted as errors', async () => {
+  test('failed demote, trial, points pass and gift sweeps are counted as errors', async () => {
     await users().insertOne({ username: 'lapsed', premium: true, premium_source: 'subs' });
     jest.spyOn(Collection.prototype, 'updateOne').mockRejectedValue(new Error('demote failed'));
     jest.spyOn(Collection.prototype, 'updateMany').mockRejectedValue(new Error('sweep failed'));
-    expect(await syncPremiumFromSubs()).toMatchObject({ demoted: 0, expiredTrials: 0, expiredPoints: 0, errors: 3 });
+    expect(await syncPremiumFromSubs()).toMatchObject({ demoted: 0, expiredTrials: 0, expiredPoints: 0, expiredGifts: 0, errors: 4 });
   });
 });

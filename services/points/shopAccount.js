@@ -23,6 +23,7 @@ const { stickerChannels } = require('./shopLive');
 const { existingAccounts } = require('./token');
 const { isoWeek, isoWeekStart, loginDays, setStreakFreezes, utcDay, utcMidnight } = require('./awards');
 const { checkDelivery, deliveryStillThere } = require('./requestDelivery');
+const { proPrice, proShopDiscountPct } = require('./pro');
 
 const DAY_MS = 86400000;
 const ACCOUNT_RE = /^[a-z][a-z0-9.-]{2,15}$/;
@@ -87,8 +88,15 @@ const COSMETIC_IDS = {
     ...ofKind('frame', ['gold', 'silver', 'ruby', 'emerald', 'neon', 'neonpink', 'rainbow', 'fire',
         'ice', 'dashed', 'dotted', 'threespeak', ...ANIMATED_FRAMES.map((n) => `anim-${n}`)]),
 };
+// Badges and frames (animated ones too) cost Pro members less (services/points/pro.js).
+const PRO_DISCOUNT_KINDS = new Set(['badge', 'frame']);
+/** The catalog: { kind, price }, and `proPrice` on a badge or frame while the Pro discount is on. */
 function cosmeticsCatalog() {
-    return Object.fromEntries(Object.entries(COSMETIC_IDS).map(([id, kind]) => [id, { kind, price: cosmeticPrice(id, kind) }]));
+    const pct = proShopDiscountPct();
+    return Object.fromEntries(Object.entries(COSMETIC_IDS).map(([id, kind]) => {
+        const price = cosmeticPrice(id, kind);
+        return [id, { kind, price, ...(pct > 0 && PRO_DISCOUNT_KINDS.has(kind) ? { proPrice: proPrice(price, pct) } : {}) }];
+    }));
 }
 
 /** What `user` owns (bought or given). */
@@ -175,7 +183,11 @@ registerShopItem({
         if ((await ownedCosmetics(to)).includes(id)) {
             throw new ShopError(409, 'owned', to === user ? 'You already have it.' : `@${to} already has it.`);
         }
-        return { price: cosmeticPrice(id, kind), ref: shopRef('cosmetic', to === user ? id : `${id}:${to}`), target: to, data: { id, kind } };
+        return {
+            price: cosmeticPrice(id, kind), ref: shopRef('cosmetic', to === user ? id : `${id}:${to}`), target: to, data: { id, kind },
+            // The buyer's Pro decides it, also for a gift (services/points/shop.js buy).
+            proDiscount: PRO_DISCOUNT_KINDS.has(kind),
+        };
     },
     async fulfil(order) { return { id: order.data.id, to: order.target }; },
     // Owned = a done order, so the reversed order takes it back; the worn roster forgets it.

@@ -40,7 +40,7 @@ const DISCOVER_TIER_MULTS = {
 };
 const {
     RELATED_TOPIC_MULT, RELATED_INTEREST_MULT, RELATED_CREATOR_MULT,
-    RELATED_CREATOR_POOL, RELATED_JITTER,
+    RELATED_CREATOR_POOL, RELATED_JITTER, RELATED_PRO_OWN_MAX,
 } = require('../utils/config');
 const { jitter, weightedOrder, interleaveExploration, interleaveByAge, interleaveByInterest, spreadCreators, freshness, ageHours } = require('../utils/discoverScore');
 const {
@@ -54,7 +54,7 @@ const spreadByCreator = (list) => spreadCreators(list, DISCOVER_CREATOR_MAX, DIS
 const { getCurationCounts, curationBoost, keyOf, EMPTY } = require('../utils/curation');
 const { getCommentCounts, commentBoost, keyOf: commentKeyOf } = require('../utils/commentBoost');
 const { getFollowSetForReq, applyFollowBoost } = require('../utils/followBoost');
-const { getPremiumSet, applyPremiumBoost } = require('../utils/premiumBoost');
+const { getPremiumSet, getProMembers, applyPremiumBoost } = require('../utils/premiumBoost');
 const { getHelperMap, applyHelperBoost } = require('../utils/helperBoost');
 const { getEngagementAffinity, applyEngagementBoost } = require('../utils/engagementBoost');
 const { getSuggestedCreators } = require('../utils/suggestedCreators');
@@ -631,6 +631,10 @@ router.get('/discover', async (req, res) => {
  * The multipliers STACK, so "same topic AND same creator" naturally ranks highest,
  * and when the current topic isn't in the user's interests, interest-matching
  * videos still get pulled in (sprinkled) via the interest multiplier.
+ *
+ * Pro perk: when the video's author is Pro, up to RELATED_PRO_OWN_MAX (8) of
+ * their OTHER videos come first, in their score order, then the rest as usual.
+ * They pass every filter the other items do (NSFW, hidden, dismissed, watched).
  * Query: ?limit&interests&currentuser&nsfw&seed
  */
 router.get('/related/:author/:permlink', async (req, res) => {
@@ -666,6 +670,12 @@ router.get('/related/:author/:permlink', async (req, res) => {
             candidates.set(`${e.owner}/${e.permlink}`, { ...e });
         }
 
+        // A Pro creator's own videos lead the rail (the cached Pro set: a cold
+        // miss just leaves this one request as it always was).
+        const proOwn = RELATED_PRO_OWN_MAX > 0 && !!getProMembers(db)?.has(author);
+        // Room for that many besides the current video, whatever the pool holds.
+        const creatorPool = proOwn ? Math.max(RELATED_CREATOR_POOL, RELATED_PRO_OWN_MAX + 1) : RELATED_CREATOR_POOL;
+
         // 3. Supplement with the creator's most-recent videos (they may sit outside
         //    the discover pool). Newest first → recency flows into the score via
         //    freshness below. Shaped like pool entries so hydrate() can render them.
@@ -675,11 +685,11 @@ router.get('/related/:author/:permlink', async (req, res) => {
                 db.collection('embed-video').find(
                     { ...recommendAgeMatch('createdAt'), ...unavailableMatch(), ...hiddenFromFeedMatch(), owner: author, status: 'published', short: false, listed_on_3speak: true, hive_permlink: { $ne: null } },
                     { projection: { owner: 1, permlink: 1, hive_permlink: 1, createdAt: 1, isNsfwContent: 1 } }
-                ).sort({ createdAt: -1 }).limit(RELATED_CREATOR_POOL).toArray(),
+                ).sort({ createdAt: -1 }).limit(creatorPool).toArray(),
                 db.collection('videos').find(
                     { ...recommendAgeMatch('created'), ...unavailableMatch(), ...hiddenFromFeedMatch(), owner: author, status: 'published', publishFailed: { $ne: true } },
                     { projection: { owner: 1, permlink: 1, created: 1, isNsfwContent: 1 } }
-                ).sort({ created: -1 }).limit(RELATED_CREATOR_POOL).toArray(),
+                ).sort({ created: -1 }).limit(creatorPool).toArray(),
             ]);
             const addCreator = (owner, hivePermlink, assetPermlink, source, created, ownNsfw) => {
                 const key = `${owner}/${hivePermlink}`;
@@ -719,7 +729,14 @@ router.get('/related/:author/:permlink', async (req, res) => {
         scored.sort((a, b) => b._relScore - a._relScore);
 
         // 5. Drop dismissed / already-watched, then take the page.
-        const visible = await filterForUser(db, req, scored);
+        let visible = await filterForUser(db, req, scored);
+        if (proOwn) {
+            // The Pro creator's own videos first, in their score order; the rest after.
+            const isOwn = (e) => e.owner === author || String(e.author || '').toLowerCase() === author;
+            const own = visible.filter(isOwn).slice(0, RELATED_PRO_OWN_MAX);
+            const lead = new Set(own);
+            visible = [...own, ...visible.filter((e) => !lead.has(e))];
+        }
         const pageEntries = visible.slice(0, limit);
         const videos = await hydrate(db, pageEntries);
         videos.forEach((v) => { delete v._pool; });

@@ -12,6 +12,8 @@
  *                   the day so far read back from the ledger after a restart),
  *                   paid x2 inside a double-points window. No stream on the
  *                   record: viewing history stays private.
+ *   every live kind  a Pro member gets the Pro bonus on top (services/points/pro.js,
+ *                   POINTS_PRO_BONUS); the caps still count the base points.
  *   chat            words, already capped per message and minute by hangouts;
  *                   at most CHAT_POINTS_PER_MIN_MAX x 10 in one row, no stream.
  *   raid, battle    RAID_POINTS / BATTLE_POINTS, `ref` the other streamer, once
@@ -26,8 +28,9 @@
  */
 const {
     BATTLE_POINTS, BOOST_POINTS_MAX, CHAT_POINTS_PER_MIN_MAX, RAID_POINTS, STREAM_POINTS_PER_MIN, WATCH_POINTS_PER_MIN,
-    boostReward, liveAllowance, pairDue, pairForget, pointsAccount, pointsMultiplier, pointsStore, returnLiveAllowance,
+    boostReward, liveAllowance, pairDue, pairForget, pointsAccount, pointsMultiplier, pointsStore, proBonusOf, returnLiveAllowance,
 } = require('./points');
+const { withProBonus } = require('./pro');
 const { POINTS_KINDS, ledgerStore, newRow } = require('./ledger');
 // Static requires (agent B's modules): a dynamic require(`./${name}`) let a
 // test file's mock and the real module disagree inside one Jest worker.
@@ -115,6 +118,8 @@ async function earnLive(rows, now = Date.now()) {
 async function payLive(live, results) {
     const ledger = ledgerStore();
     const already = await ledger.existing(live.map((e) => `lv:${e.row.id}`));
+    // Every live kind is an earning: one look at who of this batch is Pro.
+    const bonus = await proBonusOf(live.map((e) => e.user), 'watch');
     const claims = [];
     const seen = new Set();
     for (const e of live) {
@@ -132,10 +137,11 @@ async function payLive(live, results) {
             if (!pairDue(e.kind, e.user, other, e.at, e.user)) allowed = 0;
         }
         if (allowed <= 0) { results[e.i].outcome = 'limit'; continue; }
-        const paid = allowed * pointsMultiplier(e.kind, e.at);
+        const pro = bonus.pro.has(e.user);
+        const paid = withProBonus(allowed * pointsMultiplier(e.kind, e.at), pro ? bonus.factor : 1);
         // No stream on the record for watching, streaming and chat.
         const ref = e.kind === 'watch' || e.kind === 'stream' || e.kind === 'chat' ? undefined : e.ref;
-        claims.push({ e, base: allowed, paid, row: { ...newRow(e.user, paid, e.kind, e.at, ref), id } });
+        claims.push({ e, base: allowed, paid, row: { ...newRow(e.user, paid, e.kind, e.at, ref), id, ...(pro ? { proBonus: bonus.factor } : {}) } });
     }
     if (!claims.length) return;
 

@@ -9,7 +9,7 @@ process.env.PREMIUM_BOOST_BLACKLIST = 'debugger, TESTER';
 
 const testDb = require('../helpers/db');
 const F = require('./_fixtures');
-const { getPremiumSet, applyPremiumBoost, invalidate } = require('../../utils/premiumBoost');
+const { getPremiumSet, getProMembers, proMembersNow, applyPremiumBoost, invalidate } = require('../../utils/premiumBoost');
 const { PREMIUM_BOOST_TTL_MS } = require('../../utils/config');
 
 const db = testDb.use();
@@ -57,6 +57,39 @@ describe('getPremiumSet', () => {
 
   test('without a db handle it only reads the cache', () => {
     expect(getPremiumSet(null)).toBeNull();
+  });
+});
+
+describe('getProMembers / proMembersNow (the Pro perks)', () => {
+  test('every premium account, the debug blacklist included; a cold miss warms in the background', async () => {
+    await users().insertMany([
+      { username: 'Pro1', premium: true },
+      { username: 'debugger', premium: true },
+      { username: 'lapsed', premium: false },
+    ]);
+    expect(getProMembers(db())).toBeNull();
+    await F.waitFor(() => getProMembers(null) !== null);
+    expect([...getProMembers(db())].sort()).toEqual(['debugger', 'pro1']);
+    // The boost's own set still leaves the blacklist out.
+    expect([...getPremiumSet(db())]).toEqual(['pro1']);
+  });
+
+  test('proMembersNow waits for the one read on a cold miss; without a db it has nothing', async () => {
+    await users().insertOne({ username: 'pro1', premium: true });
+    expect(await proMembersNow(null)).toBeNull();
+    expect([...await proMembersNow(db())]).toEqual(['pro1']);
+    // Warm: the cached set, no wait.
+    expect([...await proMembersNow(null)]).toEqual(['pro1']);
+  });
+
+  test('not gated on PREMIUM_BOOST: the perks stay when the ranking boost is off', async () => {
+    process.env.PREMIUM_BOOST = '1';
+    let off;
+    jest.isolateModules(() => { off = require('../../utils/premiumBoost'); });
+    process.env.PREMIUM_BOOST = '1.5';
+    await users().insertOne({ username: 'pro1', premium: true });
+    expect(off.getPremiumSet(db())).toBeNull();
+    expect([...await off.proMembersNow(db())]).toEqual(['pro1']);
   });
 });
 

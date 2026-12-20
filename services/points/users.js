@@ -7,7 +7,8 @@
  * A Pro day pass is `premium: true, premium_source: 'points'` with a
  * `premium_expires_at`; services/premiumSubsSync.js switches it off once it
  * passes, and a real subscription takes the row over. A pass never touches Pro
- * from a subscription or given by hand.
+ * from a subscription or given by hand; it adds to a trial or a gifted Pro day
+ * (services/proGift.js) still running, like to a pass.
  */
 const dbModule = require('../../utils/db');
 
@@ -51,12 +52,26 @@ async function getPremiumStatus(username) {
     };
 }
 
+/**
+ * Pro right now, from a getPremiumStatus answer: `premium` and no end date, or
+ * one still ahead (an expired pass is switched off by the sync a minute later;
+ * a perk does not wait for that).
+ */
+function isProNow(status, now = Date.now()) {
+    if (!status || !status.premium) return false;
+    const exp = status.premium_expires_at ? Date.parse(status.premium_expires_at) : NaN;
+    return !status.premium_expires_at || !Number.isFinite(exp) || exp > now;
+}
+
+/** Pro with an end of its own that a pass may add to: a points pass, a trial, a gifted day. */
+const PASS_SOURCES = ['points', 'testing', 'gift'];
+
 /** Pro from a subscription or given by hand (no end date, or not a pass): a pass must not touch it. */
 function passCannotExtend(u, now = Date.now()) {
     if (!u.premium) return false;
     const exp = u.premium_expires_at ? Date.parse(u.premium_expires_at) : NaN;
     if (!Number.isFinite(exp) || exp <= now) return !Number.isFinite(exp);
-    return u.premium_source !== 'points' && u.premium_source !== 'testing';
+    return !PASS_SOURCES.includes(u.premium_source);
 }
 
 /**
@@ -80,9 +95,9 @@ async function grantProPass(username, hours, now = new Date()) {
                 username: name,
                 $or: [
                     { premium: { $ne: true } },
-                    { premium_source: { $in: ['points', 'testing'] }, premium_expires_at: { $type: 'date' } },
+                    { premium_source: { $in: PASS_SOURCES }, premium_expires_at: { $type: 'date' } },
                 ],
-            }, { $set: set });
+            }, { $set: set, $unset: { premium_gift_from: '' } });
             if (res.matchedCount === 0) return { ok: false, reason: 'already_premium' };
         } else {
             await col.insertOne({ username: name, banned: false, ...set });
@@ -96,4 +111,4 @@ async function grantProPass(username, hours, now = new Date()) {
     }
 }
 
-module.exports = { isUserPremium, getPremiumStatus, passCannotExtend, grantProPass };
+module.exports = { isUserPremium, getPremiumStatus, isProNow, passCannotExtend, grantProPass };
