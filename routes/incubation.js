@@ -63,10 +63,60 @@ router.post('/authors', (req, res) => {
         .catch(failed(res, 'authors'));
 });
 
+// Posts 3Speak banned. An admin sets `banned: true` on the embed-video asset, as
+// for any other video: the player then serves the deleted notice and the other
+// feeds here leave it out (BANNED_FILTER in utils/filters.js). The warm-up reads
+// come from the hosted service, which knows nothing of that flag, so a banned
+// warm-up post kept showing on its creator's profile (owner 2026-12-20). It is
+// dropped from the profile list and its count, the single post and the feed.
+// If the lookup fails the posts are kept, like every other filter here: the
+// player still refuses to play them.
+const keyParts = (k) => { const i = k.indexOf('/'); return { owner: k.slice(0, i), permlink: k.slice(i + 1) }; };
+const rowKey = (r) => `${String(r.owner).toLowerCase()}/${r.permlink}`;
+async function bannedAmong(items) {
+    const keys = [...new Set(items.map(assetKey).filter(Boolean))];
+    if (!keys.length) return new Set();
+    const rows = await getDb().collection('embed-video').find(
+        { $or: keys.map(keyParts), banned: true },
+        { projection: { _id: 0, owner: 1, permlink: 1 } },
+    ).toArray();
+    return new Set(rows.map(rowKey));
+}
+async function dropBanned(items) {
+    try {
+        const banned = await bannedAmong(items);
+        return banned.size ? items.filter((it) => !banned.has(assetKey(it))) : items;
+    } catch (e) {
+        console.warn('[incubation] banned lookup failed, posts unfiltered:', e.message);
+        return items;
+    }
+}
+
 // GET /incubation/profile/:handle?viewer= — profile, interests and counts.
+// The post count leaves out banned posts, so it matches the list below. Only
+// someone with a banned upload costs the extra read of their posts.
 router.get('/profile/:handle', (req, res) => {
-    const handle = encodeURIComponent(String(req.params.handle || '').toLowerCase());
+    const lower = String(req.params.handle || '').toLowerCase();
+    const handle = encodeURIComponent(lower);
     call('GET', `/public/profile/${handle}${qs({ viewer: req.query.viewer })}`)
+        .then(async (r) => {
+            const posts = r.body?.counts?.posts;
+            if (r.status !== 200 || !(posts > 0)) return r;
+            try {
+                const anyBanned = await getDb().collection('embed-video')
+                    .findOne({ owner: lower, banned: true }, { projection: { _id: 1 } });
+                if (!anyBanned) return r;
+                const list = await call('GET', `/public/user/${handle}/posts${qs({ limit: WARMUP_FEED_POOL })}`);
+                const items = Array.isArray(list.body?.items) ? list.body.items : [];
+                const banned = await bannedAmong(items);
+                const hidden = items.filter((it) => banned.has(assetKey(it))).length;
+                if (!hidden) return r;
+                return { ...r, body: { ...r.body, counts: { ...r.body.counts, posts: Math.max(0, posts - hidden) } } };
+            } catch (e) {
+                console.warn('[incubation] banned count failed, profile unchanged:', e.message);
+                return r;
+            }
+        })
         .then(relay(res)).catch(failed(res, 'profile'));
 });
 
@@ -74,6 +124,9 @@ router.get('/profile/:handle', (req, res) => {
 router.get('/user/:handle/posts', (req, res) => {
     const handle = encodeURIComponent(String(req.params.handle || '').toLowerCase());
     call('GET', `/public/user/${handle}/posts${qs({ limit: req.query.limit })}`)
+        .then(async (r) => (r.status === 200 && Array.isArray(r.body?.items)
+            ? { ...r, body: { ...r.body, items: await dropBanned(r.body.items) } }
+            : r))
         .then(relay(res)).catch(failed(res, 'user posts'));
 });
 
@@ -116,7 +169,8 @@ async function dropAiFlagged(items) {
 // Videos their creator took out of the feeds: hidden from feeds (hiddenFromFeed)
 // or unlisted (listed_on_3speak: false), read off the embed-video asset like
 // every other feed here. They stay on the creator's profile, which does not go
-// through /feed.
+// through /feed. Banned posts go too (see dropBanned above), and they leave the
+// profile as well.
 //
 // And nothing shows until 3Speak approved it (owner 2026-10-13): the admin
 // backend sets `warmup_approved: true` on the embed-video asset. Missing or
@@ -132,12 +186,11 @@ async function filterByAsset(items) {
     if (!keys.length) return WARMUP_APPROVAL_REQUIRED ? [] : items;
     try {
         const rows = await getDb().collection('embed-video').find(
-            { $or: keys.map((k) => { const i = k.indexOf('/'); return { owner: k.slice(0, i), permlink: k.slice(i + 1) }; }) },
-            { projection: { _id: 0, owner: 1, permlink: 1, hiddenFromFeed: 1, listed_on_3speak: 1, warmup_approved: 1 } },
+            { $or: keys.map(keyParts) },
+            { projection: { _id: 0, owner: 1, permlink: 1, hiddenFromFeed: 1, listed_on_3speak: 1, warmup_approved: 1, banned: 1 } },
         ).toArray();
-        const rowKey = (r) => `${String(r.owner).toLowerCase()}/${r.permlink}`;
         const hidden = new Set(rows
-            .filter((r) => isHiddenFromFeed(r) || r.listed_on_3speak === false)
+            .filter((r) => isHiddenFromFeed(r) || r.listed_on_3speak === false || r.banned === true)
             .map(rowKey));
         const approved = new Set(rows.filter((r) => r.warmup_approved === true).map(rowKey));
         return items.filter((it) => {
@@ -310,7 +363,7 @@ router.get('/review', async (req, res) => {
         const rows = keys.length ? await getDb().collection('embed-video').find(
             { $or: keys.map((k) => { const i = k.indexOf('/'); return { owner: k.slice(0, i), permlink: k.slice(i + 1) }; }) },
             { projection: { _id: 0, owner: 1, permlink: 1, status: 1, short: 1, hiddenFromFeed: 1, listed_on_3speak: 1,
-                warmup_approved: 1, warmup_reviewed_by: 1, warmup_reviewed_at: 1 } },
+                warmup_approved: 1, warmup_reviewed_by: 1, warmup_reviewed_at: 1, banned: 1 } },
         ).toArray() : [];
         const byKey = new Map(rows.map((r) => [`${String(r.owner).toLowerCase()}/${r.permlink}`, r]));
         let ai = new Set();
@@ -343,6 +396,8 @@ router.get('/review', async (req, res) => {
                 reviewedAt: row?.warmup_reviewed_at ?? null,
                 // Kept out of the feeds anyway, whatever the review says.
                 hiddenByCreator: !!row && (isHiddenFromFeed(row) || row.listed_on_3speak === false),
+                // Banned by 3Speak: out of the feed, the profile and the single post.
+                banned: row?.banned === true,
                 aiGenerated: !!k && ai.has(k),
                 assetStatus: row?.status ?? null,
             };
@@ -399,11 +454,17 @@ router.get('/likes', (req, res) => {
 });
 
 // GET /incubation/post/:handle/:permlink — one off-chain post. The watch page
-// falls back to this when Hive has no such post.
+// falls back to this when Hive has no such post. A banned one answers 404, the
+// same as a post that does not exist (see dropBanned above).
 router.get('/post/:handle/:permlink', (req, res) => {
     const handle = encodeURIComponent(String(req.params.handle || '').toLowerCase());
     const permlink = encodeURIComponent(String(req.params.permlink || ''));
     call('GET', `/public/post/${handle}/${permlink}`)
+        .then(async (r) => {
+            if (r.status !== 200 || !r.body?.post) return r;
+            const kept = await dropBanned([r.body.post]);
+            return kept.length ? r : { status: 404, body: { error: 'Post not found' } };
+        })
         .then(relay(res)).catch(failed(res, 'post'));
 });
 
