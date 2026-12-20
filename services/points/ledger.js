@@ -18,7 +18,8 @@
  * the airdrop is done nothing new is logged: a row logged then could not tell
  * which side of the airdrop it is on.
  *
- * A row: { id, user, delta, kind, ref?, at (ms), tx: txid|null, mint? }.
+ * A row: { id, user, delta, kind, ref?, at (ms), tx: txid|null, mint?, proBonus? }.
+ * `proBonus`: the factor of the Pro bonus this earning got (services/points/pro.js).
  * `mint` (the 3SP token, token.js): the mint batch that put an earning on Magi;
  * null/absent: not minted yet (only rows with delta > 0 ever are). `pre`: from
  * before the token (the airdrop covers it). `burn`: a spend the user burned on
@@ -126,6 +127,9 @@ const collection = lazyCollections(async (db) => {
 const toRow = (d) => ({
     id: d.id, user: d.user, delta: d.delta, kind: d.kind, ...(d.ref ? { ref: d.ref } : {}), at: d.at.getTime(), tx: d.tx ?? null,
     ...(d.mint ? { mint: d.mint } : {}),
+    // An earning with the Pro bonus (services/points/pro.js): its factor, so the
+    // daily caps can count the base and the wallet can say it.
+    ...(d.proBonus ? { proBonus: d.proBonus } : {}),
 });
 
 const toDoc = (r) => ({ ...r, at: new Date(r.at), expiresAt: new Date(r.at + LEDGER_TTL_MS) });

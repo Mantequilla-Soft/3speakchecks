@@ -19,8 +19,9 @@
  *           a done quest not paid yet pays on this read
  *   GET  /points/events          public, cached 60 s   -> { double: { active, until?, next? } }
  *   GET  /points/awards/config   public, cached 300 s
- *        -> { login, rank, remix, remixPerDay, kinds, double: { factor },
+ *        -> { login, rank, remix, remixPerDay, kinds, double: { factor }, pro: { bonus },
  *             quests: { points, perWeek }, transfer: { min, max }, memberships }
+ *           `pro.bonus`: what a Pro member's earnings are multiplied by (1 = off)
  *           `transfer`: points can be sent between accounts here; `memberships`:
  *           true when channel memberships are on (MEMBERSHIPS_ENABLED and SUBS_CONTRACT_ID)
  *   POST /points/awards          x-points-internal   30/min
@@ -42,6 +43,7 @@ const { ENABLE_MONGO_WRITES } = require('../utils/config');
 const { membershipsEnabled } = require('../utils/memberships');
 const awards = require('../services/points/awards');
 const { DOUBLE_FACTOR, doubleState } = require('../services/points/events');
+const { proBonusFactor } = require('../services/points/pro');
 const quests = require('../services/points/quests');
 const { NOTIFY_LIMIT_DEFAULT, NOTIFY_LIMIT_MAX, pointsNotifications } = require('../services/points/notify');
 
@@ -152,6 +154,8 @@ router.get('/points/awards/config', enabled, (_req, res) => {
         login: awards.LOGIN_POINTS, rank: awards.RANK_POINTS, remix: awards.REMIX_POINTS, remixPerDay: awards.REMIX_PER_DAY,
         kinds: awards.awardsConfig(),
         double: { factor: DOUBLE_FACTOR },
+        // What a Pro member's earnings are multiplied by (1: the bonus is off).
+        pro: { bonus: proBonusFactor() },
         quests: { points: quests.QUEST_POINTS, perWeek: quests.QUESTS_PER_WEEK },
         // Points can be sent to other accounts (POST /points/transfer).
         transfer: { min: 1, max: TRANSFER_MAX },

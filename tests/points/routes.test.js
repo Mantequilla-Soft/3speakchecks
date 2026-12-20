@@ -144,10 +144,13 @@ describe('balances and history', () => {
     });
 
     test('GET /users/:account/points/history pages back with before', async () => {
-        await ctx.ledger.insert([newRow('fan', 1, 'watch', 1000), newRow('fan', 2, 'raid', 2000, 'bob'), newRow('fan', 3, 'chat', 3000)]);
+        await ctx.ledger.insert([newRow('fan', 1, 'watch', 1000), newRow('fan', 2, 'raid', 2000, 'bob'), { ...newRow('fan', 3, 'chat', 3000), proBonus: 1.25 }]);
         const first = await get('/users/fan/points/history?limit=2').expect(200);
         expect(first.body.items.map((i) => i.delta)).toEqual([3, 2]);
         expect(first.body.items[1]).toMatchObject({ kind: 'raid', ref: 'bob', at: new Date(2000).toISOString(), tx: null });
+        // An earning with the Pro bonus says so; the others carry no field.
+        expect(first.body.items[0].proBonus).toBe(1.25);
+        expect(first.body.items[1]).not.toHaveProperty('proBonus');
         expect(first.body.next).toBe(2000);
         const next = await get('/users/fan/points/history?limit=2&before=2000').expect(200);
         expect(next.body).toMatchObject({ items: [{ delta: 1 }], next: null });

@@ -151,6 +151,7 @@ an instance behaves:
 | `POINTS_WRITER` | `true` on exactly ONE instance: only it runs the points timers (the award finders) | unset |
 | `POINTS_INTERNAL_SECRET` | Shared secret of the hangouts server for the internal points routes and `POST /points/awards` | unset (404) |
 | `POINTS_DOUBLE_WEEKENDS`, `POINTS_DOUBLE_WINDOWS` | Double points every weekend (`true`), and/or in `<ISO start>/<ISO end>` windows, comma separated | off |
+| `POINTS_PRO_BONUS` | What a Pro member's points earnings are multiplied by, on top of double points (`1` = off, at most `5`) | `1.25` |
 | `POINTS_QUESTS` | A fixed set of weekly quest ids instead of three rotating ones | unset |
 | `IP_HASH_SECRET`, `PODCAST_ART_SECRET`, `LISTEN_BEAT_KEY` | Server-side HMAC secrets (hashed IPs, art tokens, listen beats) | optional |
 | `AD_PAYOUT_ACTIVE_KEY`, `PPL_PAYOUT_ACTIVE_KEY`, `THREESPEAK_PRO_POSTING_KEY`, `VERIFIED_BADGE_POSTING_KEY` | Hive keys for payouts and broadcasts; only on the instance that runs them | unset |
