@@ -65,6 +65,14 @@ describe('the factor', () => {
     });
 });
 
+describe('who is Pro', () => {
+    test('nobody to ask about: an empty set, no lookup', async () => {
+        const before = asked.length;
+        expect(await pro.proAccounts([])).toEqual(new Set());
+        expect(asked).toHaveLength(before);
+    });
+});
+
 describe('awards (applyPointsNow)', () => {
     test('a Pro member earns +25%, a member who is not Pro the base; the row says it', async () => {
         const applied = await applyPointsNow(new Map([['pro1', 100], ['fan', 100]]), 'login', undefined, NOW);

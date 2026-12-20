@@ -388,6 +388,19 @@ describe('the free 24 h promotion of a Pro member', () => {
     expect((await freeState()).body.available).toBe(true);
   });
 
+  test('the service itself turns away a free promotion that is not 1 day', async () => {
+    await makePro();
+    await expect(P.promoteFree({ user: 'fan', author: 'alice', permlink: 'my-video-1', days: 2 }))
+      .rejects.toMatchObject({ status: 400, code: 'free_days' });
+  });
+
+  test('the last free promotion cannot be read: GET and POST 503, nothing booked', async () => {
+    await makePro();
+    jest.spyOn(credit, 'lastFreePromotion').mockRejectedValue(new Error('down'));
+    for (const res of [await freeState(), await free()]) expect([res.status, res.body.code]).toEqual([503, 'unavailable']);
+    expect(await payments().countDocuments()).toBe(0);
+  });
+
   test('POINTS_PRO_FREE_PROMOTE_DAYS: another interval, or 0 = off (never available, POST 403 free_off)', async () => {
     await makePro();
     process.env.POINTS_PRO_FREE_PROMOTE_DAYS = '3';

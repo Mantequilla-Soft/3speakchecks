@@ -208,6 +208,48 @@ describe('POST /points/pro/gift', () => {
   });
 });
 
+describe('when the database or Hive fails', () => {
+  const Collection = () => require('mongodb').Collection.prototype;
+
+  test('GET: the month\'s count cannot be read: 503 unavailable', async () => {
+    await makePro('fan');
+    jest.spyOn(Collection(), 'countDocuments').mockRejectedValueOnce(new Error('down'));
+    const res = await state();
+    expect([res.status, res.body.code]).toEqual([503, 'unavailable']);
+  });
+
+  test('POST: the checks cannot be read: 503, nothing given', async () => {
+    await makePro('fan');
+    jest.spyOn(Collection(), 'countDocuments').mockRejectedValueOnce(new Error('down'));
+    const res = await give('bob');
+    expect([res.status, res.body.code]).toEqual([503, 'unavailable']);
+    expect(await gifts().countDocuments()).toBe(0);
+  });
+
+  test('POST: the Hive lookup throws: 503, nothing given', async () => {
+    await makePro('fan');
+    gift.setGiftAccountCheck(async () => { throw new Error('node down'); });
+    const res = await give('bob');
+    expect([res.status, res.body.code]).toEqual([503, 'unavailable']);
+    expect(await gifts().countDocuments()).toBe(0);
+  });
+
+  test('POST: the record cannot be written (not a duplicate): 503, the receiver stays as they were', async () => {
+    await makePro('fan');
+    jest.spyOn(Collection(), 'insertOne').mockRejectedValueOnce(Object.assign(new Error('down'), { code: 6 }));
+    const res = await give('bob');
+    expect([res.status, res.body.code]).toEqual([503, 'unavailable']);
+    expect(await users().findOne({ username: 'bob' })).toBeNull();
+  });
+
+  test('the bell has nothing while gifts are off', async () => {
+    await makePro('fan');
+    await give('bob').expect(201);
+    process.env.PRO_GIFTS_PER_MONTH = '0';
+    expect(await gift.giftSource({ user: 'bob', now: Date.now() })).toEqual([]);
+  });
+});
+
 describe('the receiver\'s bell', () => {
   test('"@giver gave you a 3Speak Pro day" for 14 days, registered with routes/notify.js', async () => {
     await makePro('fan');
