@@ -37,6 +37,18 @@ const OWNED = [
   { coll: 'derived-content', field: 'author', scope: 'videos' },
   { coll: 'hiveprofiles', field: 'username', scope: 'profile' },
   { coll: 'playlists', field: 'owner', scope: 'playlists' },
+  // Scripts (services/scripts.js): video plans the account owns, with their saved
+  // versions and comments (`owner` = the project's owner on every row, so a project's
+  // versions and comments go with it). In projects others own: the account's own
+  // comments and the versions it saved are deleted, and its name is taken out of
+  // the collaborator and "who is here" lists (a dotted field pulls `{ user }`).
+  { coll: 'script_projects', field: 'owner', scope: 'scripts' },
+  { coll: 'script_projects', field: 'collaborators.user', scope: 'scripts', pull: true },
+  { coll: 'script_projects', field: 'here.user', scope: 'scripts', pull: true },
+  { coll: 'script_versions', field: 'owner', scope: 'scripts' },
+  { coll: 'script_versions', field: 'by', scope: 'scripts' },
+  { coll: 'script_comments', field: 'owner', scope: 'scripts' },
+  { coll: 'script_comments', field: 'author', scope: 'scripts' },
   { coll: 'reshares', field: 'username', scope: 'reshares' },
   { coll: 'viewer-tags', field: 'voter', scope: 'viewer-tags' },
   // Continue watching and the short-lived playback sessions (most are anonymous;
@@ -247,6 +259,12 @@ const HIVE_RE = /^[a-z][a-z0-9.-]{1,15}$/;
 // any char in the watch_history _id prefix.
 const esc = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const normUser = (u) => String(u || '').trim().toLowerCase().replace(/^@/, '');
+// `pull` on `list` takes the name out of a list of names; on `list.key`, the
+// entries `{ key: name }` out of a list of objects.
+function pullOf(field, username) {
+  const dot = field.lastIndexOf('.');
+  return dot < 0 ? { [field]: username } : { [field.slice(0, dot)]: { [field.slice(dot + 1)]: username } };
+}
 const isHex24 = (v) => typeof v === 'string' && /^[0-9a-f]{24}$/i.test(v);
 
 /**
@@ -295,7 +313,12 @@ async function listRequests(db, { status = 'open' } = {}) {
 async function exportUser(db, usernameRaw) {
   const username = normUser(usernameRaw);
   const out = { account: username, exportedAt: new Date().toISOString(), data: {} };
-  const add = (coll, rows) => { if (rows.length) out.data[coll] = (out.data[coll] || []).concat(rows); };
+  // A row named on two of its columns (a version she saved in her own project) is listed once.
+  const add = (coll, rows) => {
+    const have = new Set((out.data[coll] || []).map((r) => String(r._id)));
+    const fresh = rows.filter((r) => !have.has(String(r._id)));
+    if (fresh.length) out.data[coll] = (out.data[coll] || []).concat(fresh);
+  };
 
   for (const { coll, field } of [...OWNED, ...EXPORT_ONLY]) {
     // A collection may be listed twice (two name columns), so add up, never overwrite.
@@ -374,7 +397,7 @@ async function deleteUser(db, usernameRaw, { dryRun = true } = {}) {
     if (!n) continue;
     count(coll, n);
     if (dryRun) continue;
-    if (pull) await db.collection(coll).updateMany(q, { $pull: { [field]: username } });
+    if (pull) await db.collection(coll).updateMany(q, { $pull: pullOf(field, username) });
     else await db.collection(coll).deleteMany(q);
   }
   for (const [coll, f] of Object.entries(linked)) {

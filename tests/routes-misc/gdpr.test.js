@@ -25,9 +25,16 @@ afterEach(() => jest.useRealTimers());
 
 // One row for `user` in every collection the admin API says it covers (deleted and
 // export-only), plus watch history (matched by _id prefix rather than by a field).
+// A dotted field (`collaborators.user`) is a list of objects holding the name.
 const rowFor = (user, { coll, field, pull }) => {
   if (field === '_id') return { _id: user };
-  return { [field]: pull ? [user] : user, permlink: `${user}-${coll}-${field}` };
+  const permlink = `${user}-${coll}-${field}`;
+  const dot = field.indexOf('.');
+  if (dot > 0) {
+    const key = field.slice(dot + 1);
+    return { [field.slice(0, dot)]: pull ? [{ [key]: user }] : { [key]: user }, permlink };
+  }
+  return { [field]: pull ? [user] : user, permlink };
 };
 async function seedAccount(user) {
   for (const entry of [...gdprUtil.OWNED, ...gdprUtil.EXPORT_ONLY]) {

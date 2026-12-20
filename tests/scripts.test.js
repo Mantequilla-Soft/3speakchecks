@@ -1,0 +1,564 @@
+/**
+ * Scripts (routes/scripts.js over services/scripts.js) against the real test
+ * database: projects, the three saved parts with their revs, versions, presence,
+ * collaborators and their roles, comments, limits, and what GDPR export/erase do.
+ */
+jest.mock('../utils/progressVouch', () => ({ proveProgressUser: jest.fn(async (b) => (b && b.signature === 'ok' ? b.user : null)) }));
+jest.mock('../utils/hive', () => ({ ...jest.requireActual('../utils/hive'), hiveRpcCall: jest.fn() }));
+
+const request = require('supertest');
+const { ObjectId } = require('mongodb');
+const testDb = require('./helpers/db');
+const { buildApp } = require('./helpers/app');
+const hive = require('../utils/hive');
+const scripts = require('../services/scripts');
+const router = require('../routes/scripts');
+const gdpr = require('../utils/gdprAdmin');
+
+const db = testDb.use();
+const app = buildApp(['/', router]);
+
+const as = (user) => ({ 'X-Points-User': user, 'X-Points-Signature': 'ok', 'X-Points-Timestamp': String(Date.now()) });
+const api = (method, path, user = 'badadib') => request(app)[method](path).set(as(user));
+const create = async (body = {}, user = 'badadib') => (await api('post', '/scripts', user).send({ title: 'My plan', ...body }).expect(201)).body;
+const share = (id, user, role, owner = 'badadib') => api('put', `/scripts/${id}/collaborators`, owner).send({ user, role }).expect(200);
+const projects = () => db().collection(scripts.PROJECTS);
+const versions = () => db().collection(scripts.VERSIONS);
+const comments = () => db().collection(scripts.COMMENTS);
+const block = (id, extra = {}) => ({ id, kind: 'section', title: '', text: 'one two three', visual: '', ...extra });
+
+beforeEach(() => {
+  scripts._test.reset();
+  scripts._test.setAccountCheck(async () => true);
+  router._test.reset();
+  hive.hiveRpcCall.mockReset();
+  jest.spyOn(console, 'error').mockImplementation(() => {});
+});
+afterEach(() => jest.restoreAllMocks());
+
+describe('signing in', () => {
+  test('every route needs the session vouch', async () => {
+    const res = await request(app).get('/scripts').expect(401);
+    expect(res.body).toEqual({ message: expect.any(String), code: 'session' });
+    await request(app).get('/scripts').set({ ...as('badadib'), 'X-Points-Signature': 'bad' }).expect(401);
+    await request(app).post('/scripts').send({ title: 'x' }).expect(401);
+    await request(app).put('/scripts/0123456789abcdef01234567/script').send({ rev: 0 }).expect(401);
+  });
+});
+
+describe('POST /scripts and GET /scripts/:id', () => {
+  test('a new idea gets the defaults', async () => {
+    const p = await create({ title: '  How I edit  ' });
+    expect(p).toMatchObject({
+      owner: 'badadib', role: 'owner', title: 'How I edit', stage: 'idea', kind: 'video', color: '', metaRev: 0,
+      idea: { note: '', hook: '', titles: [], tags: [], links: [], score: 0 },
+      script: { format: 'single', wpm: 150, blocks: [], rev: 0, updatedAt: null, updatedBy: '' },
+      shots: { items: [], rev: 0 }, frames: { items: [], rev: 0 }, collaborators: [], video: null,
+    });
+    expect(p.id).toMatch(/^[0-9a-f]{24}$/);
+    const got = (await api('get', `/scripts/${p.id}`).expect(200)).body;
+    expect(got).toEqual(p);
+  });
+
+  test('stage, kind and the idea are taken and tidied', async () => {
+    const p = await create({
+      stage: 'research', kind: 'short',
+      idea: {
+        note: 'n', hook: 'h', score: 4, tags: ['#Hive', 'hive', ' Video-Tips '],
+        titles: [{ id: 't1', text: 'A', picked: true }, { id: 't2', text: 'B', picked: true }],
+        links: [{ id: 'l1', url: 'https://3speak.tv/watch?v=badadib/test-177', note: 'mine', extra: 1 }],
+      },
+    });
+    expect(p.stage).toBe('research');
+    expect(p.kind).toBe('short');
+    expect(p.idea.tags).toEqual(['hive', 'video-tips']);
+    expect(p.idea.titles.map((t) => t.picked)).toEqual([true, false]);
+    expect(p.idea.links).toEqual([{ id: 'l1', url: 'https://3speak.tv/watch?v=badadib/test-177', note: 'mine' }]);
+  });
+
+  test.each([
+    [{ title: '' }, 'title'],
+    [{ title: 5 }, 'title'],
+    [{ title: 'x'.repeat(141) }, 'title'],
+    [{ stage: 'nope' }, 'stage'],
+    [{ kind: 'film' }, 'kind'],
+    [{ idea: 'text' }, 'idea'],
+    [{ idea: { note: 'x'.repeat(10001) } }, 'idea.note'],
+    [{ idea: { hook: 7 } }, 'idea.hook'],
+    [{ idea: { score: 6 } }, 'idea.score'],
+    [{ idea: { score: 2.5 } }, 'idea.score'],
+    [{ idea: { tags: 'hive' } }, 'idea.tags'],
+    [{ idea: { tags: ['no spaces'] } }, 'idea.tags[0]'],
+    [{ idea: { titles: ['x'] } }, 'idea.titles[0]'],
+    [{ idea: { titles: [{ id: 'bad id', text: 'x' }] } }, 'idea.titles[0].id'],
+    [{ idea: { titles: [{ id: 'a', text: 'x' }, { id: 'a', text: 'y' }] } }, 'idea.titles[1].id'],
+    [{ idea: { links: [{ id: 'l', url: 'ftp://x.y/z' }] } }, 'idea.links[0].url'],
+    [{ idea: { links: [{ id: 'l', url: 'not a link' }] } }, 'idea.links[0].url'],
+  ])('refuses %j (field %s)', async (body, field) => {
+    const res = await api('post', '/scripts').send({ title: 'ok', ...body }).expect(400);
+    expect(res.body).toMatchObject({ code: 'invalid', field });
+  });
+
+  test('a list over its count is a limit, not invalid', async () => {
+    const titles = Array.from({ length: 13 }, (_, i) => ({ id: `t${i}`, text: 'x' }));
+    const res = await api('post', '/scripts').send({ title: 'ok', idea: { titles } }).expect(409);
+    expect(res.body).toMatchObject({ code: 'limit', limit: 12 });
+  });
+
+  test('a body that is not an object needs a title like any other', async () => {
+    await api('post', '/scripts').send([1, 2]).expect(400);
+  });
+
+  test('at most 500 projects an account', async () => {
+    const now = new Date();
+    await projects().insertMany(Array.from({ length: 500 }, (_, i) => ({ owner: 'badadib', title: `p${i}`, updatedAt: now })));
+    const res = await api('post', '/scripts').send({ title: 'one more' }).expect(409);
+    expect(res.body).toMatchObject({ code: 'limit', limit: 500 });
+    await create({}, 'someone');
+  });
+
+  test('a project nobody shared with you, or a malformed id, is 404', async () => {
+    const p = await create();
+    await api('get', `/scripts/${p.id}`, 'stranger').expect(404, { message: 'No such project.', code: 'not_found' });
+    await api('get', '/scripts/nope').expect(404);
+    await api('get', `/scripts/${new ObjectId()}`).expect(404);
+  });
+});
+
+describe('GET /scripts', () => {
+  test('mine and shared with me, newest first, with what the cards show', async () => {
+    const a = await create({ title: 'A', idea: { score: 3, tags: ['hive'] } });
+    const b = await create({ title: 'B' });
+    const c = await create({ title: 'C' }, 'carol');
+    await share(c.id, 'badadib', 'comment', 'carol');
+    await api('put', `/scripts/${a.id}/script`).send({ rev: 0, blocks: [block('b1', { text: 'one two three four' }), block('b2')] }).expect(200);
+    await api('put', `/scripts/${a.id}/shots`).send({ rev: 0, items: [{ id: 's1', done: true }, { id: 's2' }] }).expect(200);
+    await api('put', `/scripts/${a.id}/frames`).send({ rev: 0, items: [{ id: 'f1' }, { id: 'f2', image: 'https://images.3speak.tv/x.jpg' }] }).expect(200);
+    await api('post', `/scripts/${a.id}/comments`).send({ target: { kind: 'project', id: '' }, text: 'look' }).expect(201);
+    await share(a.id, 'alice', 'view');
+
+    const res = (await api('get', '/scripts').expect(200)).body;
+    expect(res.mine.map((p) => p.title)).toEqual(['A', 'B']);
+    expect(res.mine[0]).toMatchObject({
+      id: a.id, owner: 'badadib', role: 'owner', score: 3, tags: ['hive'], words: 7, blocks: 2, shots: 2, shotsDone: 1,
+      frames: 2, cover: 'https://images.3speak.tv/x.jpg', openComments: 1, collaborators: ['alice'],
+    });
+    expect(res.mine[1]).toMatchObject({ id: b.id, words: 0, openComments: 0, cover: '' });
+    expect(res.shared).toEqual([expect.objectContaining({ id: c.id, owner: 'carol', role: 'comment' })]);
+    expect((await api('get', '/scripts', 'nobody').expect(200)).body).toEqual({ mine: [], shared: [] });
+  });
+});
+
+describe('PATCH /scripts/:id', () => {
+  test('changes only what is sent and counts metaRev', async () => {
+    const p = await create({ idea: { note: 'keep', hook: 'old' } });
+    const res = (await api('patch', `/scripts/${p.id}`).send({ title: 'New', stage: 'filming', kind: 'audio', color: 'cyan', idea: { hook: 'new' } }).expect(200)).body;
+    expect(res).toMatchObject({ title: 'New', stage: 'filming', kind: 'audio', color: 'cyan', metaRev: 1, idea: { note: 'keep', hook: 'new' } });
+    const v = (await api('patch', `/scripts/${p.id}`).send({ video: { author: 'badadib', permlink: 'test-177' } }).expect(200)).body;
+    expect(v.video).toEqual({ author: 'badadib', permlink: 'test-177' });
+    expect(v.metaRev).toBe(2);
+    expect((await api('patch', `/scripts/${p.id}`).send({ video: null }).expect(200)).body.video).toBeNull();
+  });
+
+  test('an empty patch changes nothing', async () => {
+    const p = await create();
+    expect((await api('patch', `/scripts/${p.id}`).send({}).expect(200)).body.metaRev).toBe(0);
+  });
+
+  test.each([
+    [{ title: ' ' }, 'title'], [{ color: 'gold' }, 'color'], [{ idea: [] }, 'idea'],
+    [{ video: { author: 'X', permlink: 'p' } }, 'video'], [{ video: 'x' }, 'video'], [{ idea: { links: [{ id: 'l' }] } }, 'idea.links[0].url'],
+  ])('refuses %j', async (body, field) => {
+    const p = await create();
+    expect((await api('patch', `/scripts/${p.id}`).send(body).expect(400)).body.field).toBe(field);
+  });
+
+  test('viewers and commenters cannot change it; editors can', async () => {
+    const p = await create();
+    await share(p.id, 'alice', 'view');
+    await share(p.id, 'bob', 'comment');
+    await share(p.id, 'carol', 'edit');
+    expect((await api('patch', `/scripts/${p.id}`, 'alice').send({ title: 'x' }).expect(403)).body).toEqual({ message: expect.any(String), code: 'forbidden' });
+    await api('patch', `/scripts/${p.id}`, 'bob').send({ title: 'x' }).expect(403);
+    await api('patch', `/scripts/${p.id}`, 'carol').send({ title: 'by carol' }).expect(200);
+    await api('patch', `/scripts/${p.id}`, 'stranger').send({ title: 'x' }).expect(404);
+  });
+});
+
+describe('PUT script, shots and frames', () => {
+  test('a save on the loaded rev goes through; one on an old rev is 409 with the part as stored', async () => {
+    const p = await create();
+    await share(p.id, 'carol', 'edit');
+    const one = (await api('put', `/scripts/${p.id}/script`).send({ rev: 0, format: 'av', wpm: 140, blocks: [block('b1', { visual: 'B-roll', extra: 'x' })] }).expect(200)).body;
+    expect(one).toEqual({ rev: 1, updatedAt: expect.any(String), updatedBy: 'badadib' });
+    const stale = await api('put', `/scripts/${p.id}/script`, 'carol').send({ rev: 0, blocks: [] }).expect(409);
+    expect(stale.body).toMatchObject({
+      code: 'stale', message: '@badadib saved this in the meantime.',
+      current: { format: 'av', wpm: 140, blocks: [{ id: 'b1', kind: 'section', title: '', text: 'one two three', visual: 'B-roll' }], rev: 1, updatedBy: 'badadib' },
+    });
+    expect((await api('put', `/scripts/${p.id}/script`, 'carol').send({ rev: 1, blocks: [] }).expect(200)).body).toEqual({ rev: 2, updatedAt: expect.any(String), updatedBy: 'carol' });
+    const got = (await api('get', `/scripts/${p.id}`).expect(200)).body;
+    expect(got.script).toMatchObject({ rev: 2, blocks: [], format: 'single', wpm: 150, updatedBy: 'carol' });
+  });
+
+  test('a stale answer for a project that just went away is 404', async () => {
+    const p = await create();
+    const spy = jest.spyOn(require('mongodb').Collection.prototype, 'updateOne').mockImplementationOnce(async function gone() {
+      await projects().deleteOne({ _id: new ObjectId(p.id) });
+      return { matchedCount: 0 };
+    });
+    await api('put', `/scripts/${p.id}/shots`).send({ rev: 0, items: [] }).expect(404);
+    spy.mockRestore();
+  });
+
+  test('shots keep their kinds, frames their image and seconds', async () => {
+    const p = await create();
+    await api('put', `/scripts/${p.id}/shots`).send({ rev: 0, items: [{ id: 's1', blockId: 'b1', size: 'cu', angle: 'low', move: 'push', lens: '35mm', location: 'Desk', desc: 'd', notes: 'n', done: 'yes' }] }).expect(200);
+    await api('put', `/scripts/${p.id}/frames`).send({ rev: 0, items: [{ id: 'f1', shotId: 's1', image: ' https://files.peakd.com/a.png ', caption: 'c', dialogue: 'd', duration: 2.345 }, { id: 'f2' }] }).expect(200);
+    const got = (await api('get', `/scripts/${p.id}`).expect(200)).body;
+    expect(got.shots.items).toEqual([{ id: 's1', blockId: 'b1', size: 'cu', angle: 'low', move: 'push', lens: '35mm', location: 'Desk', desc: 'd', notes: 'n', done: false }]);
+    expect(got.frames.items).toEqual([
+      { id: 'f1', shotId: 's1', blockId: '', image: 'https://files.peakd.com/a.png', caption: 'c', dialogue: 'd', duration: 2.3 },
+      { id: 'f2', shotId: '', blockId: '', image: '', caption: '', dialogue: '', duration: 3 },
+    ]);
+  });
+
+  test.each([
+    ['script', { rev: -1 }, 'rev'],
+    ['script', { rev: '0' }, 'rev'],
+    ['script', { rev: 0, format: 'three' }, 'format'],
+    ['script', { rev: 0, wpm: 300 }, 'wpm'],
+    ['script', { rev: 0, blocks: {} }, 'blocks'],
+    ['script', { rev: 0, blocks: ['x'] }, 'blocks[0]'],
+    ['script', { rev: 0, blocks: [{ id: 'a', kind: 'scene' }] }, 'blocks[0].kind'],
+    ['script', { rev: 0, blocks: [{ id: 'a', text: 'x'.repeat(20001) }] }, 'blocks[0].text'],
+    ['script', { rev: 0, blocks: Array.from({ length: 16 }, (_, i) => ({ id: `b${i}`, text: 'x'.repeat(19999) })) }, 'blocks'],
+    ['shots', { rev: 0, items: [{ id: 's', size: 'huge' }] }, 'items[0].size'],
+    ['shots', { rev: 0, items: [{ id: 's', blockId: 'no way' }] }, 'items[0].blockId'],
+    ['shots', { rev: 0, items: [3] }, 'items[0]'],
+    ['frames', { rev: 0, items: [{ id: 'f', image: 'http://images.3speak.tv/x.jpg' }] }, 'items[0].image'],
+    ['frames', { rev: 0, items: [{ id: 'f', image: 'https://evil.example/x.jpg' }] }, 'items[0].image'],
+    ['frames', { rev: 0, items: [{ id: 'f', image: 'nope' }] }, 'items[0].image'],
+    ['frames', { rev: 0, items: [{ id: 'f', duration: 0.1 }] }, 'items[0].duration'],
+    ['frames', { rev: 0, items: [{ id: 'f', duration: '3' }] }, 'items[0].duration'],
+    ['frames', { rev: 0, items: [null] }, 'items[0]'],
+  ])('%s refuses %j', async (part, body, field) => {
+    const p = await create();
+    expect((await api('put', `/scripts/${p.id}/${part}`).send(body).expect(400)).body).toMatchObject({ code: 'invalid', field });
+  });
+
+  test.each([['script', 'blocks', 400], ['shots', 'items', 600], ['frames', 'items', 400]])('%s holds at most its count', async (part, key, n) => {
+    const p = await create();
+    const items = Array.from({ length: n + 1 }, (_, i) => ({ id: `i${i}` }));
+    expect((await api('put', `/scripts/${p.id}/${part}`).send({ rev: 0, [key]: items }).expect(409)).body).toMatchObject({ code: 'limit', limit: n });
+  });
+
+  test('a long script fits (its own 1 MB body limit, past the app-wide 100 kB)', async () => {
+    const p = await create();
+    const blocks = Array.from({ length: 12 }, (_, i) => block(`b${i}`, { text: 'word '.repeat(3000) }));
+    await api('put', `/scripts/${p.id}/script`).send({ rev: 0, blocks }).expect(200);
+    expect((await api('get', '/scripts').expect(200)).body.mine[0].words).toBe(36000);
+  });
+
+  test('only editors save', async () => {
+    const p = await create();
+    await share(p.id, 'bob', 'comment');
+    await api('put', `/scripts/${p.id}/frames`, 'bob').send({ rev: 0, items: [] }).expect(403);
+  });
+});
+
+describe('versions', () => {
+  test('the first script save stores one, the next within 15 minutes does not, a later one does', async () => {
+    const p = await create();
+    await api('put', `/scripts/${p.id}/script`).send({ rev: 0, blocks: [block('b1')] }).expect(200);
+    await api('put', `/scripts/${p.id}/script`).send({ rev: 1, blocks: [block('b1'), block('b2')] }).expect(200);
+    expect(await versions().countDocuments()).toBe(1);
+    await versions().updateMany({}, { $set: { at: new Date(Date.now() - 16 * 60 * 1000) } });
+    await api('put', `/scripts/${p.id}/script`).send({ rev: 2, blocks: [block('b1'), block('b2'), block('b3')] }).expect(200);
+    const list = (await api('get', `/scripts/${p.id}/versions`).expect(200)).body;
+    expect(list).toEqual([
+      { id: expect.any(String), at: expect.any(String), by: 'badadib', label: '', words: 9 },
+      { id: expect.any(String), at: expect.any(String), by: 'badadib', label: '', words: 3 },
+    ]);
+    const one = (await api('get', `/scripts/${p.id}/versions/${list[1].id}`).expect(200)).body;
+    expect(one.script).toEqual({ format: 'single', wpm: 150, blocks: [block('b1')] });
+  });
+
+  test('editors save a named one; viewers cannot; labels have a length', async () => {
+    const p = await create();
+    await share(p.id, 'alice', 'view');
+    const v = (await api('post', `/scripts/${p.id}/versions`).send({ label: ' First cut ' }).expect(201)).body;
+    expect(v).toMatchObject({ by: 'badadib', label: 'First cut', words: 0 });
+    await api('post', `/scripts/${p.id}/versions`).send({}).expect(201);
+    await api('post', `/scripts/${p.id}/versions`).send({ label: 'x'.repeat(81) }).expect(400);
+    await api('post', `/scripts/${p.id}/versions`, 'alice').send({ label: 'x' }).expect(403);
+    expect((await api('get', `/scripts/${p.id}/versions`, 'alice').expect(200)).body).toHaveLength(2);
+  });
+
+  test('an unknown version, or one of another project, is 404', async () => {
+    const p = await create();
+    const q = await create({ title: 'other' });
+    const v = (await api('post', `/scripts/${q.id}/versions`).send({ label: 'q' }).expect(201)).body;
+    await api('get', `/scripts/${p.id}/versions/${v.id}`).expect(404);
+    await api('get', `/scripts/${p.id}/versions/nope`).expect(404);
+  });
+
+  test('keeps the newest 60 unnamed and 30 named', async () => {
+    const p = await create();
+    const projectId = new ObjectId(p.id);
+    const old = (i) => new Date(Date.now() - (1000 - i) * 60000);
+    await versions().insertMany([
+      ...Array.from({ length: 65 }, (_, i) => ({ projectId, owner: 'badadib', at: old(i), by: 'badadib', label: '', words: i, script: {} })),
+      ...Array.from({ length: 31 }, (_, i) => ({ projectId, owner: 'badadib', at: old(i), by: 'badadib', label: `v${i}`, words: i, script: {} })),
+    ]);
+    await api('post', `/scripts/${p.id}/versions`).send({ label: 'newest' }).expect(201);
+    expect(await versions().countDocuments({ label: '' })).toBe(60);
+    expect(await versions().countDocuments({ label: { $ne: '' } })).toBe(30);
+    expect(await versions().countDocuments({ label: '', words: { $lt: 5 } })).toBe(0);
+    expect(await versions().countDocuments({ label: 'newest' })).toBe(1);
+  });
+});
+
+describe('POST /scripts/:id/ping', () => {
+  test('answers the revs and who else is here in the last 45 seconds', async () => {
+    const p = await create();
+    await share(p.id, 'carol', 'edit');
+    await share(p.id, 'alice', 'view');
+    await api('put', `/scripts/${p.id}/shots`).send({ rev: 0, items: [] }).expect(200);
+    await api('post', `/scripts/${p.id}/comments`).send({ target: { kind: 'project' }, text: 'a' }).expect(201);
+    await api('post', `/scripts/${p.id}/ping`, 'carol').send({ part: 'script' }).expect(200);
+    await api('post', `/scripts/${p.id}/ping`, 'alice').send({}).expect(200);
+    await projects().updateOne({ _id: new ObjectId(p.id), 'here.user': 'alice' }, { $set: { 'here.$.at': new Date(Date.now() - 60000) } });
+    const revs = (await api('post', `/scripts/${p.id}/ping`).send({ part: 'board' }).expect(200)).body;
+    expect(revs).toEqual({
+      metaRev: 2, script: 0, shots: 1, frames: 0, comments: 1, openComments: 1,
+      here: [{ user: 'carol', part: 'script', at: expect.any(String) }],
+    });
+    // A second ping replaces the first; the expired entry is gone.
+    await api('post', `/scripts/${p.id}/ping`, 'carol').send({ part: 'frames' }).expect(200);
+    const here = (await projects().findOne({ _id: new ObjectId(p.id) })).here;
+    expect(here.map((h) => `${h.user}:${h.part}`).sort()).toEqual(['badadib:board', 'carol:frames']);
+    expect((await api('get', `/scripts/${p.id}`).expect(200)).body.here).toBeUndefined();
+  });
+
+  test('an unknown part is refused', async () => {
+    const p = await create();
+    await api('post', `/scripts/${p.id}/ping`).send({ part: 'kitchen' }).expect(400);
+  });
+});
+
+describe('collaborators', () => {
+  test('the owner adds, changes and removes; a collaborator can leave', async () => {
+    const p = await create();
+    const added = (await share(p.id, '@Alice', 'view')).body;
+    expect(added).toEqual({ collaborators: [{ user: 'alice', role: 'view', addedAt: expect.any(String) }] });
+    expect((await share(p.id, 'alice', 'edit')).body.collaborators).toEqual([expect.objectContaining({ user: 'alice', role: 'edit' })]);
+    await share(p.id, 'bob', 'comment');
+    expect((await api('get', `/scripts/${p.id}`, 'alice').expect(200)).body.role).toBe('edit');
+    // Editors do not manage the list, nor remove others.
+    await api('put', `/scripts/${p.id}/collaborators`, 'alice').send({ user: 'carol', role: 'view' }).expect(403);
+    await api('delete', `/scripts/${p.id}/collaborators/bob`, 'alice').expect(403);
+    expect((await api('delete', `/scripts/${p.id}/collaborators/alice`, 'alice').expect(200)).body.collaborators.map((c) => c.user)).toEqual(['bob']);
+    await api('get', `/scripts/${p.id}`, 'alice').expect(404);
+    expect((await api('delete', `/scripts/${p.id}/collaborators/bob`).expect(200)).body.collaborators).toEqual([]);
+  });
+
+  test('names are checked; the owner is not a collaborator; roles are three', async () => {
+    const p = await create();
+    expect((await api('put', `/scripts/${p.id}/collaborators`).send({ user: 'X Y', role: 'view' }).expect(400)).body.field).toBe('user');
+    expect((await api('put', `/scripts/${p.id}/collaborators`).send({ user: 'badadib', role: 'view' }).expect(400)).body.field).toBe('user');
+    expect((await api('put', `/scripts/${p.id}/collaborators`).send({ user: 'alice', role: 'admin' }).expect(400)).body.field).toBe('role');
+    expect((await api('put', `/scripts/${p.id}/collaborators`).send({ user: 'alice' }).expect(400)).body.field).toBe('role');
+    expect((await api('put', `/scripts/${p.id}/collaborators`).send([]).expect(400)).body.field).toBe('user');
+  });
+
+  test('an account that does not exist is refused; when no node answers it is let in', async () => {
+    const p = await create();
+    scripts._test.setAccountCheck(async () => false);
+    expect((await api('put', `/scripts/${p.id}/collaborators`).send({ user: 'ghost', role: 'view' }).expect(400)).body.message).toBe('No such Hive account.');
+    scripts._test.setAccountCheck(async () => null);
+    await share(p.id, 'maybe', 'view');
+    scripts._test.setAccountCheck(async () => { throw new Error('down'); });
+    await share(p.id, 'maybe2', 'view');
+  });
+
+  test('at most ten', async () => {
+    const p = await create();
+    for (let i = 0; i < 10; i += 1) await share(p.id, `user${i}x`, 'view');
+    expect((await api('put', `/scripts/${p.id}/collaborators`).send({ user: 'onemore', role: 'view' }).expect(409)).body).toMatchObject({ code: 'limit', limit: 10 });
+    await share(p.id, 'user0x', 'edit'); // changing a role is not adding
+  });
+
+  test('the account check asks a node once and remembers the answer', async () => {
+    scripts._test.setAccountCheck(null);
+    const check = scripts._test.defaultAccountExists;
+    hive.hiveRpcCall.mockResolvedValueOnce([{ name: 'alice' }]);
+    expect(await check('alice')).toBe(true);
+    expect(await check('alice')).toBe(true);
+    hive.hiveRpcCall.mockResolvedValueOnce([]);
+    expect(await check('ghost')).toBe(false);
+    hive.hiveRpcCall.mockResolvedValueOnce(null);
+    expect(await check('unknown')).toBeNull();
+    hive.hiveRpcCall.mockRejectedValueOnce(new Error('down'));
+    expect(await check('unknown')).toBeNull();
+    expect(hive.hiveRpcCall).toHaveBeenCalledTimes(4);
+    expect(hive.hiveRpcCall).toHaveBeenCalledWith('condenser_api.get_accounts', [['alice']]);
+  });
+});
+
+describe('comments', () => {
+  test('commenters write and resolve their own; editors resolve any; viewers only read', async () => {
+    const p = await create();
+    await share(p.id, 'alice', 'view');
+    await share(p.id, 'bob', 'comment');
+    await share(p.id, 'carol', 'edit');
+    const c1 = (await api('post', `/scripts/${p.id}/comments`, 'bob').send({ target: { kind: 'block', id: 'b1' }, text: '  Shorter?  ' }).expect(201)).body;
+    expect(c1).toEqual({ id: expect.any(String), target: { kind: 'block', id: 'b1' }, author: 'bob', text: 'Shorter?', createdAt: expect.any(String), resolved: false, resolvedBy: '', resolvedAt: null });
+    const c2 = (await api('post', `/scripts/${p.id}/comments`).send({ target: { kind: 'project', id: 'ignored' }, text: 'Nice' }).expect(201)).body;
+    expect(c2.target).toEqual({ kind: 'project', id: '' });
+    await api('post', `/scripts/${p.id}/comments`, 'alice').send({ target: { kind: 'project' }, text: 'x' }).expect(403);
+
+    expect((await api('get', `/scripts/${p.id}/comments`, 'alice').expect(200)).body.map((c) => c.text)).toEqual(['Shorter?', 'Nice']);
+    await api('patch', `/scripts/${p.id}/comments/${c2.id}`, 'bob').send({ resolved: true }).expect(403);
+    const done = (await api('patch', `/scripts/${p.id}/comments/${c1.id}`, 'bob').send({ resolved: true }).expect(200)).body;
+    expect(done).toMatchObject({ resolved: true, resolvedBy: 'bob', resolvedAt: expect.any(String) });
+    const again = (await api('patch', `/scripts/${p.id}/comments/${c1.id}`, 'carol').send({ resolved: false }).expect(200)).body;
+    expect(again).toMatchObject({ resolved: false, resolvedBy: '', resolvedAt: null });
+    await api('patch', `/scripts/${p.id}/comments/${c2.id}`, 'carol').send({ resolved: 'yes' }).expect(400);
+    await api('patch', `/scripts/${p.id}/comments/${c2.id}`, 'alice').send({ resolved: true }).expect(403);
+  });
+
+  test('authors and the owner delete; others cannot', async () => {
+    const p = await create();
+    await share(p.id, 'bob', 'comment');
+    await share(p.id, 'carol', 'edit');
+    const c1 = (await api('post', `/scripts/${p.id}/comments`, 'bob').send({ target: { kind: 'shot', id: 's1' }, text: 'a' }).expect(201)).body;
+    const c2 = (await api('post', `/scripts/${p.id}/comments`, 'bob').send({ target: { kind: 'frame', id: 'f1' }, text: 'b' }).expect(201)).body;
+    await api('delete', `/scripts/${p.id}/comments/${c1.id}`, 'carol').expect(403);
+    await api('delete', `/scripts/${p.id}/comments/${c1.id}`, 'bob').expect(200, { ok: true });
+    await api('delete', `/scripts/${p.id}/comments/${c2.id}`).expect(200);
+    await api('delete', `/scripts/${p.id}/comments/${c2.id}`).expect(404, { message: 'No such comment.', code: 'not_found' });
+    await api('delete', `/scripts/${p.id}/comments/nope`).expect(404);
+  });
+
+  test.each([
+    [{ target: { kind: 'scene', id: 'x' }, text: 'a' }, 'target.kind'],
+    [{ text: 'a' }, 'target.kind'],
+    [{ target: { kind: 'block', id: '' }, text: 'a' }, 'target.id'],
+    [{ target: { kind: 'project' }, text: '   ' }, 'text'],
+    [{ target: { kind: 'project' }, text: 'x'.repeat(2001) }, 'text'],
+  ])('refuses %j', async (body, field) => {
+    const p = await create();
+    expect((await api('post', `/scripts/${p.id}/comments`).send(body).expect(400)).body.field).toBe(field);
+  });
+
+  test('at most 2000 a project', async () => {
+    const p = await create();
+    const projectId = new ObjectId(p.id);
+    await comments().insertMany(Array.from({ length: 2000 }, () => ({ projectId, owner: 'badadib', author: 'badadib', text: 'x', createdAt: new Date(), resolved: true })));
+    expect((await api('post', `/scripts/${p.id}/comments`).send({ target: { kind: 'project' }, text: 'x' }).expect(409)).body).toMatchObject({ code: 'limit', limit: 2000 });
+  });
+});
+
+describe('DELETE /scripts/:id', () => {
+  test('only the owner; its versions and comments go with it', async () => {
+    const p = await create();
+    const q = await create({ title: 'stays' });
+    await share(p.id, 'carol', 'edit');
+    await api('put', `/scripts/${p.id}/script`).send({ rev: 0, blocks: [block('b1')] }).expect(200);
+    await api('post', `/scripts/${p.id}/comments`).send({ target: { kind: 'project' }, text: 'x' }).expect(201);
+    await api('post', `/scripts/${q.id}/versions`).send({ label: 'q' }).expect(201);
+    await api('delete', `/scripts/${p.id}`, 'carol').expect(403);
+    await api('delete', `/scripts/${p.id}`).expect(200, { ok: true });
+    await api('get', `/scripts/${p.id}`).expect(404);
+    expect(await versions().countDocuments({ projectId: new ObjectId(p.id) })).toBe(0);
+    expect(await comments().countDocuments({ projectId: new ObjectId(p.id) })).toBe(0);
+    expect(await versions().countDocuments({ projectId: new ObjectId(q.id) })).toBe(1);
+  });
+});
+
+describe('limits per account', () => {
+  test('60 comments in 10 minutes', async () => {
+    const p = await create();
+    for (let i = 0; i < 60; i += 1) await api('post', `/scripts/${p.id}/comments`).send({ target: { kind: 'project' }, text: `c${i}` }).expect(201);
+    expect((await api('post', `/scripts/${p.id}/comments`).send({ target: { kind: 'project' }, text: 'more' }).expect(429)).body.code).toBe('too_many');
+    // Another account is not held back.
+    await share(p.id, 'bob', 'comment');
+    await api('post', `/scripts/${p.id}/comments`, 'bob').send({ target: { kind: 'project' }, text: 'mine' }).expect(201);
+  });
+
+  test('30 new projects an hour', async () => {
+    for (let i = 0; i < 30; i += 1) await create({ title: `p${i}` });
+    expect((await api('post', '/scripts').send({ title: 'p30' }).expect(429)).body.code).toBe('too_many');
+  });
+
+  test('120 writes a minute', async () => {
+    const p = await create();
+    for (let i = 0; i < 119; i += 1) await api('post', `/scripts/${p.id}/ping`).send({}).expect(200);
+    await api('post', `/scripts/${p.id}/ping`).send({}).expect(429);
+    await api('get', `/scripts/${p.id}`).expect(200); // reads are not counted
+  });
+
+  test('the window forgets old hits', async () => {
+    const p = await create();
+    const now = Date.now();
+    const spy = jest.spyOn(Date, 'now').mockReturnValue(now);
+    for (let i = 0; i < 119; i += 1) await api('post', `/scripts/${p.id}/ping`).send({}).expect(200);
+    await api('post', `/scripts/${p.id}/ping`).send({}).expect(429);
+    spy.mockReturnValue(now + 61 * 1000);
+    await api('post', `/scripts/${p.id}/ping`).send({}).expect(200);
+    spy.mockRestore();
+  });
+});
+
+describe('when something breaks', () => {
+  test('an unexpected error is a 500 with code internal', async () => {
+    jest.spyOn(scripts, 'listProjects').mockRejectedValueOnce(new Error('db gone'));
+    expect((await api('get', '/scripts').expect(500)).body).toEqual({ message: 'internal', code: 'internal' });
+  });
+
+  test('a failed index setup is logged and tried again next time', async () => {
+    const bad = { collection: () => ({ createIndex: async () => { throw new Error('no'); } }) };
+    await scripts.ensureIndexes(bad);
+    expect(console.error).toHaveBeenCalledWith('[scripts] index setup failed:', 'no');
+    await scripts.ensureIndexes(db());
+    expect((await projects().indexes()).map((i) => i.name)).toEqual(expect.arrayContaining(['owner_1_updatedAt_-1', 'collaborators.user_1_updatedAt_-1']));
+  });
+});
+
+describe('GDPR', () => {
+  async function world() {
+    const own = await create({ title: 'alice plan' }, 'alice');
+    await api('put', `/scripts/${own.id}/script`, 'alice').send({ rev: 0, blocks: [block('b1')] }).expect(200);
+    await share(own.id, 'carol', 'edit', 'alice');
+    await api('post', `/scripts/${own.id}/comments`, 'carol').send({ target: { kind: 'project' }, text: 'carol on alice' }).expect(201);
+    const theirs = await create({ title: 'carol plan' }, 'carol');
+    await share(theirs.id, 'alice', 'edit', 'carol');
+    await api('put', `/scripts/${theirs.id}/script`, 'alice').send({ rev: 0, blocks: [block('b1')] }).expect(200);
+    await api('post', `/scripts/${theirs.id}/comments`, 'alice').send({ target: { kind: 'project' }, text: 'alice on carol' }).expect(201);
+    await api('post', `/scripts/${theirs.id}/comments`, 'carol').send({ target: { kind: 'project' }, text: 'carol on carol' }).expect(201);
+    await api('post', `/scripts/${theirs.id}/ping`, 'alice').send({ part: 'script' }).expect(200);
+    return { own, theirs };
+  }
+
+  test('the export holds her projects, versions and comments, and the projects she is in', async () => {
+    const { own, theirs } = await world();
+    const out = await gdpr.exportUser(db(), 'alice');
+    const ids = (out.data.script_projects || []).map((p) => String(p._id)).sort();
+    expect(ids).toEqual([own.id, theirs.id].sort());
+    expect(out.data.script_versions).toHaveLength(2);
+    expect(out.data.script_comments.map((c) => c.text).sort()).toEqual(['alice on carol', 'carol on alice']);
+  });
+
+  test('erase: her projects go with their versions and comments; in others she is taken off', async () => {
+    const { own, theirs } = await world();
+    const res = await gdpr.deleteUser(db(), 'alice', { dryRun: false });
+    expect(res.breakdown).toMatchObject({ script_projects: 3, script_versions: 2, script_comments: 2 });
+    expect(await projects().findOne({ _id: new ObjectId(own.id) })).toBeNull();
+    const left = await projects().findOne({ _id: new ObjectId(theirs.id) });
+    expect(left.collaborators).toEqual([]);
+    expect(left.here).toEqual([]);
+    expect(await comments().find({}).map((c) => c.text).toArray()).toEqual(['carol on carol']);
+    expect(await versions().countDocuments({})).toBe(0);
+  });
+});
