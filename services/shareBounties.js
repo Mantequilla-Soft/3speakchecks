@@ -2,14 +2,20 @@
  * Share bounties ("Share & earn"): anyone funds a video, the people who share it
  * are paid for the viewers they bring.
  *
- *   1. FUNDING. Anyone sends HBD to the bounty account with the memo
+ *   1. FUNDING. Anyone sends HBD or HIVE to the bounty account with the memo
  *      `share-bounty @author/permlink`: the creator for their own video, or anybody
  *      else for any video (owner, 2026-12-01). Found by the scan here (every few
  *      minutes, and at once from POST /share-bounties/claim), verified on chain,
- *      never taken from a client. The first funding (at least SHARE_BOUNTY_MIN_HBD)
- *      opens a bounty for SHARE_BOUNTY_DAYS; later ones while it runs top it up,
- *      from anyone. A transfer that cannot fund anything (not HBD, no such video,
- *      below the minimum) is sent back, and so is money from someone else when the
+ *      never taken from a client. 3Speak Points go in through POST
+ *      /share-bounties/fund-points (services/shareBountyPoints.js): the points are
+ *      burned like any points spend and booked here once the burn is confirmed
+ *      (owner, 2026-12-20). A pool holds up to three POTS, one per currency
+ *      (HBD in `funded`, HIVE in `fundedHive`, points in `fundedPoints`), and each
+ *      pot pays out in its own currency. The first funding (at least the opening
+ *      minimum of its currency) opens a bounty for SHARE_BOUNTY_DAYS; later ones
+ *      while it runs top it up, in any currency, from anyone. A transfer that
+ *      cannot fund anything (no such video, below the minimum) is sent back, and
+ *      so is money from someone else when the
  *      creator refuses pools from others (their setting, default: accept) or the
  *      creator or post may not earn at all (reward-blocked, payout declined, hidden).
  *      The creator is told when someone else funds their video (bell + push).
@@ -27,7 +33,11 @@
  *      on any device, instead of once per connection.
  *   3. SETTLEMENT, after the window closes. Sharers are paid by views, each view
  *      worth at most SHARE_BOUNTY_MAX_PER_VIEW HBD (so one viewer cannot take a
- *      whole pool), from the pool less the fee share. 3Speak keeps SHARE_BOUNTY_FEE_PCT
+ *      whole pool), from the pool less the fee share. Every pot is split the same
+ *      way on the same views, at its own rate: HIVE at what SHARE_BOUNTY_MAX_PER_VIEW
+ *      HBD was worth in HIVE (chain price feed) when the pool first got HIVE, points
+ *      at SHARE_BOUNTY_POINTS_PER_VIEW, both locked on the pool so a sharer's rate
+ *      never moves. 3Speak keeps SHARE_BOUNTY_FEE_PCT
  *      of what is SPENT (paid out plus fee), not of the pool: a bounty nobody earned
  *      costs its funders nothing. Payouts below SHARE_BOUNTY_MIN_PAYOUT, sharers who
  *      are not real Hive accounts and everything unearned go back to the funders,
@@ -49,7 +59,9 @@
  *   SHARE_BOUNTY_DAYS               default 7
  *   SHARE_BOUNTY_FEE_PCT            default 10
  *   SHARE_BOUNTY_MIN_PAYOUT         default 0.005 (one view pays)
- *   SHARE_BOUNTY_MAX_PER_VIEW       default 0.005 (HBD per view)
+ *   SHARE_BOUNTY_MAX_PER_VIEW       default 0.005 (HBD per view; HIVE: the same worth)
+ *   SHARE_BOUNTY_MIN_POINTS         default 1000 (points to open a pool)
+ *   SHARE_BOUNTY_POINTS_PER_VIEW    default 10 (one view pays)
  *   SHARE_BOUNTIES_COLLECTION, SHARE_BOUNTY_FUNDINGS_COLLECTION, SHARE_BOUNTY_PAYOUTS_COLLECTION,
  *   SHARE_VIEWS_COLLECTION, SHARE_BOUNTY_PREFS_COLLECTION
  *                                   collection names (a test setup can keep its rows apart)
@@ -76,6 +88,8 @@ const CONFIG = {
   feePct: Math.min(90, Math.max(0, num(process.env.SHARE_BOUNTY_FEE_PCT, 10))),
   minPayout: Math.max(0.001, num(process.env.SHARE_BOUNTY_MIN_PAYOUT, 0.005)),
   maxPerView: Math.max(0.001, num(process.env.SHARE_BOUNTY_MAX_PER_VIEW, 0.005)),
+  minPoints: Math.max(1, Math.floor(num(process.env.SHARE_BOUNTY_MIN_POINTS, 1000))),
+  pointsPerView: Math.max(1, Math.floor(num(process.env.SHARE_BOUNTY_POINTS_PER_VIEW, 10))),
   intervalMin: Math.max(1, num(process.env.SHARE_BOUNTY_INTERVAL_MIN, 3)),
 };
 
@@ -110,6 +124,75 @@ const NAME_RE = /^[a-z][a-z0-9.-]{2,15}$/;
 const round3 = (n) => Math.round(n * 1000) / 1000;
 const floor3 = (n) => Math.floor(n * 1000 + 1e-6) / 1000;
 const fmt3 = (n) => round3(n).toFixed(3);
+// Amounts in a currency's own steps: 0.001 for HBD and HIVE, whole points.
+const roundTo = (n, dp) => { const f = 10 ** dp; return Math.round(n * f) / f; };
+const floorTo = (n, dp) => { const f = 10 ** dp; return Math.floor(n * f + 1e-6) / f; };
+
+/** The pots of a pool: the currency, the bounty field holding it and its decimals. */
+const POTS = {
+  HBD: { field: 'funded', dp: 3 },
+  HIVE: { field: 'fundedHive', dp: 3 },
+  POINTS: { field: 'fundedPoints', dp: 0 },
+};
+const SYMBOLS = Object.keys(POTS);
+/** What a pool holds in one currency. */
+const potOf = (b, symbol) => Number((b && b[POTS[symbol].field]) || 0);
+/** "2.000 HBD", "50.000 HIVE", "1,000 points". */
+const fmtAmount = (amount, symbol) => (symbol === 'POINTS'
+  ? `${Math.round(amount).toLocaleString('en-US')} points`
+  : `${fmt3(amount)} ${symbol}`);
+
+/* HIVE is priced off the chain's median feed (HBD per HIVE), read at most every
+ * PRICE_TTL_MS and kept when a read fails, so a node hiccup never blocks a scan
+ * once a price is known. */
+const PRICE_TTL_MS = 30 * 60 * 1000;
+let priceCache = { at: 0, price: 0 };
+function parsePrice(feed) {
+  const base = parseAsset(feed && feed.base);
+  const quote = parseAsset(feed && feed.quote);
+  if (base.symbol !== 'HBD' || quote.symbol !== 'HIVE' || !(base.amount > 0) || !(quote.amount > 0)) return 0;
+  return base.amount / quote.amount;
+}
+async function hivePrice(deps = {}) {
+  if (deps.hivePrice) return deps.hivePrice();
+  if (priceCache.price && Date.now() - priceCache.at < PRICE_TTL_MS) return priceCache.price;
+  try {
+    const price = parsePrice(await (deps.client || getClient()).call('condenser_api', 'get_current_median_history_price', []));
+    if (price > 0) priceCache = { at: Date.now(), price };
+  } catch (err) {
+    if (!priceCache.price) throw err;
+    console.warn(`[share-bounty] price feed read failed (${err.message}), keeping the last price`);
+  }
+  if (!priceCache.price) throw new Error('no HIVE price');
+  return priceCache.price;
+}
+/** The HIVE terms at a price: what a view pays and what opens a pool. */
+function hiveRatesAt(price) {
+  if (!(price > 0)) return null;
+  return { perView: Math.max(0.001, round3(CONFIG.maxPerView / price)), minOpen: Math.max(0.001, round3(CONFIG.minHbd / price)) };
+}
+/** The HIVE terms from the last price read, or null; never waits (the routes' terms). */
+function cachedHiveRates() {
+  if (!priceCache.price || Date.now() - priceCache.at > PRICE_TTL_MS) hivePrice().catch(() => undefined);
+  return hiveRatesAt(priceCache.price);
+}
+
+/**
+ * A pot's terms on one pool: what one view pays (`perView`), the smallest payout
+ * (`minPayout`: one view) and its decimals. HIVE and points use the rate locked on
+ * the pool when it first got that currency; pools from before carry none.
+ */
+function rateOf(b, symbol) {
+  if (symbol === 'HIVE') {
+    const perView = Number(b && b.hivePerView) || 0;
+    return { perView, minPayout: perView, dp: 3 };
+  }
+  if (symbol === 'POINTS') {
+    const perView = Number(b && b.pointsPerView) || CONFIG.pointsPerView;
+    return { perView, minPayout: perView, dp: 0 };
+  }
+  return { perView: CONFIG.maxPerView, minPayout: CONFIG.minPayout, dp: 3 };
+}
 
 /** The memo that funds a video. */
 const memoFor = (author, permlink) => `share-bounty @${author}/${permlink}`;
@@ -223,7 +306,7 @@ async function notifyCreator(f, video) {
     const push = require('../utils/webPush');
     await push.sendToUser(f.author, {
       title: `@${f.from} funded Share & earn on your video`,
-      body: `${fmt3(f.amount)} HBD for the people who share "${(video && video.title) || f.permlink}"`,
+      body: `${fmtAmount(f.amount, f.symbol || 'HBD')} for the people who share "${(video && video.title) || f.permlink}"`,
       url: `/watch?v=${f.author}/${f.permlink}`,
       tag: `share-funded:${f._id}`,
     });
@@ -265,6 +348,9 @@ async function creditTransfer(db, entry, deps = {}) {
   if (!target) return 'ignored';
 
   const asset = parseAsset(t.amount);
+  // HIVE is priced BEFORE the row is written: a price that cannot be read fails
+  // the scan, which reads this transfer again next run (a written row would stop it).
+  const hiveRates = asset.symbol === 'HIVE' && asset.amount > 0 ? hiveRatesAt(await hivePrice(deps)) : null;
   const at = e.timestamp ? new Date(`${e.timestamp}Z`) : new Date();
   const f = {
     _id: e.trx_id, from: String(t.from || '').toLowerCase(), amount: round3(asset.amount), symbol: asset.symbol,
@@ -278,14 +364,39 @@ async function creditTransfer(db, entry, deps = {}) {
     throw err;
   }
 
-  if (asset.symbol !== 'HBD' || !(f.amount > 0)) { await queueReturn(db, f, 'only_hbd'); return 'returned'; }
+  if ((asset.symbol !== 'HBD' && asset.symbol !== 'HIVE') || !(f.amount > 0)) { await queueReturn(db, f, 'only_hbd_or_hive'); return 'returned'; }
   const video = await (deps.resolveVideo || resolveVideo)(db, target.author, target.permlink);
   if (!video) { await queueReturn(db, f, 'no_such_video'); return 'returned'; }
-  const fromOther = f.from !== target.author;
-  if (fromOther) {
+  if (f.from !== target.author) {
     const refused = await othersRefusedFor(db, target.author, video, deps);
     if (refused) { await queueReturn(db, f, refused); return 'returned'; }
   }
+  const how = await creditFunding(db, f, video, { hiveRates }, deps);
+  if (how === 'below_the_minimum') { await queueReturn(db, f, 'below_the_minimum'); return 'returned'; }
+  return how;
+}
+
+/** What it takes to open a pool in a currency (null: HIVE without a price). */
+function minOpenOf(symbol, { hiveRates } = {}) {
+  if (symbol === 'HIVE') return hiveRates ? hiveRates.minOpen : null;
+  if (symbol === 'POINTS') return CONFIG.minPoints;
+  return CONFIG.minHbd;
+}
+
+/**
+ * Put one checked funding row (`f`, already in FUNDINGS with status 'new') into
+ * the video's running pool, or open one with it. Any currency tops up a running
+ * pool; opening takes the currency's minimum. The first HIVE or points of a pool
+ * lock that pot's rate (rateOf). Returns 'opened' | 'topped_up', or
+ * 'below_the_minimum' (nothing credited: the caller returns the money).
+ */
+async function creditFunding(db, f, video, { hiveRates } = {}, deps = {}) {
+  const pot = POTS[f.symbol];
+  if (!pot) throw new Error(`no pot for ${f.symbol}`);
+  const fromOther = f.from !== f.author;
+  const locks = {};
+  if (f.symbol === 'HIVE' && hiveRates) locks.hivePerView = hiveRates.perView;
+  if (f.symbol === 'POINTS') locks.pointsPerView = CONFIG.pointsPerView;
   const credited = async (bountyId, how) => {
     await db.collection(FUNDINGS).updateOne({ _id: f._id }, { $set: { status: 'credited', bountyId } });
     if (fromOther) await (deps.notifyCreator || notifyCreator)(f, video);
@@ -297,17 +408,25 @@ async function creditTransfer(db, entry, deps = {}) {
   // becomes a top-up of the winner.
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const topped = await bounties.findOneAndUpdate(
-      { author: target.author, permlink: target.permlink, status: 'active' },
-      { $inc: { funded: f.amount, fundings: 1 }, $addToSet: { funders: f.from }, $set: { updatedAt: new Date() } },
+      { author: f.author, permlink: f.permlink, status: 'active' },
+      { $inc: { [pot.field]: f.amount, fundings: 1 }, $addToSet: { funders: f.from }, $set: { updatedAt: new Date() } },
       { returnDocument: 'after' },
     );
     const doc = topped && (topped.value !== undefined ? topped.value : topped);
-    if (doc && doc._id) return credited(doc._id, 'topped_up');
-    if (f.amount < CONFIG.minHbd) { await queueReturn(db, f, 'below_the_minimum'); return 'returned'; }
-    const startsAt = at;
+    if (doc && doc._id) {
+      // The first of a currency on this pool sets its rate; a later one never moves it.
+      for (const [k, v] of Object.entries(locks)) {
+        if (!doc[k]) await bounties.updateOne({ _id: doc._id, [k]: { $exists: false } }, { $set: { [k]: v } });
+      }
+      return credited(doc._id, 'topped_up');
+    }
+    const min = minOpenOf(f.symbol, { hiveRates });
+    if (min === null || f.amount < min) return 'below_the_minimum';
+    const startsAt = f.at;
     const bounty = {
-      author: target.author, permlink: target.permlink, funder: f.from, funders: [f.from], ...video,
-      funded: f.amount, fundings: 1, startsAt, endsAt: new Date(startsAt.getTime() + CONFIG.days * DAY_MS),
+      author: f.author, permlink: f.permlink, funder: f.from, funders: [f.from], ...video,
+      funded: 0, fundedHive: 0, fundedPoints: 0, [pot.field]: f.amount, ...locks,
+      fundings: 1, startsAt, endsAt: new Date(startsAt.getTime() + CONFIG.days * DAY_MS),
       feePct: CONFIG.feePct, status: 'active', createdAt: new Date(), updatedAt: new Date(),
     };
     try {
@@ -318,6 +437,95 @@ async function creditTransfer(db, entry, deps = {}) {
     }
   }
   throw new Error(`could not credit ${f._id}`);
+}
+
+/** A points funding that cannot go in: the spend refunds the points. */
+class ShareFundError extends Error {
+  constructor(status, code, message) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+const POINTS_REFUSALS = {
+  no_such_video: [404, 'That video cannot be found.'],
+  creator_declined: [409, 'This creator does not take pools from others.'],
+  not_open_to_pools: [409, 'This video cannot have a pool.'],
+  below_the_minimum: [409, 'That is below what it takes to open a pool.'],
+  invalid: [400, 'Points come in whole numbers.'],
+};
+const shareFundError = (code) => new ShareFundError(POINTS_REFUSALS[code][0], code, POINTS_REFUSALS[code][1]);
+
+/**
+ * Whether `user` may put `amount` points into the pool of author/permlink, checked
+ * BEFORE the burn so a refusal costs nothing. Returns the video, or throws a
+ * ShareFundError. The completer checks again (a setting may change meanwhile).
+ */
+async function checkPointsFunding(db, { user, author, permlink, amount }, deps = {}) {
+  if (!Number.isInteger(amount) || amount < 1 || amount > 10000000) throw shareFundError('invalid');
+  const video = await (deps.resolveVideo || resolveVideo)(db, author, permlink);
+  if (!video) throw shareFundError('no_such_video');
+  if (user !== author) {
+    const refused = await othersRefusedFor(db, author, video, deps);
+    if (refused) throw shareFundError(refused);
+  }
+  if (amount < CONFIG.minPoints) {
+    const running = await db.collection(BOUNTIES).countDocuments({ author, permlink, status: 'active' }, { limit: 1 });
+    if (!running) throw shareFundError('below_the_minimum');
+  }
+  return video;
+}
+
+/**
+ * Book a paid points spend into the pool: exactly once per spend id (the funding
+ * row's _id is `points:<spendId>`). Throws ShareFundError when it cannot go in any
+ * more, so the points spend refunds. Returns { outcome: 'opened' | 'topped_up' }.
+ */
+async function creditPointsFunding(db, { spendId, from, amount, author, permlink }, deps = {}) {
+  const user = String(from).toLowerCase();
+  const f = {
+    _id: `points:${spendId}`, from: user, amount: Math.floor(Number(amount)), symbol: 'POINTS', spendId: String(spendId),
+    memo: '', author, permlink, at: deps.now || new Date(), status: 'new', createdAt: new Date(),
+  };
+  try {
+    await db.collection(FUNDINGS).insertOne(f);
+  } catch (err) {
+    if (!(err && err.code === 11000)) throw err;
+    const prev = await db.collection(FUNDINGS).findOne({ _id: f._id });
+    if (prev && prev.status === 'credited') return { outcome: prev.outcome || 'topped_up' };
+    throw shareFundError(prev && prev.reason && POINTS_REFUSALS[prev.reason] ? prev.reason : 'not_open_to_pools');
+  }
+  const refuse = async (code) => {
+    await db.collection(FUNDINGS).updateOne({ _id: f._id }, { $set: { status: 'refused', reason: code } });
+    throw shareFundError(code);
+  };
+  let video;
+  try {
+    video = await checkPointsFunding(db, { user, author, permlink, amount: f.amount }, deps);
+  } catch (err) {
+    if (err instanceof ShareFundError) return refuse(err.code);
+    throw err;
+  }
+  const how = await creditFunding(db, f, video, {}, deps);
+  if (how === 'below_the_minimum') return refuse('below_the_minimum');
+  await db.collection(FUNDINGS).updateOne({ _id: f._id }, { $set: { outcome: how } });
+  return { outcome: how };
+}
+
+/** A points burn that failed on chain after a fast answer: its points leave the pool again. */
+async function undoPointsFunding(db, spendId) {
+  const res = await db.collection(FUNDINGS).findOneAndUpdate(
+    { _id: `points:${spendId}`, status: 'credited' },
+    { $set: { status: 'reversed', reversedAt: new Date() } },
+  );
+  const f = res && (res.value !== undefined ? res.value : res);
+  if (!f || !f._id) return false;
+  await db.collection(BOUNTIES).updateOne(
+    { _id: f.bountyId, status: 'active' },
+    { $inc: { fundedPoints: -f.amount, fundings: -1 }, $set: { updatedAt: new Date() } },
+  );
+  return true;
 }
 
 /* Where the last scan reached, in memory: after a restart the first scan reads
@@ -355,42 +563,60 @@ function fundersOf(bounty) {
   return bounty.funder ? [bounty.funder] : [];
 }
 
+/** A funder's entry per currency: `amount` is HBD (as before HIVE and points existed). */
+const CONTRIBUTION_KEY = { HBD: 'amount', HIVE: 'hive', POINTS: 'points' };
+
 /**
  * What each account put into each bounty, from the credited funding rows:
- * Map(String(bountyId) -> [{ name, amount }], biggest first). One read for a list.
+ * Map(String(bountyId) -> [{ name, amount, hive, points }]), biggest first (HBD,
+ * then HIVE, then points). One read for a list.
  */
 async function contributions(db, bountyIds) {
   const out = new Map();
   if (!bountyIds.length) return out;
   const rows = await db.collection(FUNDINGS).aggregate([
     { $match: { bountyId: { $in: bountyIds }, status: 'credited' } },
-    { $group: { _id: { b: '$bountyId', from: '$from' }, amount: { $sum: '$amount' } } },
+    { $group: { _id: { b: '$bountyId', from: '$from', symbol: '$symbol' }, amount: { $sum: '$amount' } } },
   ]).toArray();
+  const byKey = new Map();
   for (const r of rows) {
     const k = String(r._id.b);
+    const key = CONTRIBUTION_KEY[r._id.symbol || 'HBD'];
+    if (!key) continue;
     if (!out.has(k)) out.set(k, []);
-    out.get(k).push({ name: r._id.from, amount: round3(r.amount) });
+    const id = `${k}\u0000${r._id.from}`;
+    let entry = byKey.get(id);
+    if (!entry) {
+      entry = { name: r._id.from, amount: 0, hive: 0, points: 0 };
+      byKey.set(id, entry);
+      out.get(k).push(entry);
+    }
+    entry[key] = key === 'points' ? Math.round(entry[key] + r.amount) : round3(entry[key] + r.amount);
   }
-  for (const list of out.values()) list.sort((a, b) => b.amount - a.amount || a.name.localeCompare(b.name));
+  for (const list of out.values()) {
+    list.sort((a, b) => b.amount - a.amount || b.hive - a.hive || b.points - a.points || a.name.localeCompare(b.name));
+  }
   return out;
 }
 
 /**
  * The refund split by what each funder put in. Pure. Each share is rounded down to
- * 0.001 and the remainder goes to the biggest funder, so the parts add up to the
- * refund exactly. `parts` is [{ name, amount }]; nothing to split = [].
+ * the currency's step (0.001, or a whole point with `dp` 0) and the remainder goes
+ * to the biggest funder, so the parts add up to the refund exactly. `parts` is
+ * [{ name, amount }]; nothing to split = [].
  */
-function splitRefund(refund, parts) {
+function splitRefund(refund, parts, dp = 3) {
+  const step = 10 ** -dp;
   const total = parts.reduce((n, p) => n + p.amount, 0);
-  if (!(refund >= 0.001) || !(total > 0)) return [];
+  if (!(refund >= step - 1e-9) || !(total > 0)) return [];
   const byName = new Map();
   for (const p of parts) byName.set(p.name, (byName.get(p.name) || 0) + p.amount);
   const list = [...byName.entries()].map(([name, amount]) => ({ name, amount }))
     .sort((a, b) => b.amount - a.amount || a.name.localeCompare(b.name));
-  const shares = list.map((p) => ({ to: p.name, amount: floor3((refund * p.amount) / total) }));
-  const rest = round3(refund - shares.reduce((n, s) => n + s.amount, 0));
-  shares[0].amount = round3(shares[0].amount + rest);
-  return shares.filter((s) => s.amount >= 0.001);
+  const shares = list.map((p) => ({ to: p.name, amount: floorTo((refund * p.amount) / total, dp) }));
+  const rest = roundTo(refund - shares.reduce((n, s) => n + s.amount, 0), dp);
+  shares[0].amount = roundTo(shares[0].amount + rest, dp);
+  return shares.filter((s) => s.amount >= step - 1e-9);
 }
 
 /**
@@ -432,22 +658,26 @@ async function tally(db, bounty, { until } = {}) {
 /**
  * The split for a pool and a tally. Pure: used for the live estimate and the
  * settlement alike, so what a sharer is shown is what the settlement would pay.
- * `valid` limits payees to names known to be real accounts.
+ * `valid` limits payees to names known to be real accounts. `rate` is the pot's
+ * terms (rateOf): what a view pays, the smallest payout and the decimals; HBD by
+ * default.
  */
-function plan(funded, sharers, { valid } = {}) {
+function plan(funded, sharers, { valid, rate } = {}) {
+  const { perView, minPayout, dp } = rate || rateOf(null, 'HBD');
   const fee = CONFIG.feePct / 100;
   const net = funded * (1 - fee);
   const payees = sharers.filter((s) => s.weight > 0 && (!valid || valid.has(s.sharer)));
   const totalWeight = payees.reduce((n, s) => n + s.weight, 0);
-  const capped = totalWeight * CONFIG.maxPerView <= net;
+  // A pot without a rate (HIVE on a pool from before the rate was kept) splits by share alone.
+  const capped = perView > 0 && totalWeight * perView <= net;
   const rewards = [];
   for (const s of payees) {
-    const amount = floor3(capped ? s.weight * CONFIG.maxPerView : (net * s.weight) / totalWeight);
-    if (amount >= CONFIG.minPayout) rewards.push({ to: s.sharer, amount, views: s.views, weight: s.weight });
+    const amount = floorTo(capped ? s.weight * perView : (net * s.weight) / totalWeight, dp);
+    if (amount >= minPayout - 1e-9 && amount > 0) rewards.push({ to: s.sharer, amount, views: s.views, weight: s.weight });
   }
-  const paid = round3(rewards.reduce((n, r) => n + r.amount, 0));
-  const feeAmount = fee > 0 ? Math.min(round3((paid * fee) / (1 - fee)), round3(funded - paid)) : 0;
-  const refund = Math.max(0, round3(funded - paid - feeAmount));
+  const paid = roundTo(rewards.reduce((n, r) => n + r.amount, 0), dp);
+  const feeAmount = fee > 0 ? Math.min(roundTo((paid * fee) / (1 - fee), dp), roundTo(funded - paid, dp)) : 0;
+  const refund = Math.max(0, roundTo(funded - paid - feeAmount, dp));
   return { rewards, paid, fee: feeAmount, refund };
 }
 
@@ -500,46 +730,68 @@ async function settleDue(db = getDb(), deps = {}) {
       console.warn(`[share-bounty] ${b.author}/${b.permlink}: account check failed (${err.message}), settling next run`);
       continue;
     }
-    const p = plan(b.funded, t.sharers, { valid });
-    const ops = p.rewards.map((r) => ({
-      updateOne: {
-        filter: { _id: `${b._id}:reward:${r.to}` },
-        update: {
-          $setOnInsert: {
-            kind: 'reward', bountyId: b._id, to: r.to, amount: r.amount, symbol: 'HBD',
-            memo: `3Speak Share & earn: your reward for sharing @${b.author}/${b.permlink}`,
-            views: r.views, status: 'pending', attempts: 0, createdAt: new Date(),
-          },
-        },
-        upsert: true,
-      },
-    }));
-    // What nobody earned goes back to everyone who put money in, by what each put in.
-    const parts = (await contributions(db, [b._id])).get(String(b._id)) || [{ name: b.funder, amount: b.funded }];
-    const refunds = splitRefund(p.refund, parts);
-    for (const r of refunds) {
-      ops.push({
-        updateOne: {
-          filter: { _id: `${b._id}:refund:${r.to}` },
-          update: {
-            $setOnInsert: {
-              kind: 'refund', bountyId: b._id, to: r.to, amount: r.amount, symbol: 'HBD',
-              memo: `3Speak Share & earn: the unused part of what you put into the pool for @${b.author}/${b.permlink}`,
-              status: 'pending', attempts: 0, createdAt: new Date(),
+    const ops = [];
+    const bySymbol = {};
+    const parts = (await contributions(db, [b._id])).get(String(b._id)) || [];
+    const ref = `share:${b.author}/${b.permlink}`;
+    // One plan per pot, on the same views. HBD rows keep their ids from before
+    // the other pots existed (a pool settling across a deploy re-plans onto them).
+    for (const symbol of SYMBOLS) {
+      const funded = potOf(b, symbol);
+      if (!(funded > 0)) continue;
+      const rate = rateOf(b, symbol);
+      const p = plan(funded, t.sharers, { valid, rate });
+      const tag = symbol === 'HBD' ? '' : `${symbol.toLowerCase()}:`;
+      for (const r of p.rewards) {
+        ops.push({
+          updateOne: {
+            filter: { _id: `${b._id}:reward:${tag}${r.to}` },
+            update: {
+              $setOnInsert: {
+                kind: 'reward', bountyId: b._id, to: r.to, amount: r.amount, symbol, ref,
+                memo: `3Speak Share & earn: your reward for sharing @${b.author}/${b.permlink}`,
+                views: r.views, status: 'pending', attempts: 0, createdAt: new Date(),
+              },
             },
+            upsert: true,
           },
-          upsert: true,
-        },
-      });
+        });
+      }
+      // What nobody earned goes back to everyone who put this currency in, by what each put in.
+      const key = CONTRIBUTION_KEY[symbol];
+      let own = parts.map((x) => ({ name: x.name, amount: x[key] || 0 })).filter((x) => x.amount > 0);
+      if (!own.length && symbol === 'HBD' && b.funder) own = [{ name: b.funder, amount: funded }];
+      const refunds = splitRefund(p.refund, own, rate.dp);
+      for (const r of refunds) {
+        ops.push({
+          updateOne: {
+            filter: { _id: `${b._id}:refund:${tag}${r.to}` },
+            update: {
+              $setOnInsert: {
+                kind: 'refund', bountyId: b._id, to: r.to, amount: r.amount, symbol, ref,
+                memo: `3Speak Share & earn: the unused part of what you put into the pool for @${b.author}/${b.permlink}`,
+                status: 'pending', attempts: 0, createdAt: new Date(),
+              },
+            },
+            upsert: true,
+          },
+        });
+      }
+      bySymbol[symbol] = { sharers: p.rewards.length, paid: p.paid, fee: p.fee, refund: p.refund, refunds: refunds.length, refundTo: refunds.map((r) => r.to) };
     }
     if (ops.length) await db.collection(PAYOUTS).bulkWrite(ops, { ordered: false });
+    const hbd = bySymbol.HBD || { sharers: 0, paid: 0, fee: 0, refund: 0, refunds: 0 };
     await bounties.updateOne({ _id: b._id }, {
       $set: {
         status: 'settled', settledAt: new Date(), updatedAt: new Date(),
-        result: { views: t.views, weight: t.weight, sharers: p.rewards.length, paid: p.paid, fee: p.fee, refund: p.refund, refunds: refunds.length },
+        result: {
+          views: t.views, weight: t.weight, sharers: hbd.sharers, paid: hbd.paid, fee: hbd.fee, refund: hbd.refund, refunds: hbd.refunds,
+          bySymbol: Object.fromEntries(Object.entries(bySymbol).map(([k, v]) => [k, { sharers: v.sharers, paid: v.paid, fee: v.fee, refund: v.refund, refunds: v.refunds }])),
+        },
       },
     });
-    console.log(`[share-bounty] settled ${b.author}/${b.permlink}: ${t.views} views, ${fmt3(p.paid)} HBD to ${p.rewards.length} sharer(s), fee ${fmt3(p.fee)}, ${fmt3(p.refund)} back to ${refunds.map((r) => `@${r.to}`).join(', ') || 'nobody'}`);
+    const said = Object.entries(bySymbol).map(([k, v]) => `${fmtAmount(v.paid, k)} to ${v.sharers} sharer(s), fee ${fmtAmount(v.fee, k)}, ${fmtAmount(v.refund, k)} back to ${v.refundTo.map((n) => `@${n}`).join(', ') || 'nobody'}`);
+    console.log(`[share-bounty] settled ${b.author}/${b.permlink}: ${t.views} views; ${said.join('; ') || 'nothing in it'}`);
     settled += 1;
   }
   return settled;
@@ -571,18 +823,61 @@ async function endEarly(db, { author, permlink, by, now = new Date() }) {
   return { ok: true, bounty: doc };
 }
 
-/** Send what is pending. Claim-then-send per row, like the ad payouts. */
+/**
+ * Pay the pending points rows: into the points ledger (rewards as 'payout', the
+ * unused part as 'refund'), never a Hive transfer. Claim-then-apply per row, so a
+ * row is applied once; one stopped between the two is left `sending` and goes to
+ * review like a transfer. Waits while points are off on this instance.
+ */
+async function payPointsPending(db, deps = {}) {
+  // Loaded here: the service runs without the points module wherever points are off.
+  /* eslint-disable global-require */
+  const enabled = deps.pointsEnabled || require('./points/config').pointsEnabled;
+  if (!enabled()) return 0;
+  const apply = deps.applyPoints || require('./points/points').applyPointsNow;
+  /* eslint-enable global-require */
+  const payouts = db.collection(PAYOUTS);
+  const rows = await payouts.find({ status: 'pending', symbol: 'POINTS' }).limit(200).toArray();
+  let paid = 0;
+  for (const p of rows) {
+    const claim = await payouts.findOneAndUpdate(
+      { _id: p._id, status: 'pending' },
+      { $set: { status: 'sending', sendStartedAt: new Date() }, $inc: { attempts: 1 } },
+      { returnDocument: 'after' },
+    );
+    const row = claim && (claim.value !== undefined ? claim.value : claim);
+    if (!row || row.status !== 'sending') continue;
+    try {
+      await apply(new Map([[row.to, Math.floor(row.amount)]]), row.kind === 'reward' ? 'payout' : 'refund', row.ref || 'share');
+      await payouts.updateOne({ _id: row._id }, { $set: { status: 'paid', paidAt: new Date() }, $unset: { lastError: '' } });
+      paid += 1;
+    } catch (err) {
+      // Not applied (the store refused): safe to try again.
+      await payouts.updateOne({ _id: row._id }, {
+        $set: { status: (row.attempts || 1) >= PAYOUT_MAX_ATTEMPTS ? 'review' : 'pending', lastError: String(err && err.message).slice(0, 300), lastTriedAt: new Date() },
+      });
+      console.error(`[share-bounty] ${row.amount} points to @${row.to} failed (attempt ${row.attempts}): ${err && err.message}`);
+    }
+  }
+  return paid;
+}
+
+/** Send what is pending. Claim-then-send per row, like the ad payouts. Points rows go to the ledger (payPointsPending). */
 async function payPending(db = getDb(), deps = {}) {
   const payouts = db.collection(PAYOUTS);
   await payouts.updateMany(
     { status: 'sending', sendStartedAt: { $lt: new Date(Date.now() - STALE_SENDING_MS) } },
-    { $set: { status: 'review', lastError: 'interrupted while sending: check the chain before resending' } },
+    { $set: { status: 'review', lastError: 'interrupted while sending: check the chain (or the points ledger) before resending' } },
   );
-  const pending = await payouts.find({ status: 'pending' }).limit(200).toArray();
-  if (!pending.length) return { sent: 0, dryRun: !ACTIVE_KEY && !deps.client };
+  const pointsPaid = await payPointsPending(db, deps).catch((e) => {
+    console.error('[share-bounty] points payouts failed:', e && e.message);
+    return 0;
+  });
+  const pending = await payouts.find({ status: 'pending', symbol: { $ne: 'POINTS' } }).limit(200).toArray();
+  if (!pending.length) return { sent: 0, pointsPaid, dryRun: !ACTIVE_KEY && !deps.client };
   if (!ACTIVE_KEY && !deps.client) {
-    console.log(`[share-bounty] DRY RUN: ${pending.length} transfer(s) totalling ${fmt3(pending.reduce((n, p) => n + p.amount, 0))} would be sent from @${CONFIG.account}`);
-    return { sent: 0, dryRun: true };
+    console.log(`[share-bounty] DRY RUN: ${pending.length} transfer(s) totalling ${SYMBOLS.filter((k) => k !== 'POINTS').map((k) => fmtAmount(pending.filter((p) => p.symbol === k).reduce((n, p) => n + p.amount, 0), k)).join(' + ')} would be sent from @${CONFIG.account}`);
+    return { sent: 0, pointsPaid, dryRun: true };
   }
   const client = deps.client || getClient();
   const key = deps.key || PrivateKey.fromString(ACTIVE_KEY);
@@ -647,7 +942,7 @@ async function payPending(db = getDb(), deps = {}) {
       console.error(`[share-bounty] transfer to @${row.to} failed (attempt ${row.attempts}): ${err && err.message}`);
     }
   }
-  return { sent, dryRun: false };
+  return { sent, pointsPaid, dryRun: false };
 }
 
 let running = false;
@@ -681,9 +976,14 @@ function schedule() {
 }
 
 module.exports = {
-  CONFIG, BOUNTIES, FUNDINGS, PAYOUTS, VIEWS, PREFS,
+  CONFIG, BOUNTIES, FUNDINGS, PAYOUTS, VIEWS, PREFS, POTS, SYMBOLS,
   memoFor, parseMemo, resolveVideo, creditTransfer, scanFundings, tally, plan, settleDue, payPending,
   runOnce, schedule, ensureIndexes,
   getPrefs, setPrefs, othersRefusedFor, fundersOf, contributions, splitRefund, endEarly, notifyCreator,
-  _test: { reset() { coveredUntilMs = 0; scanning = null; running = false; indexesEnsured = false; } },
+  potOf, rateOf, fmtAmount, hivePrice, hiveRatesAt, cachedHiveRates, parsePrice,
+  ShareFundError, checkPointsFunding, creditPointsFunding, undoPointsFunding,
+  _test: {
+    reset() { coveredUntilMs = 0; scanning = null; running = false; indexesEnsured = false; priceCache = { at: 0, price: 0 }; },
+    setPrice(price) { priceCache = { at: Date.now(), price }; },
+  },
 };
