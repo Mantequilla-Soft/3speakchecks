@@ -17,8 +17,17 @@
  * sooner, never invent one. Figures for a running bounty are estimates from the
  * views counted so far; the settlement after the window closes uses the same split.
  *
- * Every bounty carries `funders`: [{ name, amount }], biggest first. Funders are
- * public (their transfers are on chain anyway) and earn nothing from their pool.
+ * Every bounty carries `funders`: [{ name, amount, hive, points }] (amount = HBD),
+ * biggest first. Funders are public (their transfers and burns are on chain anyway)
+ * and earn nothing from their pool.
+ *
+ * Pools hold HBD, HIVE and 3Speak Points (owner, 2026-12-20). The flat `funded`,
+ * `estRemaining` and `myEstimate` stay HBD only, as before; `pots` has every
+ * currency the pool holds: { HBD?, HIVE?, POINTS? } each { funded, perView,
+ * estRemaining, myEstimate? }, and `viewsLeft` is how many more views it pays for.
+ * The terms carry `currencies`: what opens a pool and what a view pays, per
+ * currency (HIVE from the chain price feed, null until it is read). Points go in
+ * through POST /share-bounties/fund-points (routes/shareBountyPoints.js).
  * The creator is told in the bell when someone else funds their video (fundingSource).
  */
 const express = require('express');
@@ -27,6 +36,7 @@ const { getDb } = require('../utils/db');
 const { isHiddenSync } = require('../utils/hiddenCreators');
 const { proveProgressUser } = require('../utils/progressVouch');
 const sb = require('../services/shareBounties');
+const { pointsEnabled } = require('../services/points/config');
 
 const router = express.Router();
 
@@ -59,20 +69,44 @@ const writeLimiter = rateLimit({
   message: { success: false, error: 'Too many requests' },
 });
 
-const terms = () => ({
-  enabled: sb.CONFIG.enabled,
-  account: sb.CONFIG.account,
-  minHbd: sb.CONFIG.minHbd,
-  days: sb.CONFIG.days,
-  feePct: sb.CONFIG.feePct,
-});
+const terms = () => {
+  const hive = sb.cachedHiveRates();
+  return {
+    enabled: sb.CONFIG.enabled,
+    account: sb.CONFIG.account,
+    minHbd: sb.CONFIG.minHbd,
+    days: sb.CONFIG.days,
+    feePct: sb.CONFIG.feePct,
+    currencies: {
+      HBD: { minOpen: sb.CONFIG.minHbd, perView: sb.CONFIG.maxPerView },
+      HIVE: { minOpen: hive ? hive.minOpen : null, perView: hive ? hive.perView : null },
+      POINTS: { minOpen: sb.CONFIG.minPoints, perView: sb.CONFIG.pointsPerView, enabled: pointsEnabled() },
+    },
+  };
+};
 
 /** A running bounty as the app shows it, with the estimate from views so far. */
 async function view(db, b, { sharer, funders } = {}) {
   const list = funders || (await sb.contributions(db, [b._id])).get(String(b._id))
     || sb.fundersOf(b).map((name) => ({ name, amount: null }));
   const t = await sb.tally(db, b);
-  const p = sb.plan(b.funded, t.sharers);
+  const p = sb.plan(b.funded || 0, t.sharers);
+  // Every pot on the same views, each at its own rate.
+  const pots = {};
+  let viewsLeft = 0;
+  for (const symbol of sb.SYMBOLS) {
+    const funded = sb.potOf(b, symbol);
+    if (!(funded > 0)) continue;
+    const rate = sb.rateOf(b, symbol);
+    const pp = symbol === 'HBD' ? p : sb.plan(funded, t.sharers, { rate });
+    const pot = { funded, perView: rate.perView || null, estRemaining: pp.refund };
+    if (sharer) {
+      const r = pp.rewards.find((x) => x.to === sharer);
+      pot.myEstimate = r ? r.amount : 0;
+    }
+    pots[symbol] = pot;
+    if (rate.perView > 0) viewsLeft += pp.refund / rate.perView;
+  }
   const out = {
     id: String(b._id),
     author: b.author,
@@ -80,8 +114,9 @@ async function view(db, b, { sharer, funders } = {}) {
     title: b.title || '',
     thumbnail: b.thumbnail || '',
     short: !!b.short,
-    funded: b.funded,
+    funded: b.funded || 0,
     funders: list,
+    pots,
     endedEarly: !!b.endedEarly,
     startsAt: b.startsAt,
     endsAt: b.endsAt,
@@ -90,6 +125,7 @@ async function view(db, b, { sharer, funders } = {}) {
     sharers: t.sharers.length,
     // What is still up for grabs if nobody else brought a viewer.
     estRemaining: p.refund,
+    viewsLeft: Math.floor(viewsLeft + 1e-9),
   };
   if (sharer) {
     const mine = t.sharers.find((s) => s.sharer === sharer);
@@ -115,7 +151,8 @@ router.get('/share-bounties', limiter, async (req, res) => {
       const funders = await sb.contributions(db, visible.map((b) => b._id));
       const bounties = [];
       for (const b of visible) bounties.push((await view(db, b, { funders: funders.get(String(b._id)) })).out);
-      bounties.sort((a, b) => b.estRemaining - a.estRemaining || new Date(a.endsAt) - new Date(b.endsAt));
+      // Most views left to pay for first, whatever the currency.
+      bounties.sort((a, b) => b.viewsLeft - a.viewsLeft || b.estRemaining - a.estRemaining || new Date(a.endsAt) - new Date(b.endsAt));
       listCache = { at: Date.now(), body: bounties };
     }
     return res.json({ success: true, ...terms(), bounties: listCache.body.slice(0, limit) });
@@ -154,7 +191,8 @@ router.get('/share-bounties/sharer/:name', limiter, async (req, res) => {
   const name = String(req.params.name || '').toLowerCase().replace(/^@/, '');
   if (!ACCOUNT_RE.test(name)) return res.status(400).json({ success: false, error: 'Invalid account' });
   try {
-    if (!sb.CONFIG.enabled) return res.json({ success: true, ...terms(), totals: { pending: 0, paid: 0 }, active: [], paid: [] });
+    const zeros = () => Object.fromEntries(sb.SYMBOLS.map((k) => [k, { pending: 0, paid: 0 }]));
+    if (!sb.CONFIG.enabled) return res.json({ success: true, ...terms(), totals: { pending: 0, paid: 0 }, totalsBy: zeros(), active: [], paid: [] });
     const db = getDb();
     // The running bounties this sharer brought somebody to.
     const viewed = await db.collection(sb.VIEWS).aggregate([
@@ -173,7 +211,7 @@ router.get('/share-bounties/sharer/:name', limiter, async (req, res) => {
         if (out.myViews > 0) active.push(out);
       }
     }
-    active.sort((a, b) => b.myEstimate - a.myEstimate);
+    active.sort((a, b) => b.myEstimate - a.myEstimate || b.myViews - a.myViews);
 
     const paidRows = await db.collection(sb.PAYOUTS).find({ to: name, kind: 'reward' })
       .sort({ createdAt: -1 }).limit(100).toArray();
@@ -182,14 +220,20 @@ router.get('/share-bounties/sharer/:name', limiter, async (req, res) => {
       .map((b) => [String(b._id), b]));
     const paid = paidRows.map((p) => {
       const b = meta.get(String(p.bountyId)) || {};
-      return { author: b.author || '', permlink: b.permlink || '', title: b.title || '', amount: p.amount, paidAt: p.paidAt || null, status: p.status === 'paid' ? 'paid' : 'pending' };
+      return { author: b.author || '', permlink: b.permlink || '', title: b.title || '', amount: p.amount, symbol: p.symbol || 'HBD', paidAt: p.paidAt || null, status: p.status === 'paid' ? 'paid' : 'pending' };
     });
     const round3 = (n) => Math.round(n * 1000) / 1000;
-    const totals = {
-      pending: round3(active.reduce((n, a) => n + a.myEstimate, 0) + paid.filter((p) => p.status !== 'paid').reduce((n, p) => n + p.amount, 0)),
-      paid: round3(paid.filter((p) => p.status === 'paid').reduce((n, p) => n + p.amount, 0)),
-    };
-    return res.json({ success: true, ...terms(), totals, active, paid });
+    const totalsBy = zeros();
+    for (const symbol of sb.SYMBOLS) {
+      const mine = paid.filter((p) => p.symbol === symbol);
+      totalsBy[symbol] = {
+        pending: round3(active.reduce((n, a) => n + ((a.pots[symbol] && a.pots[symbol].myEstimate) || 0), 0) + mine.filter((p) => p.status !== 'paid').reduce((n, p) => n + p.amount, 0)),
+        paid: round3(mine.filter((p) => p.status === 'paid').reduce((n, p) => n + p.amount, 0)),
+      };
+    }
+    // `totals` stays HBD only, as before.
+    const totals = totalsBy.HBD;
+    return res.json({ success: true, ...terms(), totals, totalsBy, active, paid });
   } catch (err) {
     console.error('GET /share-bounties/sharer error:', err.message);
     return res.status(500).json({ success: false, error: 'internal' });
@@ -292,6 +336,7 @@ async function fundingSource({ user, now = Date.now() }) {
       author: r.author,
       permlink: r.permlink,
       amount: r.amount,
+      symbol: r.symbol || 'HBD',
     };
   });
 }

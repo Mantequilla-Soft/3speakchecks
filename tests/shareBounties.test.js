@@ -62,8 +62,13 @@ async function openBounty(amount = '2.000 HBD') {
   return db().collection(sb.BOUNTIES).findOne({ status: 'active' });
 }
 
+// The chain's median price in these tests: 1 HIVE = 0.25 HBD, so 1 HBD opens
+// with 4 HIVE and a view pays 0.02 HIVE.
+const PRICE = 0.25;
+
 beforeEach(async () => {
   sb._test.reset();
+  sb._test.setPrice(PRICE);
   router._test.reset();
   transfersSince.mockReset().mockResolvedValue([]);
   isHiddenSync.mockReset().mockReturnValue(false);
@@ -125,7 +130,7 @@ describe('funding', () => {
 
   it('what cannot fund anything is sent back, in what was sent', async () => {
     const cases = [
-      [transfer({ amount: '5.000 HIVE' }), 'only_hbd', 'HIVE'],
+      [transfer({ amount: '3.000 HIVE' }), 'below_the_minimum', 'HIVE'],
       [transfer({ memo: 'share-bounty @badadib/nothing-here' }), 'no_such_video', 'HBD'],
       [transfer({ amount: '0.500 HBD' }), 'below_the_minimum', 'HBD'],
     ];
@@ -151,7 +156,8 @@ describe('funding', () => {
     transfersSince.mockResolvedValue([transfer(), transfer({ amount: '1.000 HIVE' })]);
     const [a, b] = await Promise.all([sb.scanFundings(db()), sb.scanFundings(db())]);
     expect(a).toBe(b);
-    expect(a).toEqual({ opened: 1, returned: 1 });
+    // The HBD opens the pool; the HIVE (below what opens one) tops it up.
+    expect(a).toEqual({ opened: 1, topped_up: 1 });
     expect(transfersSince).toHaveBeenCalledTimes(1);
     const [account, since] = transfersSince.mock.calls[0];
     expect(account).toBe('threespeakfund');
@@ -175,7 +181,7 @@ describe('funding by anyone', () => {
     const b = await db().collection(sb.BOUNTIES).findOne({});
     expect(b).toMatchObject({ funder: 'mallory', funders: ['mallory', 'badadib', 'carol'], funded: 3.75, fundings: 3 });
     expect((await sb.contributions(db(), [b._id])).get(String(b._id))).toEqual([
-      { name: 'mallory', amount: 2 }, { name: 'carol', amount: 1.25 }, { name: 'badadib', amount: 0.5 },
+      { name: 'mallory', amount: 2, hive: 0, points: 0 }, { name: 'carol', amount: 1.25, hive: 0, points: 0 }, { name: 'badadib', amount: 0.5, hive: 0, points: 0 },
     ]);
   });
 
@@ -451,22 +457,22 @@ describe('paying', () => {
 
   it('without an active key nothing moves', async () => {
     await pendingRows();
-    expect(await sb.payPending(db())).toEqual({ sent: 0, dryRun: true });
+    expect(await sb.payPending(db())).toEqual({ sent: 0, pointsPaid: 0, dryRun: true });
     expect(await db().collection(sb.PAYOUTS).countDocuments({ status: 'pending' })).toBe(2);
     await db().collection(sb.PAYOUTS).deleteMany({});
-    expect(await sb.payPending(db())).toEqual({ sent: 0, dryRun: true });
+    expect(await sb.payPending(db())).toEqual({ sent: 0, pointsPaid: 0, dryRun: true });
   });
 
   it('sends each row once, in its own asset, from the bounty account', async () => {
     await pendingRows();
     const client = { broadcast: { sendOperations: jest.fn(async () => ({})) } };
-    expect(await sb.payPending(db(), { client, key: 'k' })).toEqual({ sent: 2, dryRun: false });
+    expect(await sb.payPending(db(), { client, key: 'k' })).toEqual({ sent: 2, pointsPaid: 0, dryRun: false });
     expect(client.broadcast.sendOperations.mock.calls.map((c) => c[0][0][1])).toEqual([
       { from: 'threespeakfund', to: 'bob', amount: '0.060 HBD', memo: 'm1' },
       { from: 'threespeakfund', to: 'mallory', amount: '5.000 HIVE', memo: 'm2' },
     ]);
     expect(await db().collection(sb.PAYOUTS).countDocuments({ status: 'paid' })).toBe(2);
-    expect(await sb.payPending(db(), { client, key: 'k' })).toEqual({ sent: 0, dryRun: false });
+    expect(await sb.payPending(db(), { client, key: 'k' })).toEqual({ sent: 0, pointsPaid: 0, dryRun: false });
   });
 
   it('a failing transfer is retried, then parked for a person; one cut off mid-send is parked at once', async () => {
@@ -503,13 +509,13 @@ describe('paying', () => {
   it('a transfer that landed although the node answered an error is found on chain, not sent twice', async () => {
     await pendingRows();
     const c = chainClient((op) => op.to === 'bob');
-    expect(await sb.payPending(db(), { client: c.client, key: 'k', sentTransfersSince: c.sentTransfersSince })).toEqual({ sent: 1, dryRun: false });
+    expect(await sb.payPending(db(), { client: c.client, key: 'k', sentTransfersSince: c.sentTransfersSince })).toEqual({ sent: 1, pointsPaid: 0, dryRun: false });
     const bob = await db().collection(sb.PAYOUTS).findOne({ _id: 'a' });
     expect(bob).toMatchObject({ status: 'pending', attempts: 1, lastError: 'Unable to parse endpoint data' });
     expect(bob.firstSendAt).toBeInstanceOf(Date);
     expect(await db().collection(sb.PAYOUTS).findOne({ _id: 'b' })).toMatchObject({ status: 'paid', trxId: 'chain-2' });
 
-    expect(await sb.payPending(db(), { client: c.client, key: 'k', sentTransfersSince: c.sentTransfersSince })).toEqual({ sent: 1, dryRun: false });
+    expect(await sb.payPending(db(), { client: c.client, key: 'k', sentTransfersSince: c.sentTransfersSince })).toEqual({ sent: 1, pointsPaid: 0, dryRun: false });
     expect(c.client.broadcast.sendOperations).toHaveBeenCalledTimes(2);
     expect(await db().collection(sb.PAYOUTS).findOne({ _id: 'a' })).toMatchObject({ status: 'paid', trxId: 'chain-1', attempts: 2 });
     expect(c.reads).toEqual([{ account: 'threespeakfund', sinceMs: bob.firstSendAt.getTime() - 60000 }]);
@@ -523,7 +529,7 @@ describe('paying', () => {
     ]);
     const c = chainClient();
     c.chain.push({ trx_id: 'chain-old', at: at.getTime(), to: 'bob', amount: '0.005 HBD', memo: 'same' });
-    expect(await sb.payPending(db(), { client: c.client, key: 'k', sentTransfersSince: c.sentTransfersSince })).toEqual({ sent: 1, dryRun: false });
+    expect(await sb.payPending(db(), { client: c.client, key: 'k', sentTransfersSince: c.sentTransfersSince })).toEqual({ sent: 1, pointsPaid: 0, dryRun: false });
     expect(c.client.broadcast.sendOperations).toHaveBeenCalledTimes(1);
     expect(await db().collection(sb.PAYOUTS).findOne({ _id: 'two' })).toMatchObject({ status: 'paid', trxId: 'chain-1' });
   });
@@ -532,7 +538,7 @@ describe('paying', () => {
     await db().collection(sb.PAYOUTS).insertOne({ _id: 'x', kind: 'reward', to: 'bob', amount: 1, symbol: 'HBD', memo: 'm', status: 'pending', attempts: 1, lastError: 'timeout', sendStartedAt: new Date(), createdAt: new Date() });
     const client = { broadcast: { sendOperations: jest.fn(async () => ({ id: 't' })) } };
     const down = async () => { throw new Error('history of @threespeakfund unavailable'); };
-    expect(await sb.payPending(db(), { client, key: 'k', sentTransfersSince: down })).toEqual({ sent: 0, dryRun: false });
+    expect(await sb.payPending(db(), { client, key: 'k', sentTransfersSince: down })).toEqual({ sent: 0, pointsPaid: 0, dryRun: false });
     expect(client.broadcast.sendOperations).not.toHaveBeenCalled();
     expect(await db().collection(sb.PAYOUTS).findOne({ _id: 'x' })).toMatchObject({ status: 'pending', attempts: 1, lastCheckError: expect.stringContaining('unavailable') });
   });
@@ -613,7 +619,7 @@ describe('routes', () => {
     expect(await sb.creditTransfer(db(), transfer({ from: 'mallory', at: new Date(now.getTime() - DAY) }))).toBe('opened');
     expect(await sb.creditTransfer(db(), transfer({ from: 'carol', amount: '3.000 HBD', at: new Date(now.getTime() - DAY) }))).toBe('topped_up');
     const list = await request(app).get('/share-bounties').expect(200);
-    expect(list.body.bounties[0]).toMatchObject({ funded: 5, endedEarly: false, funders: [{ name: 'carol', amount: 3 }, { name: 'mallory', amount: 2 }] });
+    expect(list.body.bounties[0]).toMatchObject({ funded: 5, endedEarly: false, funders: [{ name: 'carol', amount: 3, hive: 0, points: 0 }, { name: 'mallory', amount: 2, hive: 0, points: 0 }] });
     const one = await request(app).get('/share-bounties/video/badadib/my-post').expect(200);
     expect(one.body.bounty.funders.map((f) => f.name)).toEqual(['carol', 'mallory']);
   });
@@ -660,7 +666,7 @@ describe('routes', () => {
     expect(items).toEqual([{
       id: 'share-funded:tx-m', type: 'share_funded', actor: 'mallory', title: 'My post', url: '/watch?v=badadib/my-post',
       thumbnail: 'https://img/x.jpg', at: new Date(now.getTime() - DAY).toISOString().slice(0, 19) + '.000Z',
-      author: 'badadib', permlink: 'my-post', amount: 1.5,
+      author: 'badadib', permlink: 'my-post', amount: 1.5, symbol: 'HBD',
     }]);
     expect(await router.fundingSource({ user: 'mallory', now: now.getTime() })).toEqual([]);
     expect(await router.fundingSource({ user: 'badadib', now: now.getTime() + 30 * DAY })).toEqual([]);
