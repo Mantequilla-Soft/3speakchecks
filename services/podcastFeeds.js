@@ -28,6 +28,7 @@ const path = require('path');
 const { Worker } = require('worker_threads');
 const { ObjectId } = require('mongodb');
 const { getDb } = require('../utils/db');
+const { markWrite } = require('../utils/dbRouting');
 const { hiveRpcCall } = require('../utils/hive');
 const { ENABLE_MONGO_WRITES } = require('../utils/config');
 const push = require('../utils/webPush');
@@ -85,6 +86,9 @@ function spawn() {
 
 /** Ask the worker something; resolves to its reply, or { ok:false, code:'timeout' }. */
 function ask(type, payload = {}, timeoutMs = 30000) {
+  // The worker writes through its own connection: whatever the asking request reads
+  // after this must come from the primary, not a mirror that may not have it yet.
+  markWrite();
   if (!worker) return Promise.resolve({ ok: false, code: 'unavailable' });
   const id = ++seq;
   return new Promise((resolve) => {

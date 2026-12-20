@@ -92,6 +92,10 @@ app.use(require('./utils/jsonBody').jsonBody);
 // Serve static files (XSL stylesheet for RSS feed viewer, etc.)
 app.use(express.static('public'));
 
+// Public GET reads from the Mongo mirror next to this instance (MONGO_READ_TAGS);
+// a no-op when that is unset. Before every route. See utils/dbRouting.js.
+app.use(require('./utils/dbRouting').mirrorReads);
+
 
 // Drop the full post `body`/`description` from feed LIST responses — cards never
 // read them and they were ~79% of the payload (94KB → 9KB brotli on a 50-item

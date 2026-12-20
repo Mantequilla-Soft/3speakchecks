@@ -25,6 +25,8 @@
  * the previous set in place rather than emptying the feed. Only a cold miss (nothing
  * cached yet) awaits the loader, and that cannot be avoided.
  */
+const { onPrimary } = require('./dbRouting');
+
 const entries = new Map();   // name -> { value, at, loading }
 
 /**
@@ -46,8 +48,10 @@ async function getCached(name, ttlMs, loader, empty = null) {
   const refresh = () => {
     const e = entries.get(name) || {};
     if (e.loading) return e.loading;                 // one in-flight load per key
+    // Loads read from the primary, never the mirror (utils/dbRouting.js): a set
+    // invalidated by a write must not be rebuilt from a copy that lacks that write.
     const p = Promise.resolve()
-      .then(loader)
+      .then(() => onPrimary(loader))
       .then((value) => { entries.set(name, { value, at: Date.now(), loading: null }); return value; })
       .catch((err) => {
         console.warn(`[feedCache] ${name} refresh failed:`, err && err.message);
