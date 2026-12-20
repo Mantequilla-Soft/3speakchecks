@@ -2,17 +2,19 @@
  * Scripts: plan a video from idea to upload (the site's /scripts pages).
  *
  * One project per video idea, owned by one Hive account and shared with up to ten
- * collaborators (view, comment or edit). A project holds four parts:
+ * collaborators (view, comment or edit). A project holds five parts:
  *
  *   idea    hook, notes, title ideas (one picked), tags, reference links, a score
  *   script  blocks (hook, intro, section, cta, outro, note), each with its words
  *           (`text`) and, in the two-column format, what is on screen (`visual`)
  *   shots   the shot list (size, angle, movement, lens, location, notes, done)
  *   frames  the storyboard (an image on our image servers, caption, dialogue, seconds)
+ *   mood    the mood board: images (ours, or found on Wikimedia Commons, with
+ *           their credit and licence), colours and notes, each with an optional note
  *
  * Saving: the idea and the project's title, stage, kind and colour are patched
- * field by field (last write wins, `metaRev` goes up). script, shots and frames are
- * saved whole, each with its own `rev`: a save names the rev it was made from and
+ * field by field (last write wins, `metaRev` goes up). script, shots, frames and mood
+ * are saved whole, each with its own `rev`: a save names the rev it was made from and
  * is refused (409 stale, with the part as stored now) when someone saved in
  * between. The site then offers "Load theirs" or "Keep mine" (a save on the new rev).
  *
@@ -40,16 +42,23 @@ const SHOT_SIZES = ['', 'ews', 'ws', 'fs', 'ms', 'mcu', 'cu', 'ecu', 'insert'];
 const SHOT_ANGLES = ['', 'eye', 'high', 'low', 'overhead', 'dutch', 'pov', 'ots'];
 const SHOT_MOVES = ['', 'static', 'pan', 'tilt', 'push', 'pull', 'track', 'handheld', 'gimbal', 'drone', 'zoom'];
 const ROLES = ['view', 'comment', 'edit'];
-const PARTS = ['script', 'shots', 'frames'];
-const PING_PARTS = ['', 'idea', 'script', 'shots', 'frames', 'board'];
-const TARGET_KINDS = ['project', 'block', 'shot', 'frame'];
+const PARTS = ['script', 'shots', 'frames', 'mood'];
+const PING_PARTS = ['', 'idea', 'script', 'shots', 'frames', 'mood', 'board'];
+const TARGET_KINDS = ['project', 'block', 'shot', 'frame', 'mood'];
 const IMAGE_HOSTS = ['images.3speak.tv', 'images.hive.blog', 'files.peakd.com', 'images.ecency.com'];
+// The mood board also shows images found on Wikimedia Commons, linked where they are
+// (Commons allows it), with their credit, licence and source page.
+const MOOD_KINDS = ['image', 'color', 'note'];
+const MOOD_PROVIDERS = ['upload', 'commons'];
+const MOOD_IMAGE_HOSTS = [...IMAGE_HOSTS, 'upload.wikimedia.org'];
+const MOOD_PAGE_HOSTS = ['commons.wikimedia.org'];
 
 const LIMITS = {
     title: 140, note: 10000, hook: 1000, titles: 12, titleText: 140, tags: 12, links: 40, url: 500, linkNote: 300,
     blocks: 400, blockTitle: 140, blockText: 20000, blockVisual: 5000, scriptChars: 300000,
     shots: 600, lens: 40, location: 120, desc: 1000, notes: 1000,
     frames: 400, caption: 1000, dialogue: 2000, image: 500,
+    moods: 200, moodNote: 1000, sourceTitle: 200, credit: 200, license: 80, palette: 6, imageSide: 20000,
     collaborators: 10, projects: 500, comments: 2000, comment: 2000, versionLabel: 80,
     keepVersions: 60, keepNamedVersions: 30,
 };
@@ -62,6 +71,7 @@ const TAG_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 const ACCOUNT_RE = /^[a-z][a-z0-9.-]{2,15}$/;
 const PERMLINK_RE = /^[a-z0-9][a-z0-9-]{0,254}$/;
 const HEX24_RE = /^[0-9a-f]{24}$/i;
+const COLOR_RE = /^#[0-9a-f]{6}$/;
 
 class ScriptError extends Error {
     constructor(status, code, message, extra = {}) {
@@ -122,12 +132,30 @@ function httpUrl(v, field) {
     return s;
 }
 
-function imageUrl(v, field) {
+function imageUrl(v, field, hosts = IMAGE_HOSTS) {
     const s = text(v, LIMITS.image, field).trim();
     if (!s) return '';
     let u;
     try { u = new URL(s); } catch (_) { throw invalid(field, `${field} is not a link`); }
-    if (u.protocol !== 'https:' || !IMAGE_HOSTS.includes(u.hostname)) throw invalid(field, `${field} must be on one of our image servers`);
+    if (u.protocol !== 'https:' || !hosts.includes(u.hostname)) throw invalid(field, `${field} must be on one of our image servers`);
+    return s;
+}
+
+/** An optional link: '' or http(s). `hosts` narrows it to https on those hosts. */
+function optionalUrl(v, field, hosts) {
+    const s = text(v, LIMITS.url, field).trim();
+    if (!s) return '';
+    let u;
+    try { u = new URL(s); } catch (_) { throw invalid(field, `${field} is not a link`); }
+    if (hosts ? (u.protocol !== 'https:' || !hosts.includes(u.hostname)) : (u.protocol !== 'http:' && u.protocol !== 'https:')) throw invalid(field, `${field} is not a link we keep`);
+    return s;
+}
+
+/** '#rrggbb' (lower case) or '' when empty and allowed. */
+function color(v, field, required) {
+    const s = typeof v === 'string' ? v.trim().toLowerCase() : v;
+    if ((s === undefined || s === null || s === '') && !required) return '';
+    if (typeof s !== 'string' || !COLOR_RE.test(s)) throw invalid(field, 'A colour is #rrggbb.');
     return s;
 }
 
@@ -269,7 +297,59 @@ function normaliseFrames(b) {
     return { value: { items }, stats: { 'stats.frames': items.length, 'stats.cover': cover } };
 }
 
-const NORMALISE = { script: normaliseScript, shots: normaliseShots, frames: normaliseFrames };
+function imageSide(v, field) {
+    if (v === undefined || v === null) return 0;
+    if (typeof v !== 'number' || !Number.isFinite(v) || v < 0 || v > LIMITS.imageSide) throw invalid(field);
+    return Math.round(v);
+}
+
+function moodSource(v, field) {
+    if (v === undefined || v === null) v = {};
+    if (!isObj(v)) throw invalid(field);
+    return {
+        provider: oneOf(v.provider, MOOD_PROVIDERS, `${field}.provider`, 'upload'),
+        title: text(v.title, LIMITS.sourceTitle, `${field}.title`).trim(),
+        credit: text(v.credit, LIMITS.credit, `${field}.credit`).trim(),
+        license: text(v.license, LIMITS.license, `${field}.license`).trim(),
+        licenseUrl: optionalUrl(v.licenseUrl, `${field}.licenseUrl`),
+        page: optionalUrl(v.page, `${field}.page`, MOOD_PAGE_HOSTS),
+    };
+}
+
+/** The mood board: images, colours and notes in board order. Fields a kind does not use are stored empty. */
+function normaliseMood(b) {
+    const seen = new Set();
+    const items = list(b.items, LIMITS.moods, 'mood board items', 'items').map((x, i) => {
+        const f = `items[${i}]`;
+        if (!isObj(x)) throw invalid(f);
+        const kind = oneOf(x.kind, MOOD_KINDS, `${f}.kind`, '');
+        if (!kind) throw invalid(`${f}.kind`);
+        const isImage = kind === 'image';
+        const image = isImage ? imageUrl(x.image, `${f}.image`, MOOD_IMAGE_HOSTS) : '';
+        if (isImage && !image) throw invalid(`${f}.image`, 'An image item needs its image.');
+        let palette = [];
+        if (isImage && x.palette !== undefined && x.palette !== null) {
+            if (!Array.isArray(x.palette) || x.palette.length > LIMITS.palette) throw invalid(`${f}.palette`, `A palette is at most ${LIMITS.palette} colours.`);
+            palette = x.palette.map((c, n) => color(c, `${f}.palette[${n}]`, true));
+        }
+        return {
+            id: itemId(x.id, seen, f),
+            kind,
+            image,
+            thumb: isImage ? imageUrl(x.thumb, `${f}.thumb`, MOOD_IMAGE_HOSTS) : '',
+            w: isImage ? imageSide(x.w, `${f}.w`) : 0,
+            h: isImage ? imageSide(x.h, `${f}.h`) : 0,
+            color: kind === 'color' ? color(x.color, `${f}.color`, true) : '',
+            palette,
+            note: text(x.note, LIMITS.moodNote, `${f}.note`),
+            source: isImage ? moodSource(x.source, `${f}.source`) : moodSource(null, `${f}.source`),
+        };
+    });
+    const first = items.find((x) => x.image);
+    return { value: { items }, stats: { 'stats.mood': items.length, 'stats.moodCover': first ? (first.thumb || first.image) : '' } };
+}
+
+const NORMALISE = { script: normaliseScript, shots: normaliseShots, frames: normaliseFrames, mood: normaliseMood };
 
 const normUser = (v) => (typeof v === 'string' ? v.trim().toLowerCase().replace(/^@/, '') : '');
 
@@ -306,6 +386,7 @@ function projectOut(doc, role) {
         script: partOut(doc, 'script'),
         shots: partOut(doc, 'shots'),
         frames: partOut(doc, 'frames'),
+        mood: partOut(doc, 'mood'),
         collaborators: collaboratorsOut(doc),
         video: doc.video || null,
         createdAt: iso(doc.createdAt),
@@ -332,7 +413,8 @@ function summaryOut(doc, role, openComments) {
         shots: s.shots || 0,
         shotsDone: s.shotsDone || 0,
         frames: s.frames || 0,
-        cover: s.cover || '',
+        mood: s.mood || 0,
+        cover: s.cover || s.moodCover || '',
         openComments: openComments || 0,
         collaborators: (doc.collaborators || []).map((c) => c.user),
     };
@@ -440,10 +522,11 @@ async function createProject(db, user, body) {
         script: { format: 'single', wpm: 150, blocks: [], rev: 0, updatedAt: null, updatedBy: '' },
         shots: { items: [], rev: 0, updatedAt: null, updatedBy: '' },
         frames: { items: [], rev: 0, updatedAt: null, updatedBy: '' },
+        mood: { items: [], rev: 0, updatedAt: null, updatedBy: '' },
         collaborators: [],
         here: [],
         video: null,
-        stats: { words: 0, blocks: 0, shots: 0, shotsDone: 0, frames: 0, cover: '' },
+        stats: { words: 0, blocks: 0, shots: 0, shotsDone: 0, frames: 0, cover: '', mood: 0, moodCover: '' },
     };
     const n = await db.collection(PROJECTS).countDocuments({ owner: user });
     if (n >= LIMITS.projects) throw overLimit('projects', LIMITS.projects);
@@ -522,8 +605,9 @@ async function savePart(db, id, user, part, body) {
     const { value, stats } = NORMALISE[part](b);
     const now = new Date();
     const stored = { ...value, rev: b.rev + 1, updatedAt: now, updatedBy: user };
+    // A project made before a part existed has no field for it: rev 0 matches that too.
     const res = await db.collection(PROJECTS).updateOne(
-        { _id: doc._id, [`${part}.rev`]: b.rev },
+        { _id: doc._id, [`${part}.rev`]: b.rev === 0 ? { $in: [0, null] } : b.rev },
         { $set: { [part]: stored, ...stats, updatedAt: now } },
     );
     if (!res.matchedCount) {
@@ -568,6 +652,7 @@ async function ping(db, id, user, part) {
         script: (doc.script && doc.script.rev) || 0,
         shots: (doc.shots && doc.shots.rev) || 0,
         frames: (doc.frames && doc.frames.rev) || 0,
+        mood: (doc.mood && doc.mood.rev) || 0,
         comments,
         openComments,
         here: (doc.here || []).filter((h) => h.user !== user && h.at >= cutoff).map((h) => ({ user: h.user, part: h.part, at: iso(h.at) })),
@@ -690,6 +775,7 @@ async function deleteComment(db, id, user, cid) {
 
 module.exports = {
     PROJECTS, VERSIONS, COMMENTS, STAGES, KINDS, COLORS, BLOCK_KINDS, SHOT_SIZES, SHOT_ANGLES, SHOT_MOVES, ROLES, PARTS, LIMITS, IMAGE_HOSTS,
+    MOOD_KINDS, MOOD_PROVIDERS, MOOD_IMAGE_HOSTS, MOOD_PAGE_HOSTS,
     ScriptError,
     ensureIndexes, listProjects, createProject, getProject, patchProject, savePart, deleteProject, ping,
     listVersions, getVersion, saveVersion, setCollaborator, removeCollaborator,

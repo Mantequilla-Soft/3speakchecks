@@ -11,6 +11,7 @@
  *   PUT    /scripts/:id/script { rev, format, wpm, blocks }       { rev, updatedAt, updatedBy }
  *   PUT    /scripts/:id/shots  { rev, items }                     (same)
  *   PUT    /scripts/:id/frames { rev, items }                     (same)
+ *   PUT    /scripts/:id/mood   { rev, items }                     (same)
  *   DELETE /scripts/:id                          { ok }  (owner)
  *   POST   /scripts/:id/ping { part }            Revs, and "who is here"
  *   GET    /scripts/:id/versions                 [Version]
@@ -27,7 +28,7 @@
  * project the caller has no access to), forbidden 403, invalid 400 (+ field),
  * stale 409 (+ current), limit 409 (+ limit), too_many 429.
  * Limits per account: 120 writes a minute, 30 new projects an hour, 60 comments
- * in 10 minutes. The three PUTs take bodies up to 1 MB (utils/jsonBody.js leaves
+ * in 10 minutes. The four PUTs take bodies up to 1 MB (utils/jsonBody.js leaves
  * them to this router's parser).
  */
 const express = require('express');
