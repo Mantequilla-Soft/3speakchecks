@@ -26,7 +26,8 @@
  * (hangouts) itself: `premium_source: 'points'` with a `premium_expires_at`. The
  * sync switches those off once they expire, like the Pro trial, and a real
  * subscription takes such a row over (a one-time pass only when it ends later
- * than the day pass).
+ * than the day pass). A Pro day a member gifted (services/proGift.js,
+ * `premium_source: 'gift'` + `premium_gift_from`) is handled exactly the same.
  *
  * Precision: the sync runs every 60s, so a 1-day pass grants premium
  * for ~24h ± 1min. For sub-minute precision an API consumer can read
@@ -80,19 +81,22 @@ function billingDate(value) {
 const SUBSCRIBER_PREFIX = 'hive:';
 const PREMIUM_USERS_COLLECTION = process.env.PREMIUM_USERS_COLLECTION || 'embed-users';
 const SOURCE_TAG = 'subs';
-// Sources this sync may take over on promote: its own rows, and a Pro trial or a
-// points day pass whose user went on to pay (left as 'testing' or 'points', the
-// expiry sweeps would switch them off).
+// Sources this sync may take over on promote: its own rows, and a Pro trial, a
+// points day pass or a gifted Pro day whose user went on to pay (left as
+// 'testing', 'points' or 'gift', the expiry sweeps would switch them off).
 const POINTS_SOURCE = 'points';
-const TAKEOVER_SOURCES = [SOURCE_TAG, 'testing', POINTS_SOURCE];
+const GIFT_SOURCE = 'gift';
+const TAKEOVER_SOURCES = [SOURCE_TAG, 'testing', POINTS_SOURCE, GIFT_SOURCE];
+// Day passes with their own end: a one-time pass that ends sooner leaves them be.
+const DAY_PASS_SOURCES = [POINTS_SOURCE, GIFT_SOURCE];
 
 // Premium granted by hand (no source tag) or by another source. Promoting such a
 // row would tag it 'subs', and the demote pass would then switch it off once the
 // subscription lapses, so it is left exactly as it is.
 const isForeignGrant = (row) => !!row && row.premium === true && !TAKEOVER_SOURCES.includes(row.premium_source);
 
-// A points day pass on this row that ends after `expiresAt`.
-const outlasts = (row, expiresAt) => !!row && row.premium === true && row.premium_source === POINTS_SOURCE
+// A points day pass (or a gifted Pro day) on this row that ends after `expiresAt`.
+const outlasts = (row, expiresAt) => !!row && row.premium === true && DAY_PASS_SOURCES.includes(row.premium_source)
     && new Date(row.premium_expires_at || 0).getTime() > expiresAt.getTime();
 
 function stripPrefix(address) {
@@ -232,7 +236,8 @@ async function syncPremiumFromSubs() {
                     premium_source: SOURCE_TAG,
                     premium_synced_at: now,
                 };
-                const $unset = {};
+                // Paid now: who gifted the day before does not matter any more.
+                const $unset = { premium_gift_from: '' };
                 if (info.expiresAt) {
                     $set.premium_expires_at = info.expiresAt;
                 } else {
@@ -241,8 +246,7 @@ async function syncPremiumFromSubs() {
                     // marked as expiring.
                     $unset.premium_expires_at = '';
                 }
-                const update = { $set, $setOnInsert: { username, banned: false } };
-                if (Object.keys($unset).length) update.$unset = $unset;
+                const update = { $set, $setOnInsert: { username, banned: false }, $unset };
                 const r = await col.updateOne({ username }, update, { upsert: true });
                 if (r.modifiedCount > 0 || r.upsertedCount > 0) promoted++;
             }
@@ -332,11 +336,33 @@ async function syncPremiumFromSubs() {
         errors++;
     }
 
+    // Expire gifted Pro days (services/proGift.js), the same way.
+    let expiredGifts = 0;
+    try {
+        if (ENABLE_MONGO_WRITES) {
+            const r = await col.updateMany(
+                {
+                    premium: true,
+                    premium_source: GIFT_SOURCE,
+                    premium_expires_at: { $lte: now },
+                },
+                {
+                    $set: { premium: false, premium_synced_at: now },
+                    $unset: { premium_source: '', premium_expires_at: '', premium_gift_from: '' },
+                },
+            );
+            expiredGifts = r.modifiedCount || 0;
+        }
+    } catch (err) {
+        console.error('[premiumSubsSync] Gift expiry sweep failed:', err.message);
+        errors++;
+    }
+
     console.log(
-        `[premiumSubsSync] Done: ${active.size} active, ${promoted} promoted, ${demoted} demoted, ${expiredTrials} trial-expired, ${expiredPoints} points-expired, ${errors} errors`,
+        `[premiumSubsSync] Done: ${active.size} active, ${promoted} promoted, ${demoted} demoted, ${expiredTrials} trial-expired, ${expiredPoints} points-expired, ${expiredGifts} gifts-expired, ${errors} errors`,
     );
 
-    return { active: active.size, promoted, demoted, expiredTrials, expiredPoints, errors };
+    return { active: active.size, promoted, demoted, expiredTrials, expiredPoints, expiredGifts, errors };
 }
 
 module.exports = { syncPremiumFromSubs };

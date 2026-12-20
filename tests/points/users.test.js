@@ -32,6 +32,7 @@ describe('Pro status', () => {
     expect(U.passCannotExtend({ premium: true, premium_source: 'subs', premium_expires_at: later })).toBe(true);
     expect(U.passCannotExtend({ premium: true, premium_source: 'points', premium_expires_at: later })).toBe(false);
     expect(U.passCannotExtend({ premium: true, premium_source: 'testing', premium_expires_at: later })).toBe(false);
+    expect(U.passCannotExtend({ premium: true, premium_source: 'gift', premium_expires_at: later })).toBe(false);
     expect(U.passCannotExtend({ premium: true, premium_source: 'subs', premium_expires_at: new Date(now - HOUR).toISOString() })).toBe(false);
   });
 });
@@ -57,6 +58,15 @@ describe('grantProPass', () => {
       username: 'fan', banned: false, premium: true, premium_source: 'points', premium_expires_at: new Date('2026-11-29T12:00:00Z'),
     });
     expect(await U.grantProPass('fan', 24, now)).toEqual({ ok: true, expiresAt: '2026-11-30T12:00:00.000Z' });
+  });
+
+  test('a pass adds to a gifted Pro day still running, and the row becomes a points pass', async () => {
+    const now = new Date('2026-11-28T12:00:00Z');
+    await users().insertOne({ username: 'lucky', premium: true, premium_source: 'gift', premium_expires_at: new Date('2026-11-28T20:00:00Z'), premium_gift_from: 'giver' });
+    expect(await U.grantProPass('lucky', 24, now)).toEqual({ ok: true, expiresAt: '2026-11-29T20:00:00.000Z' });
+    const row = await users().findOne({ username: 'lucky' });
+    expect(row).toMatchObject({ premium: true, premium_source: 'points' });
+    expect(row).not.toHaveProperty('premium_gift_from');
   });
 
   test('an existing row that is not Pro is switched on', async () => {
