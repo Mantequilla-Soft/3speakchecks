@@ -18,6 +18,7 @@ const { activeChannelsOf } = require('../utils/memberships');
 const { checkPrivateRead } = require('../utils/privateReads');
 const { getWinners } = require('../utils/effectiveTags');
 const { applyRetention } = require('../utils/retentionRank');
+const { shortHeadingOf } = require('../utils/postMeta');
 const { getCurationCounts, curationBoost, keyOf, EMPTY } = require('../utils/curation');
 const { getFollowSet, applyFollowBoost } = require('../utils/followBoost');
 const { getPremiumSet, applyPremiumBoost } = require('../utils/premiumBoost');
@@ -285,14 +286,6 @@ router.get('/shorts/stories', async (req, res) => {
 
 // Endpoint to get all shorts by a specific user, sorted by date descending
 // Same response shape as /shortssorted but no weighted scoring, no time window, no dedup
-// A short's `## Title` first line (the frontend's utils/shortTitle.js), for
-// sorting a channel's shorts by title. No such line: ''.
-function shortHeadingOf(body) {
-    const first = String(body || '').split(/\r?\n/).find((l) => l.trim());
-    const m = first ? first.trim().match(/^##(?!#)[ \t]*(.*)$/) : null;
-    return m ? m[1].replace(/[*_`~]+/g, '').replace(/\s+#+\s*$/, '').trim() : '';
-}
-
 router.get('/shorts/:username', async (req, res) => {
     try {
         const db = getDb();

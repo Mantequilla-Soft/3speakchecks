@@ -308,6 +308,55 @@ describe('GET /rss/:username.xml, the channel feed', () => {
     expect(item.description).toBe('https://3speak.tv/watch?v=alice/hive-down');
   });
 
+  // A video's stored title is the one typed at upload; an edit on 3speak.tv
+  // changes only the Hive post. Shorts and snaps are Hive replies with no title
+  // of their own: the edit dialog writes it as a `## Title` first line.
+  describe('a video is named by its post as it reads now', () => {
+    const SNAP = { parent_author: 'peak.snaps', parent_permlink: 'snap-container-1', title: '' };
+
+    test('a renamed video takes its new Hive title', async () => {
+      await db().collection('embed-video').insertOne(embedVideo('alice', 'renamed-v', { hive_title: 'Upload name' }));
+      hiveAnswers({ posts: { 'alice/renamed-v': { author: 'alice', title: 'Edited name', body: 'Notes' } } });
+      const [item] = itemsOf((await feed('/rss/alice.xml')).doc);
+      expect(item.title).toBe('Edited name');
+    });
+
+    test('a snap takes its ## heading over the title typed at upload', async () => {
+      await db().collection('embed-video').insertOne(embedVideo('alice', 'snap-heading', { hive_title: 'Fit - U Jee', originalFilename: 'Fit_HD.mp4' }));
+      hiveAnswers({ posts: { 'alice/snap-heading': {
+        author: 'alice', ...SNAP, body: '## FIT - U Jee\n\n#nowplaying #music   \nhttps://play.3speak.tv/embed?v=alice/x',
+      } } });
+      const [item] = itemsOf((await feed('/rss/alice.xml')).doc);
+      expect(item.title).toBe('FIT - U Jee');
+    });
+
+    test('a snap known only by its file name takes its caption', async () => {
+      await db().collection('embed-video').insertOne(embedVideo('alice', 'snap-file', { hive_title: '', originalFilename: 'Fit_HD.mp4' }));
+      hiveAnswers({ posts: { 'alice/snap-file': {
+        author: 'alice', ...SNAP, body: '#nowplaying #music\nhttps://play.3speak.tv/embed?v=alice/y',
+      } } });
+      const [item] = itemsOf((await feed('/rss/alice.xml')).doc);
+      expect(item.title).toBe('#nowplaying #music');
+    });
+
+    test('a snap with a stored title and no heading keeps the stored title', async () => {
+      await db().collection('embed-video').insertOne(embedVideo('alice', 'snap-stored', { hive_title: 'Typed at upload' }));
+      hiveAnswers({ posts: { 'alice/snap-stored': { author: 'alice', ...SNAP, body: 'just a caption' } } });
+      const [item] = itemsOf((await feed('/rss/alice.xml')).doc);
+      expect(item.title).toBe('Typed at upload');
+    });
+
+    test('Hive down: the stored title, or the file name, stands', async () => {
+      await db().collection('embed-video').insertMany([
+        embedVideo('alice', 'down-stored', { hive_title: 'Stored', createdAt: day(3) }),
+        embedVideo('alice', 'down-file', { hive_title: '', originalFilename: 'clip.mp4', createdAt: day(4) }),
+      ]);
+      hiveRpcBatch.mockRejectedValue(new Error('timeout'));
+      const items = itemsOf((await feed('/rss/alice.xml')).doc);
+      expect(items.map((i) => i.title)).toEqual(['Stored', 'clip.mp4']);
+    });
+  });
+
   // routes/rss.js:955 reads embed-audio by owner and post_permlink only, with no
   // status filter (the playlist feed and GET /audio both require "published").
   // A deleted or failed upload therefore stays in the creator's public podcast feed.
@@ -366,6 +415,19 @@ describe('GET /rss/playlist/:id.xml, one feed per public playlist', () => {
     const { doc } = await feed(`/rss/playlist/${PLAYLIST_ID}.xml`);
     expect(doc.rss.channel).toMatchObject({ title: '30 Day Challenge', description: 'Playlist unavailable.' });
     expect(doc.rss.channel.item).toBeUndefined();
+  });
+
+  test('a snap in the playlist is named by its ## heading', async () => {
+    await db().collection('playlists').insertOne(playlist({
+      items: [{ author: 'alice', permlink: 'pl-snap', position: 0, added_at: day(1) }],
+    }));
+    await db().collection('embed-video').insertOne(embedVideo('alice', 'pl-snap', { hive_title: '', originalFilename: 'Fit_HD.mp4' }));
+    hiveAnswers({ posts: { 'alice/pl-snap': {
+      author: 'alice', title: '', parent_author: 'peak.snaps', parent_permlink: 'snap-container-1',
+      body: '## Live at the fest\n\n#music\nhttps://play.3speak.tv/embed?v=alice/z',
+    } } });
+    const items = itemsOf((await feed(`/rss/playlist/${PLAYLIST_ID}.xml`)).doc);
+    expect(items.map((i) => i.title)).toEqual(['Live at the fest']);
   });
 
   test('every episode of the series, guests with their own author and value block', async () => {
