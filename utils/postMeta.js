@@ -200,6 +200,47 @@ function audiogramOf(meta) {
     };
 }
 
+// A short's or snap's title. Those are Hive REPLIES, whose own title is empty;
+// the shorts uploader and the edit dialog on 3speak.tv write the creator's title
+// as a `## Title` first line (src/utils/shortTitle.js there; keep the two in
+// step). Exactly two #: a `#` or `###` first line is the creator's own markdown.
+const SHORT_HEADING_RE = /^##(?!#)[ \t]*(.*)$/;
+
+/** Inline markdown and HTML out, one line, at most 100 characters (with an ellipsis). */
+function titleLine(text) {
+    const t = String(text || '')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
+        .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+        .replace(/[*_`~]+/g, '')
+        .replace(/\s+#+\s*$/, '')                        // closing hashes: "## Title ##"
+        .replace(/\s+/g, ' ')
+        .trim();
+    const chars = Array.from(t);
+    return chars.length > MAX_TITLE ? `${chars.slice(0, MAX_TITLE - 1).join('').trimEnd()}…` : t;
+}
+
+/** The `## Title` first line of a post body, or ''. */
+function shortHeadingOf(body) {
+    const first = String(body || '').split(/\r?\n/).find((l) => l.trim());
+    const m = first ? first.trim().match(SHORT_HEADING_RE) : null;
+    return m ? titleLine(m[1]) : '';
+}
+
+/**
+ * A reply's caption as a one-line title, for a short or snap with no heading:
+ * links keep their text, bare URLs (the player embed a snap carries) and images
+ * go, a #tag stays a tag. '' when nothing is left.
+ */
+function captionTitleOf(body) {
+    return titleLine(String(body || '')
+        .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
+        .replace(/<img[^>]*>/gi, ' ')
+        .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+        .replace(/https?:\/\/\S+/g, ' ')
+        .replace(/^\s*(?:#{1,6}\s+|>\s*)/gm, ''));
+}
+
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const HEADING_RE = new RegExp(`^\\s*\\*\\*(?:${TRANSCRIPT_HEADINGS.map(escapeRe).join('|')})\\*\\*\\s*$`, 'm');
 
@@ -225,5 +266,7 @@ module.exports = {
     bodyChapters,
     audiogramOf,
     transcriptFromBody,
+    shortHeadingOf,
+    captionTitleOf,
     TRANSCRIPT_HEADINGS,
 };

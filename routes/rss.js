@@ -37,7 +37,7 @@ const { getDb } = require('../utils/db');
 const { hiveRpcBatch } = require('../utils/hive');
 const { decodePlaylistMeta } = require('../utils/playlistMeta');
 const { storedPlaylistType, isSeriesPlaylist } = require('../utils/playlistType');
-const { parseMeta, seasonEpisodeOf, chaptersOfPost, audiogramOf, transcriptFromBody } = require('../utils/postMeta');
+const { parseMeta, seasonEpisodeOf, chaptersOfPost, audiogramOf, transcriptFromBody, shortHeadingOf, captionTitleOf } = require('../utils/postMeta');
 const { liveItemsFor } = require('../utils/liveItems');
 const { fetchSubtitleText, CID_RE } = require('./subtitleProxy');
 const { RSS_FILES_BASE_URL, RSS_SOUNDBITE_WINDOW_DAYS } = require('../utils/config');
@@ -170,6 +170,8 @@ function fromEmbedVideo(ev) {
         owner: ev.hive_author || ev.owner,
         permlink: ev.hive_permlink,
         title: ev.hive_title || ev.originalFilename || '',
+        // Only the upload's file name to go on: the post's caption reads better.
+        titleIsFile: !ev.hive_title && !!ev.originalFilename,
         description: ev.hive_body || '',
         created: ev.createdAt,
         duration: ev.duration || 0,
@@ -223,7 +225,7 @@ function fromAudio(a) {
 // Cached per post, since a playlist feed can carry 300 of them.
 const HIVE_POST_TTL_MS = 60 * 60 * 1000;
 const HIVE_POST_CACHE_MAX = 5000;
-const hivePostCache = new Map();               // "owner/permlink" -> { at, title, text, chapters, season, episode, transcript, audiogram }
+const hivePostCache = new Map();               // "owner/permlink" -> { at, title, heading, caption, text, chapters, season, episode, transcript, audiogram }
 
 /** A post body as plain show notes: no images, no player link, no markup. */
 function showNotesFromBody(body) {
@@ -246,6 +248,10 @@ function postFacts(post) {
     const { season, episode } = seasonEpisodeOf(meta);
     return {
         title: post.title || '',
+        // A short or snap is a Hive reply with no title of its own: its title
+        // is the `## Title` first line, else its caption.
+        heading: shortHeadingOf(post.body),
+        caption: captionTitleOf(post.body),
         text: showNotesFromBody(post.body),
         // Unfiltered: the duration is the episode's, applied by chaptersFor()
         chapters: chaptersOfPost({ body: post.body, json_metadata: meta }),
@@ -296,6 +302,13 @@ function chaptersFor(chapters, duration) {
  * Each 3Speak episode gets what its post says (chapters, season, episode, a
  * transcript block); audio episodes without a stored description also get the
  * post's title and body as their notes. Mutates and returns `episodes`.
+ *
+ * A video episode is named by its post as it reads NOW: the Hive title, or for a
+ * short or snap (a reply, no title of its own) the `## Title` line the edit
+ * dialog writes. The stored title is the one typed at upload and is never
+ * updated by an edit, so a renamed video kept its old name in every feed, and a
+ * snap uploaded without one was listed by its file name ("Fit_HD.mp4"): that
+ * case takes the caption.
  */
 async function withHivePosts(episodes) {
     const own = episodes.filter((e) => !e.outside && e.owner && e.permlink);
@@ -306,6 +319,11 @@ async function withHivePosts(episodes) {
         if (e.kind === 'audio' && !e.description) {
             if (post.title) e.title = post.title;
             if (post.text) e.description = post.text.replace(/\n/g, '<br>');
+        }
+        if (e.kind === 'video') {
+            const current = post.title || post.heading;
+            if (current) e.title = current;
+            else if (e.titleIsFile && post.caption) e.title = post.caption;
         }
         e.chapters = chaptersFor(post.chapters, e.duration);
         if (post.season != null) e.season = post.season;
@@ -397,7 +415,7 @@ async function withSoundbites(db, episodes) {
         if (ep.duration > 0 && piece.start >= ep.duration) continue;
         ep.soundbites = ep.soundbites || [];
         if (ep.soundbites.length >= MAX_SOUNDBITES) continue;
-        ep.soundbites.push({ start: piece.start, duration: piece.duration, title: (post.title || sh.hive_title || '').slice(0, 128) });
+        ep.soundbites.push({ start: piece.start, duration: piece.duration, title: (post.title || post.heading || sh.hive_title || '').slice(0, 128) });
     }
     return episodes;
 }
