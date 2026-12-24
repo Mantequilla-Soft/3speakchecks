@@ -2,7 +2,7 @@
  * The creator mutations in routes/videos.js, against a real MongoDB, and what each
  * one does to the feeds:
  *   PATCH /api/video/:owner/:permlink/reusable   (upload token)
- *   PUT   /video/thumbnail | /video/openpod | /video/listing | /video/nsfw  (app key)
+ *   PUT   /video/thumbnail | /video/openpod | /video/listing | /video/nsfw | /video/rotation  (app key)
  *   POST  /video/reinstate                       (app key)
  */
 jest.mock('../../utils/hive', () => require('./_hiveMock').create());
@@ -32,6 +32,7 @@ describe('the app key', () => {
     ['put', '/video/openpod'],
     ['put', '/video/listing'],
     ['put', '/video/nsfw'],
+    ['put', '/video/rotation'],
     ['post', '/video/reinstate'],
   ])('%s %s needs it', async (method, path) => {
     await request(app)[method](path).send({ owner: 'a', permlink: 'b' }).expect(401);
@@ -47,6 +48,7 @@ describe("the owner's proof (VIDEO_OWNER_PROOF=enforce)", () => {
     ['put', '/video/openpod', { room: 'r' }],
     ['put', '/video/listing', { listed: false }],
     ['put', '/video/nsfw', { nsfw: true }],
+    ['put', '/video/rotation', { rotation: 90 }],
     ['post', '/video/reinstate', {}],
   ])('%s %s with the app key alone is refused, and nothing changes', async (method, path, extra) => {
     process.env.VIDEO_OWNER_PROOF = 'enforce';
@@ -132,6 +134,7 @@ describe('PUT /video/listing', () => {
   test.each([
     ['/video/listing', { listed: false }],
     ['/video/nsfw', { nsfw: true }],
+    ['/video/rotation', { rotation: 90 }],
     ['/video/thumbnail', { thumbnail: 'https://x.example/t.jpg' }],
     ['/video/openpod', {}],
   ])('%s refuses operator objects for owner/permlink', async (path, extra) => {
@@ -141,6 +144,7 @@ describe('PUT /video/listing', () => {
     expect(doc.listed_on_3speak).not.toBe(false);
     expect(doc).not.toHaveProperty('isNsfwContent', true);
     expect(doc).not.toHaveProperty('is_openpod_stream');
+    expect(doc).not.toHaveProperty('rotation');
   });
 
   test('unlisting takes a video out of the feeds, relisting brings it back', async () => {
@@ -179,6 +183,51 @@ describe('PUT /video/nsfw', () => {
     expect(res.body.data.collections).toEqual(['videos', 'embed-video']);
     expect((await request(app).get('/feeds/new').expect(200)).body.total).toBe(0);
     expect((await request(app).get('/feeds/new').query({ nsfw: 'true' }).expect(200)).body.total).toBe(1);
+  });
+});
+
+describe('PUT /video/rotation', () => {
+  const details = async (permlink) => (await request(app).get(`/videodetails/cr/${permlink}`).expect(200)).body;
+
+  test.each([undefined, '90', 45, 360, -90, null, { $gt: 0 }])('%p is no turn', async (rotation) => {
+    await embeds().insertOne(F.embedVideo({ owner: 'cr', permlink: 'v' }));
+    await put('/video/rotation', { owner: 'cr', permlink: 'v', rotation }).expect(400);
+    expect(await embeds().findOne({ permlink: 'v' })).not.toHaveProperty('rotation');
+  });
+
+  test('an unknown video is a 404', async () => {
+    await put('/video/rotation', { owner: 'a', permlink: 'b', rotation: 90 }).expect(404);
+  });
+
+  test('is stored with the file it was set for, found by the Hive post, and can be taken back', async () => {
+    await embeds().insertOne(F.embedVideo({ owner: 'cr', permlink: 'side' }));
+    const res = await put('/video/rotation', { owner: 'cr', permlink: 'hive-side', rotation: 270 }).expect(200);
+    expect(res.body.data).toEqual({ owner: 'cr', permlink: 'hive-side', rotation: 270, collections: ['embed-video'] });
+    expect(await embeds().findOne({ permlink: 'side' })).toMatchObject({ rotation: 270, rotation_media: 'cid-side' });
+    expect(await details('side')).toMatchObject({ rotation: 270 });
+    expect(await details('side')).not.toHaveProperty('rotation_media');
+
+    await put('/video/rotation', { owner: 'cr', permlink: 'side', rotation: 0 }).expect(200);
+    expect(await details('side')).toMatchObject({ rotation: 0 });
+  });
+
+  test('a replaced file starts upright again', async () => {
+    await embeds().insertOne(F.embedVideo({ owner: 'cr', permlink: 'swap' }));
+    await put('/video/rotation', { owner: 'cr', permlink: 'swap', rotation: 90 }).expect(200);
+    await embeds().updateOne({ permlink: 'swap' }, { $set: { manifest_cid: 'cid-new' } });
+    expect(await details('swap')).toMatchObject({ rotation: 0 });
+  });
+
+  test('a legacy video turns by its own file', async () => {
+    await videos().insertOne(F.legacyVideo({ owner: 'cr', permlink: 'old', video_v2: 'ipfs://QmOld/manifest.m3u8' }));
+    await put('/video/rotation', { owner: 'cr', permlink: 'old', rotation: 180 }).expect(200);
+    expect(await videos().findOne({ permlink: 'old' })).toMatchObject({ rotation: 180, rotation_media: 'ipfs://QmOld/manifest.m3u8' });
+    expect(await details('old')).toMatchObject({ rotation: 180 });
+  });
+
+  test('a video still encoding has no picture to turn', async () => {
+    await embeds().insertOne(F.embedVideo({ owner: 'cr', permlink: 'wip', status: 'processing', manifest_cid: null }));
+    await put('/video/rotation', { owner: 'cr', permlink: 'wip', rotation: 90 }).expect(409);
   });
 });
 

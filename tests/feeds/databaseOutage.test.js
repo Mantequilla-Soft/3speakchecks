@@ -76,6 +76,7 @@ describe('routes that answer a JSON 500', () => {
     ['put', '/video/openpod', { body: { owner: 'a', permlink: 'b' }, auth: 'api' }],
     ['put', '/video/listing', { body: { owner: 'a', permlink: 'b', listed: true }, auth: 'api' }],
     ['put', '/video/nsfw', { body: { owner: 'a', permlink: 'b', nsfw: true }, auth: 'api' }],
+    ['put', '/video/rotation', { body: { owner: 'a', permlink: 'b', rotation: 90 }, auth: 'api' }],
     ['post', '/video/reinstate', { body: { owner: 'a', permlink: 'b' }, auth: 'api' }],
     ['get', '/videodetails/alice/post'],
     ['get', '/transcription-tags/alice/post'],

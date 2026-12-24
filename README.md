@@ -215,6 +215,7 @@ in `routes/`.
 | PUT | `/video/thumbnail` | `app key` | Change a video's thumbnail |
 | PUT | `/video/listing` | `app key` | List or unlist a video on 3Speak (it stays playable by link) |
 | PUT | `/video/nsfw` | `app key` | Mark or clear NSFW |
+| PUT | `/video/rotation` | `app key` | Turn a video's picture in the players (0, 90, 180 or 270 degrees clockwise) |
 | PUT | `/video/openpod` | `app key` | Mark an upload as a live-stream recording |
 | POST | `/video/reinstate` | `app key` | Clear the "unavailable" state after a source file is replaced |
 | POST | `/video/report-unavailable` | | Report a video that does not play; checked against the gateways before it is hidden |

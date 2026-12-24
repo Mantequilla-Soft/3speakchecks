@@ -55,6 +55,7 @@ const {
 const { knownShape, shapeWithin, targetFor, conformedSegment, conformOn } = require('../services/adConform');
 const { formatOf } = require('../utils/adFormats');
 const { burnSegment } = require('../services/adBurner');
+const { rotationOf, ROTATION_FIELDS } = require('../utils/videoRotation');
 const { isDatacenterIp } = require('../utils/datacenterIp');
 const { isCrawlerUa } = require('../utils/crawlerUa');
 const { videoExists } = require('../utils/adVideoExists');
@@ -1242,7 +1243,7 @@ router.post('/session', express.json({ limit: '8kb' }), async (req, res) => {
      * this anyone could invent a room, name themselves host, and draw on real
      * advertisers' money. Fails closed: no answer, no ad. */
     if (surface === 'live' && !(await liveRoom(owner, permlink))) return res.json({ ad: null, reason: 'not_live' });
-    const bannerOverlay = surface === 'live' ? true : askedBannerOverlay;
+    let bannerOverlay = surface === 'live' ? true : askedBannerOverlay;
     /* WHICH APPLICATION is playing this, as opposed to `surface`, which is which
      * kind of slot within it. Carried onto the impression so delivery can be read
      * per app.
@@ -1646,9 +1647,13 @@ router.post('/session', express.json({ limit: '8kb' }), async (req, res) => {
     // every length-targeted campaign skipped them as "unknown length".
     const video = surface === 'live' ? null : (
       await db.collection('embed-video')
-        .findOne({ permlink, owner }, { projection: { duration: 1, short: 1 } })
+        .findOne({ permlink, owner }, { projection: { duration: 1, short: 1, ...ROTATION_FIELDS } })
       || await db.collection('videos')
-        .findOne({ permlink, owner }, { projection: { duration: 1 } }));
+        .findOne({ permlink, owner }, { projection: { duration: 1, ...ROTATION_FIELDS } }));
+    // The players turn this video's picture (utils/videoRotation.js), and a banner
+    // burned into it would turn along and stand on its side. Drawn in the page, it
+    // stays upright. A roll needs nothing here: the players stop turning for it.
+    if (rotationOf(video)) bannerOverlay = true;
     // A live stream has no stored length; it is placed and targeted as a video of
     // AD_LIVE_ASSUMED_SECONDS (see the live note at the top of this handler).
     const videoSeconds = surface === 'live' ? AD_LIVE_ASSUMED_SECONDS : (Number(video && video.duration) || null);
