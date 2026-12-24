@@ -1,6 +1,6 @@
 /**
  * The owner's proof for a change to one of their own videos (routes/videos.js:
- * thumbnail, nsfw, listing, reinstate, openpod).
+ * thumbnail, nsfw, listing, rotation, reinstate, openpod).
  *
  * Those routes take the public app key, which ships in the website and so says
  * nothing about who is asking. The site asks its API for this proof right before

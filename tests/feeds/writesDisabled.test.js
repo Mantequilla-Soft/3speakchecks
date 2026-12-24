@@ -44,6 +44,7 @@ test.each([
   ['put', '/video/openpod', { owner: 'meno', permlink: 'clip' }],
   ['put', '/video/listing', { owner: 'meno', permlink: 'old', listed: false }],
   ['put', '/video/nsfw', { owner: 'meno', permlink: 'old', nsfw: true }],
+  ['put', '/video/rotation', { owner: 'meno', permlink: 'old', rotation: 90 }],
   ['post', '/video/reinstate', { owner: 'meno', permlink: 'old' }],
   ['put', '/user/trailer', { username: 'meno', permlink: 'old' }],
   ['post', '/stories/keep', { author: 'meno', permlink: 'snap-clip', signature: 'x', timestamp: Date.now() }],

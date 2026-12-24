@@ -130,6 +130,21 @@ describe('a playback that carries an ad', () => {
     expect((await sessionOf(res)).bannerMode).toBe('overlay');
   });
 
+  test("a turned video's banner is drawn by the page: burned in, it would turn along", async () => {
+    await fx.seed(db(), fx.placement({ format: 'video_banner' }).all);
+    const media = { manifest_cid: 'cid-1', rotation: 90, rotation_media: 'cid-1' };
+    await db().collection('embed-video').insertOne({ owner: 'creator1', permlink: 'vid-1', duration: 300, ...media });
+    const turned = await open().expect(200);
+    expect(turned.body.banner.overlay).toMatchObject({ label: 'Ad' });
+    expect((await sessionOf(turned)).bannerMode).toBe('overlay');
+
+    // Set for a file it no longer plays: upright, so burned in as ever.
+    await db().collection('embed-video').updateOne({ permlink: 'vid-1' }, { $set: { manifest_cid: 'cid-2' } });
+    const replaced = await open().expect(200);
+    expect(replaced.body.banner.overlay).toBeNull();
+    expect((await sessionOf(replaced)).bannerMode).toBe('burn');
+  });
+
   test('a moving banner is carried as a manifest, for the burn and for an overlay page', async () => {
     const p = fx.placement({ format: 'video_banner', creative: { kind: 'video', manifestCid: fx.CID('motion'), imageUrl: undefined, imageWidth: undefined, imageHeight: undefined } });
     await fx.seed(db(), p.all);

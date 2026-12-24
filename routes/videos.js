@@ -16,6 +16,7 @@ const { rankFeed } = require('../utils/feedRank');
 const { getTranscriptionTags, fetchAiFlagsBatch } = require('../utils/transcriptionTags');
 const { buildFollowFeed } = require('../utils/followFeed');
 const { videoOwnerGate } = require('../utils/videoOwnerProof');
+const { ROTATIONS, mediaOf, rotationOf } = require('../utils/videoRotation');
 
 // Cache whether hive_tags_lower has been backfilled
 // Once true it stays true. If false, re-check periodically so a backfill
@@ -800,6 +801,60 @@ router.put('/video/listing', validateApiKey, videoOwnerGate('listing'), async (r
     }
 });
 
+// Turn the picture of a video: `rotation` degrees clockwise (0, 90, 180, 270). Only
+// the players act on it (utils/videoRotation.js), the file stays as uploaded. Same
+// app-key auth as /video/thumbnail.
+router.put('/video/rotation', validateApiKey, videoOwnerGate('rotation'), async (req, res) => {
+    const db = getDb();
+    if (!ENABLE_MONGO_WRITES) {
+        return res.status(503).json({ success: false, error: 'Writes disabled', message: 'MongoDB writes are currently disabled' });
+    }
+    try {
+        const owner = asText(req.body?.owner).trim();
+        const permlink = asText(req.body?.permlink).trim();
+        const rotation = req.body?.rotation;
+        if (!owner || !permlink || !ROTATIONS.includes(rotation)) {
+            return res.status(400).json({ success: false, error: 'Invalid request', message: 'owner, permlink and a `rotation` of 0, 90, 180 or 270 are required' });
+        }
+
+        const now = new Date();
+        const videosCollection = db.collection('videos');
+        const embedVideoCollection = db.collection('embed-video');
+        const [videoDoc, embedDoc] = await Promise.all([
+            videosCollection.findOne({ owner, permlink }),
+            embedVideoCollection.findOne({ $or: [{ owner, permlink }, { hive_author: owner, hive_permlink: permlink }] }),
+        ]);
+
+        if (!videoDoc && !embedDoc) {
+            return res.status(404).json({ success: false, error: 'Video not found', message: `No video found for owner: ${owner}, permlink: ${permlink}` });
+        }
+        // The turn belongs to a file, and one still encoding has none yet.
+        if (!mediaOf(videoDoc) && !mediaOf(embedDoc)) {
+            return res.status(409).json({ success: false, error: 'Video not ready', message: 'This video is still being processed' });
+        }
+
+        const updated = [];
+        for (const [name, collection, doc] of [
+            ['videos', videosCollection, videoDoc],
+            ['embed-video', embedVideoCollection, embedDoc],
+        ]) {
+            const media = mediaOf(doc);
+            if (!media) continue;
+            await collection.updateOne(
+                { _id: doc._id },
+                { $set: { rotation, rotation_media: media, rotation_updated_at: now } }
+            );
+            updated.push(name);
+        }
+
+        console.log(`Rotation set to ${rotation} for ${owner}/${permlink} in [${updated.join(', ')}]`);
+        res.json({ success: true, message: 'Rotation updated', data: { owner, permlink, rotation, collections: updated } });
+    } catch (error) {
+        console.error('Error updating rotation:', error);
+        res.status(500).json({ success: false, error: 'Internal server error', message: 'Failed to update rotation' });
+    }
+});
+
 // Clear a video's "unavailable"/deleted shadow-ban — called after its source file
 // is replaced with a fresh, playable one (see the Replace-video flow). Same
 // app-key auth as the other /video/* mutations. Idempotent: a no-op if the video
@@ -924,6 +979,10 @@ router.get('/videodetails/:author/:permlink', async (req, res) => {
         if (video.mantecurated === undefined) {
             video.mantecurated = false;
         }
+
+        // The turn that counts for the file it plays now, not the raw field.
+        video.rotation = rotationOf(video);
+        delete video.rotation_media;
 
         // Anyone can read this route, so nothing that belongs to the owner or to us:
         // a gated video's guest list and source file, the uploader's network hashes
