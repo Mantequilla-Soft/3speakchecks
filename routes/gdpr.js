@@ -48,7 +48,7 @@ const DATA_SCOPE = [
   { key: 'scripts', label: 'Scripts and video plans', detail: 'Ideas, scripts, shot lists and storyboards you planned in Scripts, their saved versions, and the comments you wrote there. In projects others shared with you, your comments and saved versions are deleted and your name is taken off.', onChain: false },
   { key: 'reshares', label: 'Reshares', detail: 'Videos you reshared.', onChain: true },
   { key: 'viewer-tags', label: 'Viewer tags', detail: 'Topic labels you applied to videos when voting.', onChain: true },
-  { key: 'watch_history', label: 'Watch history', detail: 'Which videos you watched and where you stopped, if you left watch history enabled, and the short-lived playback sessions while you were signed in.', onChain: false },
+  { key: 'watch_history', label: 'Watch history', detail: 'Which videos you watched and where you stopped, and which Ideas shorts you have seen, if you left watch history enabled, and the short-lived playback sessions while you were signed in.', onChain: false },
   { key: 'rewards', label: 'Viewer and listener rewards', detail: 'Whether you turned on viewer or listener rewards, and the watching and listening tied to your name because you did.', onChain: false },
   { key: 'share_earn', label: 'Share & earn', detail: 'The views counted for the share links you sent out. Who watched is never stored with them.', onChain: false },
   { key: 'user-filters', label: 'Feed preferences', detail: 'Creators, videos and Snaps you hid, and your selected interests.', onChain: false },
