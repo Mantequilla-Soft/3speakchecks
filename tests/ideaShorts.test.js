@@ -95,7 +95,7 @@ describe('GET /idea-shorts', () => {
     expect(one.manifestUrl).toBe('https://ipfs-audio.3speak.tv/ipfs/Qmideanewccc/manifest.m3u8');
     expect(one.posterUrl).toBe('https://ipfs-audio.3speak.tv/ipfs/Qmideanewccc/poster.jpg');
     expect(one.subtitlesUrl).toMatch(/subtitles\.vtt$/);
-    expect(one.aiGenerated).toBe(true);
+    expect(one).not.toHaveProperty('aiGenerated'); // not AI-flagged content
     expect(one.source).toEqual({ title: 'Five whys', url: 'https://en.wikipedia.org/w/index.php?oldid=1', license: 'CC BY-SA 4.0' });
     expect(res.headers['cache-control']).toMatch(/max-age=60/);
   });

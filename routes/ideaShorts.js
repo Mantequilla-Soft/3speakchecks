@@ -9,8 +9,9 @@ const { ideaAssetUrl } = require('../utils/adGateways');
  * Ideas: short videos of practical ideas (how to, try this, a better way),
  * made from Wikipedia articles by the 3speak-idea-shiller pipeline and stored
  * in IDEA_SHORTS_COLLECTION. There is no Hive post behind one: no author, no
- * votes, no comments, no payout. Every one is AI-written (checked against its
- * article) and AI-voiced, and says so (`aiGenerated: true`).
+ * votes, no comments, no payout. The script is written by AI and checked
+ * against its article; the video says so itself. They are NOT AI-flagged
+ * content (owner, 2026-12-27), so no `aiGenerated` flag goes out with them.
  *
  * GET  /idea-shorts?limit=&exclude=a,b&interests=x,y
  *      Live ideas for the shorts feed to mix in. Ideas matching one of
@@ -64,7 +65,6 @@ function card(doc) {
     license: doc.license || '',
     credit: Array.isArray(doc.credit) ? doc.credit : [],
     publishedAt: doc.publishedAt || null,
-    aiGenerated: true,
   };
 }
 
