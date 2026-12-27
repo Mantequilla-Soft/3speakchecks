@@ -17,6 +17,9 @@ const { ideaAssetUrl } = require('../utils/adGateways');
  *      Live ideas for the shorts feed to mix in. Ideas matching one of
  *      `interests` come first, then the newest. `exclude` drops ids the page
  *      already has or has seen.
+ * GET  /idea-shorts/:id
+ *      One live idea, seen or not: the shared link to an idea
+ *      (3speak.tv/shorts?idea=<id>), which "Record your take" posts carry.
  * POST /idea-shorts/unseen  { user?, signature?, timestamp?, exclude?, limit? }
  *      The Ideas tab: live ideas this viewer has not seen yet. With the session
  *      vouch, the ideas recorded as seen for that account are left out too
@@ -71,12 +74,12 @@ function card(doc) {
 // The live list changes a few times a day at most, so one read serves everyone
 // for IDEA_SHORTS_CACHE_MS.
 let pool = { at: 0, items: [] };
+const LIVE = { status: 'live', 'video.manifestCid': { $type: 'string' } };
+const PROJECTION = { title: 1, kind: 1, kicker: 1, interests: 1, video: 1, source: 1, license: 1, credit: 1, publishedAt: 1 };
 async function livePool() {
   if (Date.now() - pool.at < IDEA_SHORTS_CACHE_MS) return pool.items;
   const docs = await getDb().collection(IDEA_SHORTS_COLLECTION)
-    .find({ status: 'live', 'video.manifestCid': { $type: 'string' } }, {
-      projection: { title: 1, kind: 1, kicker: 1, interests: 1, video: 1, source: 1, license: 1, credit: 1, publishedAt: 1 },
-    })
+    .find(LIVE, { projection: PROJECTION })
     .sort({ publishedAt: -1 })
     .limit(POOL_SIZE)
     .toArray();
@@ -98,6 +101,22 @@ router.get('/idea-shorts', async (req, res) => {
   const items = rank((await livePool()).filter((it) => !skip.has(it.id)), wordList(req.query.interests));
   res.set('Cache-Control', 'public, max-age=60');
   res.json({ success: true, ideas: items.slice(0, limit) });
+});
+
+// One idea by id, for a shared link. The pool holds the newest ones; an older
+// idea is read on its own. `unseen` and `seen` never reach here: they are POST
+// routes, and the id pattern turns a GET for either away.
+router.get('/idea-shorts/:id', async (req, res) => {
+  const id = String(req.params.id || '');
+  if (!ID_RE.test(id)) return res.status(400).json({ success: false, error: 'Bad id' });
+  let it = (await livePool()).find((x) => x.id === id) || null;
+  if (!it) {
+    const doc = await getDb().collection(IDEA_SHORTS_COLLECTION).findOne({ _id: id, ...LIVE }, { projection: PROJECTION });
+    it = doc ? card(doc) : null;
+  }
+  if (!it) return res.status(404).json({ success: false, error: 'No such idea' });
+  res.set('Cache-Control', 'public, max-age=300');
+  res.json({ success: true, idea: it });
 });
 
 async function seenIds(user) {

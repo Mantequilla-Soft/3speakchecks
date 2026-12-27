@@ -115,6 +115,26 @@ describe('GET /idea-shorts', () => {
   });
 });
 
+describe('GET /idea-shorts/:id', () => {
+  test('one live idea, from the cached list or read on its own', async () => {
+    const res = await request(app).get('/idea-shorts/idea-mid-bbb').expect(200);
+    expect(res.body.idea).toMatchObject({ id: 'idea-mid-bbb', title: 'Title idea-mid-bbb' });
+    expect(res.body.idea.manifestUrl).toMatch(/manifest\.m3u8$/);
+    expect(res.headers['cache-control']).toMatch(/max-age=300/);
+    // Older than the cached pool: read on its own.
+    DATA['idea-shorts'].push(idea('idea-older-fff', 0, ['food']));
+    await request(app).get('/idea-shorts/idea-older-fff').expect(200);
+  });
+
+  test('drafts, ideas without a video, unknown and malformed ids are not served', async () => {
+    await request(app).get('/idea-shorts/idea-draft-ddd').expect(404);
+    await request(app).get('/idea-shorts/idea-nocid-eee').expect(404);
+    await request(app).get('/idea-shorts/idea-nothere-zzz').expect(404);
+    await request(app).get('/idea-shorts/unseen').expect(400);
+    await request(app).get('/idea-shorts/IDEA-BAD').expect(400);
+  });
+});
+
 describe('POST /idea-shorts/seen and /unseen', () => {
   test('a seen mark needs the session vouch and a live idea', async () => {
     await request(app).post('/idea-shorts/seen').send({ user: 'alice', signature: 'bad', timestamp: Date.now(), id: 'idea-mid-bbb' }).expect(401);
