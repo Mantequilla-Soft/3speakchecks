@@ -37,6 +37,10 @@ const OWNED = [
   { coll: 'derived-content', field: 'author', scope: 'videos' },
   { coll: 'hiveprofiles', field: 'username', scope: 'profile' },
   { coll: 'playlists', field: 'owner', scope: 'playlists' },
+  // Moments (utils/moments.js): our copy of the parts of videos the account saved
+  // (the comments themselves are on Hive), and the stashes it follows.
+  { coll: 'moments', field: 'author', scope: 'moments' },
+  { coll: 'moment_follows', field: 'user', scope: 'moments' },
   // Scripts (services/scripts.js): video plans the account owns, with their saved
   // versions and comments (`owner` = the project's owner on every row, so a project's
   // versions and comments go with it). In projects others own: the account's own

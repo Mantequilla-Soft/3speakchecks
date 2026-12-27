@@ -45,6 +45,7 @@ const DATA_SCOPE = [
   { key: 'videos', label: 'Video and audio records', detail: 'Uploads, audio and podcast episodes, scheduled posts, titles, descriptions, thumbnails, sounds and encoding metadata.', onChain: true },
   { key: 'profile', label: 'Profile copy', detail: 'Our copy of your Hive profile: name, picture, about text and links.', onChain: true },
   { key: 'playlists', label: 'Playlists', detail: 'Playlists you created and the videos in them.', onChain: false },
+  { key: 'moments', label: 'Moments', detail: 'Parts of videos you saved to a stash, with the line you wrote, and the stashes you follow. The comments themselves are on Hive.', onChain: true },
   { key: 'scripts', label: 'Scripts and video plans', detail: 'Ideas, scripts, shot lists and storyboards you planned in Scripts, their saved versions, and the comments you wrote there. In projects others shared with you, your comments and saved versions are deleted and your name is taken off.', onChain: false },
   { key: 'reshares', label: 'Reshares', detail: 'Videos you reshared.', onChain: true },
   { key: 'viewer-tags', label: 'Viewer tags', detail: 'Topic labels you applied to videos when voting.', onChain: true },
