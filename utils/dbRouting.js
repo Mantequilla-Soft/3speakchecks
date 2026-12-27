@@ -86,6 +86,7 @@ const MIRROR_PATHS = [
   /^\/boosts\//,
   /^\/supports\//,
   /^\/derived\//,
+  /^\/moments\/(user|stash|saved)\//,
   /^\/curation\//,
   /^\/helper\//,
   /^\/user\/[^/]+\/(trailer|counts)\/?$/,

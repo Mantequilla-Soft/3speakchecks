@@ -159,6 +159,7 @@ app.use('/', require('./routes/commentInbox')); // creator comment inbox (vouche
 app.use('/', require('./routes/askBot'));  // Ask 3Speak chat bot (vouched, streamed); same ordering rule
 app.use('/', require('./routes/clipIdeas'));  // Shorts from this video: clip ranges for the owner (vouched); same ordering rule
 app.use('/', require('./routes/derived'));    // "Made from this": clips, audiograms, remixes, reactions of a post; same ordering rule
+app.use('/', require('./routes/moments'));    // Moments: parts of videos saved into stashes; same ordering rule
 app.use('/', require('./routes/helper'));     // helper score of one account (profile popup); same ordering rule
 app.use('/', require('./routes/scripts'));    // Scripts: plan videos from idea to upload (vouched); same ordering rule
 app.use('/', require('./routes/creatorEarnings')); // creator earnings per day and source; same ordering rule

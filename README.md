@@ -431,6 +431,13 @@ Podcast 2.0 feeds and their assets. Not JSON.
 | GET | `/collabs/post/:author/:permlink` | | Accepted co-creators of a post |
 | POST | `/derived/register` | `chain` | Index a post made from another (clip, audiogram, remix, reaction) |
 | GET | `/derived/:author/:permlink` | | What was made from a post |
+| POST | `/moments/register` | `chain` | Index a moment (a part of a video saved with a comment), or drop it after an edit |
+| GET | `/moments/user/:user` | | An account's stashes of moments, and how many were saved from its videos |
+| GET | `/moments/saved/:user` | | Moments other people saved from an account's videos |
+| GET | `/moments/recent` | | New stashes and quote cards, for the home page |
+| GET | `/moments/stash/:user/:key` | | The moments in one stash |
+| PUT | `/moments/follow` | `vouch` | Follow or unfollow a stash |
+| GET | `/moments/following/:user` | `vouch` | Followed stashes and their newest moments |
 | POST | `/creator-inbox` | `vouch` | Comments left for the creator |
 | POST | `/creator-inbox/done` | `vouch` | Mark an inbox comment done |
 | POST | `/creator-stats/clip-ideas` | `vouch` | Suggested Short clips from the owner's long video |
