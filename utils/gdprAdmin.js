@@ -62,6 +62,8 @@ const OWNED = [
   { coll: 'listen-sessions', field: 'listener', scope: 'watch_history' },
   { coll: 'audio-listen-sessions', field: 'username', scope: 'watch_history' },
   { coll: 'ad_sessions', field: 'viewer', scope: 'watch_history' },
+  // Which idea shorts (the Ideas tab) an account has seen, sent only with watch history on.
+  { coll: 'idea-short-seen', field: 'user', scope: 'watch_history' },
   // Viewer and listener rewards. `ad_viewer_watch` is the ONLY place viewing is tied
   // to a name, and it exists solely because the viewer opted in, so a deletion
   // request has to reach it and the opt-in row that authorised it.

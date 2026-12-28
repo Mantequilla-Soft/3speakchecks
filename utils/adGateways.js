@@ -184,6 +184,32 @@ function preferredHost({ browser = false, origin = null } = {}) {
   return ordered[0] || GATEWAY_HOSTS[0];
 }
 
+/**
+ * Idea shorts (routes/ideaShorts.js) are new content by definition: each is added to
+ * IPFS minutes before anyone watches it. Measured 2026-12-27 on a freshly added one:
+ * ipfs-audio.3speak.tv served the manifest, a playlist, a segment, the poster and the
+ * subtitles in 0.5 to 1.6 s with `Access-Control-Allow-Origin: *`, while
+ * ipfs-3speak.b-cdn.net hung for 60 s on the same CID. The publisher also fetches
+ * every file once through ipfs-audio before an idea goes live. So that host comes
+ * first for these, unless it is marked down or IDEA_SHORTS_GATEWAY names another.
+ */
+const IDEA_SHORTS_HOST = (() => {
+  const raw = String(process.env.IDEA_SHORTS_GATEWAY || '').trim();
+  if (!raw) return 'ipfs-audio.3speak.tv';
+  try {
+    return new URL(raw.includes('//') ? raw : `https://${raw}`).hostname || 'ipfs-audio.3speak.tv';
+  } catch (_) {
+    return 'ipfs-audio.3speak.tv';
+  }
+})();
+
+/** `https://<host>/ipfs/<cid>/<path>` for an idea short's file, for a browser. */
+function ideaAssetUrl(cid, path) {
+  if (!cid) return null;
+  const host = isGatewayDown(IDEA_SHORTS_HOST) ? preferredHost({ browser: true }) : IDEA_SHORTS_HOST;
+  return `https://${host}/ipfs/${cid}/${String(path || '').replace(/^\/+/, '')}`;
+}
+
 /** `https://<gateway>/ipfs/<cid>/manifest.m3u8`, or null for a creative with no CID. */
 function manifestUrlFor(cid, opts) {
   if (!cid) return null;
@@ -296,6 +322,7 @@ module.exports = {
   COLD_CAPABLE_HOSTS,
   preferredHost,
   manifestUrlFor,
+  ideaAssetUrl,
   cidFromManifestUrl,
   creativeManifestUrl,
   creativeIsEncoded,

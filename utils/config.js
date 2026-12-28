@@ -1092,6 +1092,13 @@ module.exports = {
     CARD_REACH_SEEN_PER_HOUR: parseIntMin(process.env.CARD_REACH_SEEN_PER_HOUR, 1500, 1),
     CARD_REACH_OPEN_WINDOW_MIN: parseIntMin(process.env.CARD_REACH_OPEN_WINDOW_MIN, 30, 1),
 
+    // Ideas (routes/ideaShorts.js): idea shorts made by the 3speak-idea-shiller
+    // pipeline, which seen marks belong to which account, and how long one read of
+    // the live list is reused.
+    IDEA_SHORTS_COLLECTION: process.env.IDEA_SHORTS_COLLECTION || 'idea-shorts',
+    IDEA_SHORTS_SEEN_COLLECTION: process.env.IDEA_SHORTS_SEEN_COLLECTION || 'idea-short-seen',
+    IDEA_SHORTS_CACHE_MS: parseIntMin(process.env.IDEA_SHORTS_CACHE_MS, 60 * 1000, 0),
+
     // Comment inbox (routes/commentInbox.js): what a creator marked done.
     COMMENT_INBOX_DONE_COLLECTION: process.env.COMMENT_INBOX_DONE_COLLECTION || 'comment_inbox_done',
     COMMENT_INBOX_DAYS: parseIntMin(process.env.COMMENT_INBOX_DAYS, 90, 7),
