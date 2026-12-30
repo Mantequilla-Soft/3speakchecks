@@ -23,6 +23,7 @@
  */
 
 const { getDb } = require('../../utils/db');
+const { hiveAccountCheck } = require('./accounts');
 
 // The core points store (agent A's port of lib/points.ts). Loaded when first
 // needed: it loads this module's neighbours too.
@@ -443,6 +444,8 @@ const QUEST_KINDS = new Set(['finish', 'listen', 'pollvote', 'tag', 'upload', 'r
  */
 async function awardPoints(items, now = Date.now(), { external = false } = {}) {
     const out = [];
+    // Warm-up users (no Hive account yet) never get points.
+    const onHive = await hiveAccountCheck(items.map((i) => core().pointsAccount(i && i.user)).filter(Boolean));
     for (const item of items) {
         const kind = item && item.kind;
         const spec = typeof kind === 'string' && Object.hasOwn(KINDS, kind) ? KINDS[kind] : undefined;
@@ -454,6 +457,7 @@ async function awardPoints(items, now = Date.now(), { external = false } = {}) {
             && !(external && kind === 'first' && m && m[2] === 'stream');
         if (!spec || !m || !fromOk) { out.push({ id, awarded: false, reason: 'invalid' }); continue; }
         if (!user) { out.push({ id, awarded: false, reason: 'account' }); continue; }
+        if (onHive(user) !== 'yes') { out.push({ id, awarded: false, reason: onHive(user) === 'no' ? 'account' : 'error' }); continue; }
         const units = Number.isInteger(item.units) && item.units >= 0 ? item.units : undefined;
         const checked = spec.check({ user, m, ref: typeof item.ref === 'string' ? item.ref.toLowerCase() : undefined, units });
         if (typeof checked === 'string') { out.push({ id, awarded: false, reason: checked }); continue; }

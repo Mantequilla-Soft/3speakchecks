@@ -22,7 +22,7 @@ let points;
 let ledger;
 
 beforeEach(() => {
-    ({ points, ledger } = freshPoints({ token: false }));
+    ({ points, ledger } = freshPoints({ token: false, accounts: ['alice', 'bob', 'carol', 'dave', 'fan', 'host1', 'host2'] }));
     awards.awardPoints.mockReset();
     quests.noteLiveWatch.mockClear();
     setLiveEarnHook(null);
