@@ -35,6 +35,11 @@ const OWNED = [
   { coll: 'sound_uses', field: 'author', scope: 'videos' },
   // "Made from this": clips, Shorts and remixes cut from someone's post.
   { coll: 'derived-content', field: 'author', scope: 'videos' },
+  // Captions (routes/subtitleEdit.js and the subtitle generator): the subtitle
+  // tracks of the account's videos, the ones it wrote itself among them, and its
+  // videos waiting in the generator's queue.
+  { coll: 'subtitles', field: 'author', scope: 'videos' },
+  { coll: 'subtitles-priority', field: 'author', scope: 'videos' },
   { coll: 'hiveprofiles', field: 'username', scope: 'profile' },
   { coll: 'playlists', field: 'owner', scope: 'playlists' },
   // Moments (utils/moments.js): our copy of the parts of videos the account saved

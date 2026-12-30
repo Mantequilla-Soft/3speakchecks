@@ -25,6 +25,19 @@
  * `subtitle_edits.<lang>.burnedIn`, so readers can list the track for the
  * transcript and search without switching CC on by default over the same words.
  *
+ * `source: true` (the uploader's subtitle editor): the author wrote this track
+ * themselves, in this language, and the generator translates every other language
+ * FROM it instead of from its own transcript. Kept on the row as
+ * `subtitle_source: { lang, cid, at, by }`, and the language's record gets
+ * `source: true`. A later edit of that language (the transcript editor) keeps
+ * `subtitle_source.cid` current, so the translations follow the author's text.
+ * `embedPermlink`, sent with it: the early upload gives the encoded file its own
+ * permlink, and the generator works on THAT row (mirroring to the Hive post's
+ * row). It must be the author's own upload, not linked to another post; the
+ * track is written there too and the Hive row is marked as its alias, as the
+ * generator's own mirror does. A video the generator has already been through
+ * (its row has processing_seconds) is put back on its queue for the translations.
+ *
  * Proof of authorship, same shape as the ad preferences (routes/advertise.js):
  * a signature over a message WE build from the request, accepted from the
  * author's own posting key or from a posting-authority delegate we sign with
@@ -122,7 +135,92 @@ async function ipfsAddPinned(text) {
 const pickKept = (rec) => ({
   ...(rec && rec.created ? { created: true } : {}),
   ...(rec && rec.burnedIn ? { burnedIn: true } : {}),
+  ...(rec && rec.source ? { source: true } : {}),
 });
+
+// What the route reads of a row
+const ROW_FIELDS = {
+  subtitles: 1, subtitle_edits: 1, subtitle_source: 1, is_alias: 1, embed_permlink: 1, processing_seconds: 1,
+};
+
+// Asking the generator to translate again is a whole pass over the video's
+// languages: a few times a day per video is plenty for fixing typos.
+const recentRequeues = new Map();
+const REQUEUES_PER_DAY = 6;
+function mayRequeue(key) {
+  const now = Date.now();
+  const list = (recentRequeues.get(key) || []).filter((t) => now - t < 24 * 60 * 60 * 1000);
+  if (list.length >= REQUEUES_PER_DAY) return false;
+  list.push(now);
+  recentRequeues.set(key, list);
+  return true;
+}
+
+/**
+ * The generator's row for a video: the embed permlink's row when the video went
+ * through the early upload (the Hive post's row is then its alias), else its own.
+ */
+function generatorKey(permlink, doc, embedPermlink) {
+  return embedPermlink || (doc && doc.embed_permlink) || permlink;
+}
+
+/**
+ * Puts a video the generator has already been through back on its queue, so it
+ * translates the author's new source text. A video it has not been through yet
+ * needs nothing: its first pass reads the source. Never fails the save.
+ */
+async function queueTranslation(db, author, key, generatorRow) {
+  try {
+    if (!generatorRow || generatorRow.processing_seconds == null) return false;
+    if (!mayRequeue(`${author}/${key}`)) return false;
+    // One entry per video however many edits come before it is picked up
+    await db.collection('subtitles-priority').updateOne(
+      { author, permlink: key },
+      { $setOnInsert: { author, permlink: key, requested_at: new Date(), reason: 'author-subtitles' } },
+      { upsert: true },
+    );
+    return true;
+  } catch (err) {
+    console.error('[subtitle-edit] queue', author, key, err.message);
+    return false;
+  }
+}
+
+/**
+ * The author's source track also on their upload's own row (the generator's),
+ * with the history of whatever that row had in the language before.
+ */
+async function writeToUpload(col, { author, embedPermlink, hivePermlink, lang, cid, base, source, now }) {
+  const prev = await col.findOne({ author, permlink: embedPermlink }, { projection: ROW_FIELDS });
+  const prevCid = prev && prev.subtitles && prev.subtitles[lang];
+  const prevRec = prev && prev.subtitle_edits && prev.subtitle_edits[lang];
+  const oldHistory = (prevRec && prevRec.history) || [];
+  const history = prevCid && prevCid !== cid
+    ? [{ cid: prevCid, replacedAt: now }].concat(oldHistory).slice(0, HISTORY_KEEP)
+    : oldHistory;
+  const oldSource = prev && prev.subtitle_source && prev.subtitle_source.lang;
+  await col.updateOne(
+    { author, permlink: embedPermlink },
+    {
+      $set: {
+        [`subtitles.${lang}`]: cid,
+        [`subtitle_edits.${lang}`]: {
+          ...base, ...pickKept(prevRec), ...(prevCid ? {} : { created: true }), source: true, history,
+        },
+        subtitle_source: source,
+      },
+      ...(oldSource && oldSource !== lang ? { $unset: { [`subtitle_edits.${oldSource}.source`]: '' } } : {}),
+      $setOnInsert: { isEmbed: true, isAudio: false, created_at: now },
+    },
+    { upsert: true },
+  );
+  // The Hive post's row is the upload's alias, as the generator's mirror marks it
+  await col.updateOne(
+    { author, permlink: hivePermlink },
+    { $set: { is_alias: true, embed_permlink: embedPermlink } },
+  );
+  return prev;
+}
 
 // A small per-author brake: a save is a pin and a database write.
 const recentSaves = new Map();
@@ -135,7 +233,8 @@ function tooMany(author) {
   return false;
 }
 
-// POST /subtitles/edit: { author, permlink, lang, cues: [{start,end,text}], signature, timestamp, burnedIn? }
+// POST /subtitles/edit: { author, permlink, lang, cues: [{start,end,text}], signature, timestamp,
+//   burnedIn?, source?, embedPermlink? }
 router.post('/subtitles/edit', express.json({ limit: '2mb' }), async (req, res) => {
   const b = req.body || {};
   const author = asText(b.author).toLowerCase();
@@ -143,6 +242,13 @@ router.post('/subtitles/edit', express.json({ limit: '2mb' }), async (req, res) 
   const lang = asText(b.lang).toLowerCase();
   if (!ACCOUNT_RE.test(author) || !PERMLINK_RE.test(permlink) || !LANG_RE.test(lang)) {
     return res.status(400).json({ success: false, error: 'invalid author, permlink or language' });
+  }
+  const asSource = b.source === true;
+  let embedPermlink = null;
+  if (asSource && b.embedPermlink != null && b.embedPermlink !== '') {
+    const e = asText(b.embedPermlink);
+    if (!PERMLINK_RE.test(e)) return res.status(400).json({ success: false, error: 'invalid upload' });
+    if (e !== permlink) embedPermlink = e;
   }
 
   const cues = validCues(b.cues);
@@ -186,80 +292,125 @@ router.post('/subtitles/edit', express.json({ limit: '2mb' }), async (req, res) 
   if (tooMany(author)) return res.status(429).json({ success: false, error: 'too many edits, try again later' });
 
   try {
-    const col = getDb().collection('subtitles');
-    const doc = await col.findOne({ author, permlink }, { projection: { subtitles: 1, subtitle_edits: 1 } });
+    const db = getDb();
+    const col = db.collection('subtitles');
+    if (embedPermlink) {
+      // The author's own upload, not linked to a post yet or linked to this one
+      const ev = await db.collection('embed-video').findOne(
+        { owner: author, permlink: embedPermlink },
+        { projection: { hive_permlink: 1 } },
+      );
+      if (!ev || (ev.hive_permlink && ev.hive_permlink !== permlink)) {
+        return res.status(404).json({ success: false, error: 'upload not found' });
+      }
+    }
+    const doc = await col.findOne({ author, permlink }, { projection: ROW_FIELDS });
     const previous = doc && doc.subtitles && doc.subtitles[lang];
+    const oldSource = doc && doc.subtitle_source && doc.subtitle_source.lang;
+    // Saved as the source, or an edit of the language that already is the source
+    const isSource = asSource || oldSource === lang;
+    const now = new Date();
+    const base = { by: author, signedBy: verdict.signer, at: now, lines: cues.length };
+    const sourceSet = (cid) => (isSource ? { subtitle_source: { lang, cid, at: now, by: author } } : {});
+    // A new source language: the old one is an ordinary author track again
+    const unsetOld = asSource && oldSource && oldSource !== lang
+      ? { $unset: { [`subtitle_edits.${oldSource}.source`]: '' } } : {};
+
+    let cid;
+    let answer;
     // A language the video has no captions in yet: the signature above proved the
     // author (or @threespeak for them), and the row is keyed by that author, so
     // only they can add one, and only to their own videos.
     if (!previous) {
       const langs = Object.keys((doc && doc.subtitles) || {});
       if (langs.length >= MAX_LANGUAGES) return res.status(409).json({ success: false, error: 'too many languages' });
-      const cid = await ipfsAddPinned(srt);
-      const now = new Date();
+      cid = await ipfsAddPinned(srt);
       const set = {
         [`subtitles.${lang}`]: cid,
         [`subtitle_edits.${lang}`]: {
-          by: author,
-          signedBy: verdict.signer,
-          at: now,
-          lines: cues.length,
+          ...base,
           created: true,
           ...(b.burnedIn === true ? { burnedIn: true } : {}),
+          ...(isSource ? { source: true } : {}),
           history: [],
         },
+        ...sourceSet(cid),
       };
       // A video without any captions has no row yet: made here (upsert). One
       // with other languages must still lack this one, or someone added it meanwhile.
       const r = doc
-        ? await col.updateOne({ author, permlink, [`subtitles.${lang}`]: { $exists: false } }, { $set: set })
+        ? await col.updateOne({ author, permlink, [`subtitles.${lang}`]: { $exists: false } }, { $set: set, ...unsetOld })
         : await col.updateOne({ author, permlink }, { $set: set }, { upsert: true });
       if (!r.matchedCount && !r.upsertedCount) {
         return res.status(409).json({ success: false, error: 'The captions were changed meanwhile. Reload and try again.' });
       }
-      return res.json({ success: true, cid, created: true });
+      answer = { success: true, cid, created: true };
+    } else {
+      cid = await ipfsAddPinned(srt);
+      const prevRec = doc.subtitle_edits && doc.subtitle_edits[lang];
+      if (cid === previous) {
+        if (!asSource) return res.json({ success: true, cid, unchanged: true });
+        // The same text sent as the source (a retry whose answer was lost, say):
+        // nothing to replace, but it is the source from now on.
+        await col.updateOne(
+          { author, permlink },
+          { $set: { [`subtitle_edits.${lang}.source`]: true, ...sourceSet(cid) }, ...unsetOld },
+        );
+        answer = { success: true, cid, unchanged: true };
+      } else {
+        const history = [{ cid: previous, replacedAt: now }]
+          .concat((prevRec && prevRec.history) || [])
+          .slice(0, HISTORY_KEEP);
+        const r = await col.updateOne(
+          { author, permlink, [`subtitles.${lang}`]: previous }, // nobody replaced it meanwhile
+          {
+            $set: {
+              [`subtitles.${lang}`]: cid,
+              [`subtitle_edits.${lang}`]: {
+                // "@threespeak on their behalf" and "the author's own key" are
+                // different facts; keep which one it was.
+                ...base,
+                // An author-added language stays marked as such (burnt in or not)
+                ...pickKept(prevRec),
+                ...(isSource ? { source: true } : {}),
+                history,
+              },
+              ...sourceSet(cid),
+            },
+            ...unsetOld,
+          },
+        );
+        if (!r.matchedCount) {
+          return res.status(409).json({ success: false, error: 'The captions were changed meanwhile. Reload and try again.' });
+        }
+        answer = { success: true, cid };
+      }
     }
 
-    const cid = await ipfsAddPinned(srt);
-    if (cid === previous) return res.json({ success: true, cid, unchanged: true });
-
-    const now = new Date();
-    const history = [{ cid: previous, replacedAt: now }]
-      .concat((doc.subtitle_edits && doc.subtitle_edits[lang] && doc.subtitle_edits[lang].history) || [])
-      .slice(0, HISTORY_KEEP);
-    await col.updateOne(
-      { author, permlink, [`subtitles.${lang}`]: previous }, // nobody replaced it meanwhile
-      {
-        $set: {
-          [`subtitles.${lang}`]: cid,
-          [`subtitle_edits.${lang}`]: {
-            by: author,
-            // "@threespeak on their behalf" and "the author's own key" are
-            // different facts; keep which one it was.
-            signedBy: verdict.signer,
-            at: now,
-            lines: cues.length,
-            // An author-added language stays marked as such (burnt in or not)
-            ...pickKept(doc.subtitle_edits && doc.subtitle_edits[lang]),
-            history,
-          },
-        },
-      },
-    ).then((r) => {
-      if (!r.matchedCount) {
-        const e = new Error('captions changed meanwhile');
-        e.status = 409;
-        throw e;
+    if (isSource) {
+      // The upload's own row: the one sent from the uploader, or the one this
+      // post's row is the alias of (a later edit on the watch page). Embedded
+      // players read that row, and it is the generator's.
+      const upload = embedPermlink
+        || (doc && doc.is_alias && PERMLINK_RE.test(asText(doc.embed_permlink)) ? doc.embed_permlink : null);
+      const key = generatorKey(permlink, doc, upload);
+      let generatorRow = key === permlink ? doc : null;
+      if (upload) {
+        generatorRow = await writeToUpload(col, {
+          author, embedPermlink: upload, hivePermlink: permlink, lang, cid, base,
+          source: { lang, cid, at: now, by: author }, now,
+        });
+      } else if (key !== permlink) {
+        generatorRow = await col.findOne({ author, permlink: key }, { projection: { processing_seconds: 1 } });
       }
-    });
-
-    res.json({ success: true, cid });
+      if (await queueTranslation(db, author, key, generatorRow)) answer.translating = true;
+    }
+    return res.json(answer);
   } catch (err) {
-    if (err.status === 409) return res.status(409).json({ success: false, error: 'The captions were changed meanwhile. Reload and try again.' });
     console.error('[subtitle-edit]', author, permlink, lang, err.message);
-    res.status(502).json({ success: false, error: 'could not save the captions' });
+    return res.status(502).json({ success: false, error: 'could not save the captions' });
   }
 });
 
 module.exports = router;
-module.exports._test = { cuesToSrt, cleanText, validCues, editMessage, srtTime };
+module.exports._test = { cuesToSrt, cleanText, validCues, editMessage, srtTime, generatorKey, recentRequeues };

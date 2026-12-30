@@ -42,7 +42,7 @@ const TYPES = new Set(['export', 'delete']);
  * reach, including ours. That distinction is the whole honesty of this feature.
  */
 const DATA_SCOPE = [
-  { key: 'videos', label: 'Video and audio records', detail: 'Uploads, audio and podcast episodes, scheduled posts, titles, descriptions, thumbnails, sounds and encoding metadata.', onChain: true },
+  { key: 'videos', label: 'Video and audio records', detail: 'Uploads, audio and podcast episodes, scheduled posts, titles, descriptions, thumbnails, subtitles (the ones you wrote too), sounds and encoding metadata.', onChain: true },
   { key: 'profile', label: 'Profile copy', detail: 'Our copy of your Hive profile: name, picture, about text and links.', onChain: true },
   { key: 'playlists', label: 'Playlists', detail: 'Playlists you created and the videos in them.', onChain: false },
   { key: 'moments', label: 'Moments', detail: 'Parts of videos you saved to a stash, with the line you wrote, and the stashes you follow. The comments themselves are on Hive.', onChain: true },

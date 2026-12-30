@@ -22,6 +22,8 @@ const mallory = hiveAccount('mallory');
 const threespeak = hiveAccount('threespeak');
 const peakd = hiveAccount('peakd.app');
 const busy = hiveAccount('busy-author');
+// Its own account for the uploader tests: the 60-saves brake counts per author
+const carol = hiveAccount('carol', { postingDelegates: ['threespeak'] });
 
 // ── the IPFS node stub ───────────────────────────────────────────────────────
 const ipfs = {
@@ -116,7 +118,7 @@ describe('POST /subtitles/edit', () => {
 
   beforeEach(async () => {
     pinClock(NOW);
-    fakeHiveChain([alice, mallory, threespeak, peakd, busy]);
+    fakeHiveChain([alice, mallory, threespeak, peakd, busy, carol]);
     await db().collection('subtitles').insertOne({ author: 'alice', permlink: 'my-video', subtitles: { en: 'QmOldEn', es: 'QmOldEs' } });
   });
   afterEach(() => jest.useRealTimers());
@@ -306,6 +308,180 @@ describe('POST /subtitles/edit', () => {
         await db().collection('subtitles').updateOne({ author: 'alice' }, { $set: { subtitles: many } });
         await send(editRequest({ lang: 'de' })).expect(409, { success: false, error: 'too many languages' });
         expect(ipfs.added).toHaveLength(0);
+      });
+    });
+
+    describe('the author\'s own subtitles from the uploader: the source the generator translates from', () => {
+      // The early upload's own permlink (the generator's row) and the Hive post's
+      const UPLOAD = 'abcd1234';
+      const POST = 'carol-video';
+      const carolRow = (permlink) => db().collection('subtitles').findOne({ author: 'carol', permlink });
+      const queue = () => db().collection('subtitles-priority').find({}, { projection: { _id: 0 } }).toArray();
+      const asCarol = (over = {}, extra = {}) => ({
+        ...editRequest({ signer: carol, author: 'carol', permlink: POST, ...over }),
+        source: true,
+        ...extra,
+      });
+      const upload = (doc = {}) => db().collection('embed-video').insertOne({ owner: 'carol', permlink: UPLOAD, ...doc });
+
+      beforeEach(() => E.recentRequeues.clear());
+
+      test('a new video: the track is stored as the source on the post and on the upload\'s own row', async () => {
+        await upload();
+        const res = await send(asCarol({}, { embedPermlink: UPLOAD })).expect(200);
+        expect(res.body).toEqual({ success: true, cid: 'QmNew1', created: true });
+        expect(ipfs.added).toHaveLength(1);
+
+        const source = { lang: 'en', cid: 'QmNew1', at: NOW, by: 'carol' };
+        const post = await carolRow(POST);
+        expect(post.subtitles).toEqual({ en: 'QmNew1' });
+        expect(post.subtitle_edits.en).toEqual({ by: 'carol', signedBy: 'carol', at: NOW, lines: 2, created: true, source: true, history: [] });
+        expect(post.subtitle_source).toEqual(source);
+        // marked as the upload's alias, as the generator's own mirror does
+        expect(post).toMatchObject({ is_alias: true, embed_permlink: UPLOAD });
+
+        const own = await carolRow(UPLOAD);
+        expect(own.subtitles).toEqual({ en: 'QmNew1' });
+        expect(own.subtitle_edits.en).toEqual(post.subtitle_edits.en);
+        expect(own.subtitle_source).toEqual(source);
+        expect(own).toMatchObject({ isEmbed: true, isAudio: false });
+        expect(own).not.toHaveProperty('is_alias');
+        // Not processed yet: its first pass finds the source, nothing is queued
+        expect(await queue()).toEqual([]);
+      });
+
+      test('an upload the generator already went through: its track is replaced, kept in the history, and the video is queued', async () => {
+        await upload({ hive_permlink: POST });
+        await db().collection('subtitles').insertOne({
+          author: 'carol', permlink: UPLOAD, processing_seconds: 80, subtitles: { en: 'QmWhisperEn', fr: 'QmFr' },
+        });
+        const res = await send(asCarol({}, { embedPermlink: UPLOAD })).expect(200);
+        expect(res.body).toEqual({ success: true, cid: 'QmNew1', created: true, translating: true });
+        const own = await carolRow(UPLOAD);
+        expect(own.subtitles).toEqual({ en: 'QmNew1', fr: 'QmFr' });
+        expect(own.subtitle_edits.en.history).toEqual([{ cid: 'QmWhisperEn', replacedAt: NOW }]);
+        expect(own.subtitle_edits.en).not.toHaveProperty('created');
+        expect(await queue()).toEqual([{ author: 'carol', permlink: UPLOAD, requested_at: NOW, reason: 'author-subtitles' }]);
+      });
+
+      test('saved again before the generator picks it up: still one queue entry', async () => {
+        await upload();
+        await db().collection('subtitles').insertOne({ author: 'carol', permlink: UPLOAD, processing_seconds: 80 });
+        await send(asCarol({}, { embedPermlink: UPLOAD })).expect(200);
+        await send(asCarol({ cues: [{ start: 0, end: 1, text: 'Fixed' }] }, { embedPermlink: UPLOAD })).expect(200);
+        expect(await queue()).toHaveLength(1);
+      });
+
+      test.each([
+        ['someone else\'s upload', { owner: 'alice' }],
+        ['an upload linked to another post', { hive_permlink: 'other-post' }],
+      ])('404 for %s, and nothing is pinned', async (_label, doc) => {
+        await upload(doc);
+        await send(asCarol({}, { embedPermlink: UPLOAD })).expect(404, { success: false, error: 'upload not found' });
+        expect(ipfs.added).toHaveLength(0);
+        expect(await carolRow(POST)).toBeNull();
+      });
+
+      test('404 for an upload that does not exist', async () => {
+        await send(asCarol({}, { embedPermlink: UPLOAD })).expect(404);
+      });
+
+      test('400 for an upload permlink that is not one', async () => {
+        await send(asCarol({}, { embedPermlink: '../x' })).expect(400, { success: false, error: 'invalid upload' });
+      });
+
+      test('without source the upload permlink is ignored', async () => {
+        await upload();
+        const { source, ...plain } = asCarol({}, { embedPermlink: UPLOAD });
+        expect(source).toBe(true);
+        await send(plain).expect(200);
+        expect(await carolRow(UPLOAD)).toBeNull();
+        expect(await carolRow(POST)).not.toHaveProperty('subtitle_source');
+      });
+
+      test('no upload permlink (or the same as the post): only the post\'s row', async () => {
+        await send(asCarol({}, { embedPermlink: POST })).expect(200);
+        expect((await carolRow(POST)).subtitle_source).toMatchObject({ lang: 'en', cid: 'QmNew1' });
+        expect(await db().collection('subtitles').countDocuments({ author: 'carol' })).toBe(1);
+      });
+
+      test('a later edit of the source language keeps the source current and asks for the translations again', async () => {
+        await upload({ hive_permlink: POST });
+        await send(asCarol({}, { embedPermlink: UPLOAD })).expect(200);
+        await db().collection('subtitles').updateOne({ author: 'carol', permlink: UPLOAD }, { $set: { processing_seconds: 80 } });
+
+        // the transcript editor on the watch page: the post's row, no source flag
+        const { source: _s, ...edit } = asCarol({ cues: [{ start: 0, end: 1, text: 'Typo fixed' }] });
+        const res = await send(edit).expect(200);
+        expect(res.body).toEqual({ success: true, cid: 'QmNew2', translating: true });
+        const post = await carolRow(POST);
+        expect(post.subtitle_source).toEqual({ lang: 'en', cid: 'QmNew2', at: NOW, by: 'carol' });
+        expect(post.subtitle_edits.en).toMatchObject({ created: true, source: true, lines: 1 });
+        expect(await queue()).toEqual([expect.objectContaining({ author: 'carol', permlink: UPLOAD })]);
+      });
+
+      test('that edit reaches the upload\'s own row too (embedded players read it)', async () => {
+        await upload({ hive_permlink: POST });
+        await send(asCarol({}, { embedPermlink: UPLOAD })).expect(200);
+        const { source: _s, ...edit } = asCarol({ cues: [{ start: 0, end: 1, text: 'Typo fixed' }] });
+        await send(edit).expect(200);
+        const own = await carolRow(UPLOAD);
+        expect(own.subtitles.en).toBe('QmNew2');
+        expect(own.subtitle_source).toMatchObject({ lang: 'en', cid: 'QmNew2' });
+        expect(own.subtitle_edits.en).toMatchObject({ source: true, lines: 1, history: [{ cid: 'QmNew1', replacedAt: NOW }] });
+      });
+
+      test('an edit of another language leaves the source alone and queues nothing', async () => {
+        await upload({ hive_permlink: POST });
+        await send(asCarol({}, { embedPermlink: UPLOAD })).expect(200);
+        await db().collection('subtitles').updateOne({ author: 'carol', permlink: UPLOAD }, { $set: { processing_seconds: 80 } });
+        const { source: _s, ...edit } = asCarol({ lang: 'de' });
+        const res = await send(edit).expect(200);
+        expect(res.body).not.toHaveProperty('translating');
+        const post = await carolRow(POST);
+        expect(post.subtitle_source.lang).toBe('en');
+        expect(post.subtitle_edits.de).not.toHaveProperty('source');
+        expect(await queue()).toEqual([]);
+      });
+
+      test('the same text sent again as the source (a retry): unchanged, and still the source', async () => {
+        await db().collection('subtitles').insertOne({ author: 'carol', permlink: POST, subtitles: { en: 'QmSame' } });
+        ipfs.nextHash = 'QmSame';
+        await send(asCarol()).expect(200, { success: true, cid: 'QmSame', unchanged: true });
+        const post = await carolRow(POST);
+        expect(post.subtitle_source).toMatchObject({ lang: 'en', cid: 'QmSame' });
+        expect(post.subtitle_edits.en).toEqual({ source: true });
+      });
+
+      test('a new source language: the old one is an ordinary author track again', async () => {
+        await send(asCarol()).expect(200);
+        await send(asCarol({ lang: 'de' })).expect(200);
+        const post = await carolRow(POST);
+        expect(post.subtitle_source.lang).toBe('de');
+        expect(post.subtitle_edits.de.source).toBe(true);
+        expect(post.subtitle_edits.en).not.toHaveProperty('source');
+        expect(post.subtitle_edits.en).toMatchObject({ by: 'carol', created: true });
+      });
+
+      test(`a video is queued for translation at most ${6} times a day`, async () => {
+        await db().collection('subtitles').insertOne({ author: 'carol', permlink: POST, processing_seconds: 9, subtitles: { en: 'QmA' } });
+        const answers = [];
+        for (let i = 0; i < 7; i += 1) {
+          const res = await send(asCarol({ cues: [{ start: 0, end: 1, text: `take ${i}` }] })).expect(200);
+          answers.push(!!res.body.translating);
+          await db().collection('subtitles-priority').deleteMany({}); // the generator picked it up
+        }
+        expect(answers).toEqual([true, true, true, true, true, true, false]);
+      });
+
+      test('the queue failing never fails the save', async () => {
+        jest.spyOn(console, 'error').mockImplementation(() => {});
+        await db().collection('subtitles').insertOne({ author: 'carol', permlink: POST, processing_seconds: 9 });
+        await db().collection('subtitles-priority').createIndex({ author: 1 }, { unique: true });
+        await db().collection('subtitles-priority').insertOne({ author: 'carol', permlink: 'something-else' });
+        const res = await send(asCarol()).expect(200);
+        expect(res.body).toEqual({ success: true, cid: 'QmNew1', created: true });
+        await db().collection('subtitles-priority').dropIndex('author_1');
       });
     });
 
