@@ -184,7 +184,12 @@ registerShopItem({
     async fulfil(order) {
         const room = String(order.data.room);
         const event = { type: 'readaloud', id: `ra-${order.id}`, room, sender: order.user, message: order.data.text, timestamp: Date.now() };
-        await effect([sendAction(room, 'boost', event, true)], true);
+        // Spoken first (required: refunded when it cannot be), then a line in the chat like any
+        // other message, so viewers read it and it is still there after a reload.
+        await effect([
+            sendAction(room, 'boost', event, true),
+            lineAction(room, { id: event.id, identity: order.user, name: order.user, text: String(order.data.text), system: { kind: 'highlight', from: order.user } }),
+        ], true);
         return event;
     },
 });

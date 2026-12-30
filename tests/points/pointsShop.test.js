@@ -192,6 +192,12 @@ describe('live items', () => {
     let res = await shop('readaloud', { room: ROOM, text: 'Hello Alice' });
     expect(res.status).toBe(201);
     expect(sent('boost')[0]).toMatchObject({ required: true, data: { type: 'readaloud', sender: 'fan', message: 'Hello Alice' } });
+    // The same message is a line in the chat too (one id, so the dock shows it once), after the spoken one.
+    const line = live.effects.find((a) => a.do === 'line');
+    expect(line).toMatchObject({ room: ROOM, line: { id: sent('boost')[0].data.id, identity: 'fan', text: 'Hello Alice', system: { kind: 'highlight', from: 'fan' } } });
+    expect(live.effects.indexOf(line)).toBeGreaterThan(live.effects.indexOf(sent('boost')[0]));
+    // Only a paid highlight is pinned on top.
+    expect(live.effects.some((a) => a.do === 'pin')).toBe(false);
     expect((await shop('readaloud', { room: ROOM, text: '' })).status).toBe(400);
     live.rooms.set(ROOM, { host: 'alice', readAloud: false });
     res = await shop('readaloud', { room: ROOM, text: 'again' });
