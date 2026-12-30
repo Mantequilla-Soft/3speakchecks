@@ -31,7 +31,8 @@ const { tokenConfigured, tokenLive } = require('./token');
 const { registerPointsTimer } = require('./timers');
 
 /** How long an event that could still be a 3Speak spend waits before it counts. */
-const OUTSIDE_SETTLE_MS = 15 * 60 * 1000;
+// Owner 2026-12-30: a transfer made on Magi shows within about 5 minutes.
+const OUTSIDE_SETTLE_MS = 5 * 60 * 1000;
 // The indexer answers at most 100 rows a query, whatever the limit says.
 const PAGE = 100;
 const MAX_PAGES = 20;
