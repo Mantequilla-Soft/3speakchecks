@@ -350,6 +350,25 @@ describe('POST /subtitles/edit', () => {
         expect(await queue()).toEqual([]);
       });
 
+      test('words burnt into the picture (a Short from the editor): marked on both rows, so CC stays off on each', async () => {
+        await upload();
+        await send(asCarol({}, { embedPermlink: UPLOAD, burnedIn: true })).expect(200);
+        expect((await carolRow(POST)).subtitle_edits.en).toMatchObject({ burnedIn: true, source: true });
+        expect((await carolRow(UPLOAD)).subtitle_edits.en).toMatchObject({ burnedIn: true, source: true });
+      });
+
+      test('a later edit keeps the burnt-in mark on the post, and brings it to an upload row that lacked the language', async () => {
+        await upload({ hive_permlink: POST });
+        await db().collection('subtitles').insertOne({
+          author: 'carol', permlink: POST, subtitles: { en: 'QmOld' },
+          subtitle_edits: { en: { by: 'carol', created: true, burnedIn: true, history: [] } },
+        });
+        // burnedIn is only read when a language is added: not sent again here
+        await send(asCarol({}, { embedPermlink: UPLOAD })).expect(200);
+        expect((await carolRow(POST)).subtitle_edits.en).toMatchObject({ burnedIn: true, created: true, source: true });
+        expect((await carolRow(UPLOAD)).subtitle_edits.en).toMatchObject({ burnedIn: true, created: true, source: true });
+      });
+
       test('an upload the generator already went through: its track is replaced, kept in the history, and the video is queued', async () => {
         await upload({ hive_permlink: POST });
         await db().collection('subtitles').insertOne({

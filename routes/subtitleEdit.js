@@ -190,7 +190,7 @@ async function queueTranslation(db, author, key, generatorRow) {
  * The author's source track also on their upload's own row (the generator's),
  * with the history of whatever that row had in the language before.
  */
-async function writeToUpload(col, { author, embedPermlink, hivePermlink, lang, cid, base, source, now }) {
+async function writeToUpload(col, { author, embedPermlink, hivePermlink, lang, cid, base, burnedIn, source, now }) {
   const prev = await col.findOne({ author, permlink: embedPermlink }, { projection: ROW_FIELDS });
   const prevCid = prev && prev.subtitles && prev.subtitles[lang];
   const prevRec = prev && prev.subtitle_edits && prev.subtitle_edits[lang];
@@ -205,7 +205,10 @@ async function writeToUpload(col, { author, embedPermlink, hivePermlink, lang, c
       $set: {
         [`subtitles.${lang}`]: cid,
         [`subtitle_edits.${lang}`]: {
-          ...base, ...pickKept(prevRec), ...(prevCid ? {} : { created: true }), source: true, history,
+          ...base, ...pickKept(prevRec), ...(prevCid ? {} : { created: true }),
+          // Burnt into the picture on the post's row: CC stays off here too
+          ...(burnedIn ? { burnedIn: true } : {}),
+          source: true, history,
         },
         subtitle_source: source,
       },
@@ -315,6 +318,9 @@ router.post('/subtitles/edit', express.json({ limit: '2mb' }), async (req, res) 
     // A new source language: the old one is an ordinary author track again
     const unsetOld = asSource && oldSource && oldSource !== lang
       ? { $unset: { [`subtitle_edits.${oldSource}.source`]: '' } } : {};
+    // Words burnt into the picture: read when the language is added, kept after
+    const prevEdit = doc && doc.subtitle_edits && doc.subtitle_edits[lang];
+    const burnedIn = previous ? !!(prevEdit && prevEdit.burnedIn) : b.burnedIn === true;
 
     let cid;
     let answer;
@@ -330,7 +336,7 @@ router.post('/subtitles/edit', express.json({ limit: '2mb' }), async (req, res) 
         [`subtitle_edits.${lang}`]: {
           ...base,
           created: true,
-          ...(b.burnedIn === true ? { burnedIn: true } : {}),
+          ...(burnedIn ? { burnedIn: true } : {}),
           ...(isSource ? { source: true } : {}),
           history: [],
         },
@@ -397,7 +403,7 @@ router.post('/subtitles/edit', express.json({ limit: '2mb' }), async (req, res) 
       let generatorRow = key === permlink ? doc : null;
       if (upload) {
         generatorRow = await writeToUpload(col, {
-          author, embedPermlink: upload, hivePermlink: permlink, lang, cid, base,
+          author, embedPermlink: upload, hivePermlink: permlink, lang, cid, base, burnedIn,
           source: { lang, cid, at: now, by: author }, now,
         });
       } else if (key !== permlink) {
