@@ -22,7 +22,7 @@ let ledger;
 const asked = [];
 
 beforeEach(() => {
-    ({ points, ledger } = freshPoints({ token: false }));
+    ({ points, ledger } = freshPoints({ token: false, accounts: ['alice', 'bob', 'carol', 'dave', 'fan', 'pro1', 'pro2'] }));
     asked.length = 0;
     // `pro1` and `pro2` are Pro; everyone else is not.
     pro.setPointsProCheck((users) => {

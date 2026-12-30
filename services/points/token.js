@@ -27,6 +27,7 @@
  */
 const crypto = require('crypto');
 const { env, envInt } = require('./config');
+const { existingAccounts, resetKnownAccounts } = require('./accounts');
 const { hiveClient } = require('./hive');
 const { MISSING_AUTHORITY_RE, contractCallOp, hiveAddress, magi, tokenContract } = require('./magi');
 const { lazyCollections, ensureIndex, isDuplicate } = require('./db');
@@ -433,18 +434,6 @@ async function grantedOf(users) {
         });
     }
     return new Set(users.filter((u) => granted.has(u)));
-}
-
-const knownAccounts = new Set();
-/** The accounts that exist on Hive: a well-formed name nobody registered
- *  passes the contract's address check and would get the points. */
-async function existingAccounts(users) {
-    const ask = users.filter((u) => !knownAccounts.has(u));
-    for (let i = 0; i < ask.length; i += 100) {
-        const found = await hiveClient().database.getAccounts(ask.slice(i, i + 100));
-        for (const a of found) knownAccounts.add(a.name);
-    }
-    return new Set(users.filter((u) => knownAccounts.has(u)));
 }
 
 // ── minting ───────────────────────────────────────────────────────────────
@@ -1292,7 +1281,7 @@ function startPointsToken(log = console.log) {
 /** Tests. */
 function resetPointsToken() {
     granted.clear();
-    knownAccounts.clear();
+    resetKnownAccounts();
     lastBuild = 0;
     lastBuildLoaded = false;
     liveCache = null;

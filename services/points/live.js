@@ -23,6 +23,9 @@
  *   anything else   an award (agent B's services/points/awards.js awardPoints):
  *                   collab, party, peak10, first, quest and the rest.
  *
+ * Only Hive accounts earn: a row of somebody warming up (no Hive account yet) is
+ * 'invalid', and 'error' (sent again) while Hive cannot be read.
+ *
  * Idempotent: a row's ledger id is `lv:<id>`, claimed before the balance moves,
  * so a retried batch pays nothing twice ('already').
  */
@@ -36,6 +39,7 @@ const { POINTS_KINDS, ledgerStore, newRow } = require('./ledger');
 // test file's mock and the real module disagree inside one Jest worker.
 const awards = require('./awards');
 const quests = require('./quests');
+const { hiveAccountCheck } = require('./accounts');
 
 const LIVE_KINDS = new Set(['watch', 'stream', 'chat', 'raid', 'battle', 'boost']);
 const ID_RE = /^[A-Za-z0-9_:.@|/~+=-]{1,200}$/;
@@ -93,7 +97,7 @@ const AWARD_OUTCOME = { already: 'already', limit: 'limit', error: 'error' };
 async function earnLive(rows, now = Date.now()) {
     const list = Array.isArray(rows) ? rows.slice(0, EARN_ROWS_MAX) : [];
     const results = list.map((r) => ({ id: typeof r?.id === 'string' ? r.id : '', outcome: 'invalid', amount: 0 }));
-    const live = [];
+    let live = [];
     const awards = [];
     list.forEach((r, i) => {
         if (!r || typeof r !== 'object' || typeof r.id !== 'string' || !ID_RE.test(r.id)) return;
@@ -107,6 +111,14 @@ async function earnLive(rows, now = Date.now()) {
         else awards.push({ i, item: { id: r.id, user, kind, ...(ref ? { ref } : {}), ...(intOf(r.units) !== null ? { units: r.units } : {}) } });
     });
 
+    if (live.length) {
+        const onHive = await hiveAccountCheck(live.map((e) => e.user));
+        live = live.filter((e) => {
+            const is = onHive(e.user);
+            if (is === 'unknown') results[e.i].outcome = 'error';
+            return is === 'yes';
+        });
+    }
     if (live.length) {
         await payLive(live, results);
         await noteQuestMinutes(live, results);
