@@ -1,7 +1,8 @@
 /**
  * Duration repair (services/durationSync.js): a published video with no length
  * gets one from its own manifest, an unreadable manifest is stamped and retried on
- * a fresh/old cadence, and a duration that is already set is never overwritten.
+ * a fresh/old cadence, and a duration that is already set is never overwritten,
+ * unless a viewer's player reported it (durationSource: 'player').
  * The manifest reader (utils/videoDuration.durationFromManifest) is stubbed per CID.
  */
 jest.mock('../../utils/videoDuration', () => ({
@@ -141,6 +142,63 @@ describe('embed videos', () => {
 
     expect(run.updated).toBe(0);
     expect((await embeds().findOne({ permlink: 'race' })).duration).toBe(77);
+  });
+
+  describe("a length a viewer's player filled in", () => {
+    const reported = (permlink, duration, extra = {}) => embed(permlink, {
+      duration, durationSource: 'player', durationFilledAt: ago(MINUTE), ...extra,
+    });
+
+    test('is measured and replaced: a stream of almost two hours that was saved as 6 seconds', async () => {
+      await embeds().insertOne(reported('stream', 6));
+      manifests['cid-stream'] = 6556.8;
+
+      expect(await syncDurations()).toEqual({ scanned: 1, updated: 1, unreadable: 0 });
+
+      const d = await embeds().findOne({ permlink: 'stream' });
+      expect(d).toMatchObject({ duration: 6557, duration_source: 'manifest', duration_backfilled_at: NOW });
+      // The player's mark goes: with it the player still treats the length as unproven.
+      expect(d).not.toHaveProperty('durationSource');
+      expect(d).not.toHaveProperty('durationFilledAt');
+    });
+
+    test('is measured once: a right one is confirmed and not read again', async () => {
+      await embeds().insertOne(reported('short', 22));
+      manifests['cid-short'] = 22.1;
+      await syncDurations();
+      expect(await embeds().findOne({ permlink: 'short' })).toMatchObject({ duration: 22, duration_source: 'manifest' });
+
+      jest.setSystemTime(new Date(NOW.getTime() + 8 * DAY));
+      vd.durationFromManifest.mockClear();
+      expect((await syncDurations()).scanned).toBe(0);
+      expect(vd.durationFromManifest).not.toHaveBeenCalled();
+    });
+
+    test('stays when the manifest cannot be read, and is tried again later', async () => {
+      await embeds().insertOne(reported('gone', 6, { createdAt: ago(DAY) }));
+
+      expect(await syncDurations()).toEqual({ scanned: 1, updated: 0, unreadable: 1 });
+      expect(await embeds().findOne({ permlink: 'gone' })).toMatchObject({ duration: 6, durationSource: 'player' });
+      expect((await syncDurations()).scanned).toBe(0);
+
+      jest.setSystemTime(new Date(NOW.getTime() + 31 * MINUTE));
+      manifests['cid-gone'] = 300;
+      expect((await syncDurations()).updated).toBe(1);
+      expect((await embeds().findOne({ permlink: 'gone' })).duration).toBe(300);
+    });
+
+    test('that arrives while the manifest is read does not win over the measured one', async () => {
+      await embeds().insertOne(embed('race'));
+      vd.durationFromManifest.mockImplementation(async () => {
+        await embeds().updateOne({ permlink: 'race' }, { $set: { duration: 6, durationSource: 'player', durationFilledAt: NOW } });
+        return 120;
+      });
+
+      expect((await syncDurations()).updated).toBe(1);
+      const d = await embeds().findOne({ permlink: 'race' });
+      expect(d.duration).toBe(120);
+      expect(d).not.toHaveProperty('durationSource');
+    });
   });
 
   test('a failed write is logged and reported as nothing done', async () => {

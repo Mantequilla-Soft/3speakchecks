@@ -22,7 +22,12 @@ const {
 // already knows the answer at the moment it publishes. Until that lands, this is
 // the stopgap.
 //
-// Additive only: never overwrites a duration that is already set.
+// It never overwrites a duration that is already set, with one exception: a length a
+// viewer's player filled in (`durationSource: 'player'`, the player's POST
+// /api/duration). That is only what one browser said, and a player that asks too early
+// reads the first buffered seconds: a stream of 1:49:17 was saved as 6 s, minutes
+// before this worker came by. Those are measured like a missing one, once.
+const NOT_MEASURED = [...UNKNOWN_DURATION, { durationSource: 'player' }];
 
 /** Small pooled map — the IPFS gateway is the constraint, not us. */
 async function pooled(items, limit, fn) {
@@ -54,7 +59,7 @@ async function syncDurations() {
         status: 'published',
         manifest_cid: { $nin: [null, ''] },
         $and: [
-            { $or: UNKNOWN_DURATION },
+            { $or: NOT_MEASURED },
             {
                 $or: [
                     { duration_sync_checked_at: { $exists: false } },
@@ -86,10 +91,10 @@ async function syncDurations() {
         }
         fillOps.push({
             updateOne: {
-                // Re-assert "still unknown" at write time: a file replacement or a
+                // Re-assert "still not measured" at write time: a file replacement or a
                 // late client write may have set a real duration since we read the doc,
                 // and theirs is not ours to overwrite.
-                filter: { _id: d._id, $or: UNKNOWN_DURATION },
+                filter: { _id: d._id, $or: NOT_MEASURED },
                 update: {
                     $set: {
                         // Never 0: a sub-second clip rounded down would still read as
@@ -101,6 +106,9 @@ async function syncDurations() {
                         duration_backfilled_at: new Date(),
                         duration_sync_checked_at: new Date(),
                     },
+                    // Measured now: no longer a player's word (its watch tracker reads
+                    // this mark too), and no longer a candidate here.
+                    $unset: { durationSource: '', durationFilledAt: '' },
                 },
             },
         });
