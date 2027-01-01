@@ -6,7 +6,8 @@
  * MODERATION-VISIBILITY flag, distinct from `banned` (which gates posting/upload and
  * is read separately by /check + the login gate). Only visibility is affected here.
  *
- * The set is loaded once per TTL into an in-process Set — same "stale beats broken"
+ * The set is loaded once per TTL (30 s: hiding somebody should show within a minute)
+ * into an in-process Set — same "stale beats broken"
  * pattern as utils/curation.js and utils/discoverPool.js: on a load error we keep the
  * previous set rather than un-hide everyone. ~900 usernames is a few KB. Usernames are
  * lowercased so matching is case-insensitive against video `owner` / `hive_author` and
@@ -23,7 +24,7 @@
 const { getDb } = require('./db');
 const hiveBlacklist = require('./hiveBlacklist');
 
-const TTL = parseInt(process.env.HIDDEN_CREATORS_TTL_MS, 10) || 5 * 60 * 1000;
+const TTL = parseInt(process.env.HIDDEN_CREATORS_TTL_MS, 10) || 30 * 1000;
 
 // base: the hidden creators from Mongo. set: base + the Hive blacklist, rebuilt when
 // either changes (bl = the blacklist version it was built from).
@@ -51,11 +52,18 @@ async function refresh(db) {
   return current();
 }
 
+// One read at a time: requests that find the set expired together share it.
+let inFlight = null;
+function sharedRefresh(db) {
+  if (!inFlight) inFlight = refresh(db).finally(() => { inFlight = null; });
+  return inFlight;
+}
+
 /** The cached Set of hidden usernames (lowercased). Refreshes past the TTL. */
 async function getHiddenSet(db) {
   if (cache.loaded && Date.now() - cache.at < TTL) return current();
   try {
-    return await refresh(db);
+    return await sharedRefresh(db);
   } catch (e) {
     console.warn('[hidden] refresh failed, using stale set:', e.message);
     return current(); // stale (or only the Hive blacklist on first-load failure), never throw
@@ -104,7 +112,11 @@ let warming = false;
 function startWarmer() {
   if (warming) return;
   warming = true;
-  const tick = () => { getHiddenSet().catch(() => {}); };
+  // Every tick reads. Through getHiddenSet it would skip every second one: the set is
+  // stamped when its read ENDS, so at the next tick it is still just under the TTL.
+  const tick = () => {
+    sharedRefresh().catch((e) => console.warn('[hidden] refresh failed, using stale set:', e.message));
+  };
   tick();
   const t = setInterval(tick, TTL);
   if (t.unref) t.unref(); // don't keep the process alive for this
