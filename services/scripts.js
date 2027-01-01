@@ -12,11 +12,19 @@
  *   mood    the mood board: images (ours, or found on Wikimedia Commons, with
  *           their credit and licence), colours and notes, each with an optional note
  *
- * Saving: the idea and the project's title, stage, kind and colour are patched
- * field by field (last write wins, `metaRev` goes up). script, shots, frames and mood
- * are saved whole, each with its own `rev`: a save names the rev it was made from and
- * is refused (409 stale, with the part as stored now) when someone saved in
- * between. The site then offers "Load theirs" or "Keep mine" (a save on the new rev).
+ * Content plan (the site's /plan calendar): a project planned for a day carries
+ * `planDate` ('' or 'YYYY-MM-DD', a real day from 2000-01-01 to 2100-12-31) and
+ * `planTime` ('' or 'HH:MM', 24 hours). A time needs a date, and clearing the date
+ * clears the time. Both are set on create and patched like the title (below).
+ * The posting rhythm of an account (posts a week per kind, the day its week starts)
+ * is one row in script_plans, `_id` = the account (getPlan, savePlan).
+ *
+ * Saving: the idea and the project's title, stage, kind, colour and plan day and
+ * time are patched field by field (last write wins, `metaRev` goes up). script,
+ * shots, frames and mood are saved whole, each with its own `rev`: a save names the
+ * rev it was made from and is refused (409 stale, with the part as stored now) when
+ * someone saved in between. The site then offers "Load theirs" or "Keep mine" (a
+ * save on the new rev).
  *
  * Versions: a script save stores a snapshot when the newest one is older than
  * 15 minutes; editors can also save a named one. The newest 60 unnamed and 30
@@ -25,14 +33,15 @@
  * Presence: `ping` puts the caller in the project's `here` list for 45 seconds
  * and answers the revs, so an open page sees what changed and who else is in.
  *
- * Collections (db threespeak): script_projects, script_versions, script_comments.
- * GDPR: utils/gdprAdmin.js lists them under the `scripts` scope.
+ * Collections (db threespeak): script_projects, script_versions, script_comments,
+ * script_plans. GDPR: utils/gdprAdmin.js lists them under the `scripts` scope.
  */
 const { ObjectId } = require('mongodb');
 
 const PROJECTS = 'script_projects';
 const VERSIONS = 'script_versions';
 const COMMENTS = 'script_comments';
+const PLANS = 'script_plans';
 
 const STAGES = ['idea', 'research', 'script', 'ready', 'filming', 'editing', 'published', 'dropped'];
 const KINDS = ['video', 'short', 'audio', 'live'];
@@ -61,6 +70,7 @@ const LIMITS = {
     moods: 200, moodNote: 1000, sourceTitle: 200, credit: 200, license: 80, palette: 6, imageSide: 20000,
     collaborators: 10, projects: 500, comments: 2000, comment: 2000, versionLabel: 80,
     keepVersions: 60, keepNamedVersions: 30,
+    cadence: 21, planFirstDay: '2000-01-01', planLastDay: '2100-12-31',
 };
 const SNAPSHOT_EVERY_MS = 15 * 60 * 1000;
 const HERE_MS = 45 * 1000;
@@ -72,6 +82,8 @@ const ACCOUNT_RE = /^[a-z][a-z0-9.-]{2,15}$/;
 const PERMLINK_RE = /^[a-z0-9][a-z0-9-]{0,254}$/;
 const HEX24_RE = /^[0-9a-f]{24}$/i;
 const COLOR_RE = /^#[0-9a-f]{6}$/;
+const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const TIME_RE = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
 
 class ScriptError extends Error {
     constructor(status, code, message, extra = {}) {
@@ -165,6 +177,33 @@ function title(v, field = 'title') {
     if (s.length > LIMITS.title) throw invalid(field, `${field} is longer than ${LIMITS.title} characters`);
     return s;
 }
+
+/** The day a project is planned for: '' (not planned) or a real calendar day 'YYYY-MM-DD'. */
+function planDate(v, field = 'planDate') {
+    if (v === undefined || v === null) return '';
+    if (typeof v !== 'string') throw invalid(field, 'A date is YYYY-MM-DD.');
+    const s = v.trim();
+    if (!s) return '';
+    const m = DATE_RE.exec(s);
+    if (!m) throw invalid(field, 'A date is YYYY-MM-DD.');
+    const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
+    const day = new Date(Date.UTC(y, mo - 1, d));
+    // Date.UTC rolls 2027-02-30 over to 2027-03-02: a day that does not exist comes back changed.
+    if (day.getUTCFullYear() !== y || day.getUTCMonth() !== mo - 1 || day.getUTCDate() !== d) throw invalid(field, 'That day does not exist.');
+    if (s < LIMITS.planFirstDay || s > LIMITS.planLastDay) throw invalid(field, 'A date is from 2000-01-01 to 2100-12-31.');
+    return s;
+}
+
+/** The time of day a project is planned for: '' or 'HH:MM' (24 hours, 00:00 to 23:59). */
+function planTime(v, field = 'planTime') {
+    if (v === undefined || v === null) return '';
+    if (typeof v !== 'string') throw invalid(field, 'A time is HH:MM, from 00:00 to 23:59.');
+    const s = v.trim();
+    if (s && !TIME_RE.test(s)) throw invalid(field, 'A time is HH:MM, from 00:00 to 23:59.');
+    return s;
+}
+
+const timeNeedsDate = () => invalid('planTime', 'Pick a day before a time.');
 
 const IDEA_FIELDS = {
     note: (v) => text(v, LIMITS.note, 'idea.note'),
@@ -372,6 +411,12 @@ function roleOf(doc, user) {
 
 const collaboratorsOut = (doc) => (doc.collaborators || []).map((c) => ({ user: c.user, role: c.role, addedAt: iso(c.addedAt) }));
 
+// A project made before the content plan has neither field; a time never shows without its day.
+const planOf = (doc) => {
+    const date = doc.planDate || '';
+    return { planDate: date, planTime: date ? doc.planTime || '' : '' };
+};
+
 function projectOut(doc, role) {
     return {
         id: String(doc._id),
@@ -381,6 +426,7 @@ function projectOut(doc, role) {
         stage: doc.stage,
         kind: doc.kind,
         color: doc.color || '',
+        ...planOf(doc),
         metaRev: doc.metaRev || 0,
         idea: { ...IDEA_DEFAULT(), ...(doc.idea || {}) },
         script: partOut(doc, 'script'),
@@ -404,6 +450,7 @@ function summaryOut(doc, role, openComments) {
         stage: doc.stage,
         kind: doc.kind,
         color: doc.color || '',
+        ...planOf(doc),
         score: (doc.idea && doc.idea.score) || 0,
         tags: (doc.idea && doc.idea.tags) || [],
         updatedAt: iso(doc.updatedAt),
@@ -444,6 +491,7 @@ async function ensureIndexes(db) {
     try {
         await db.collection(PROJECTS).createIndex({ owner: 1, updatedAt: -1 });
         await db.collection(PROJECTS).createIndex({ 'collaborators.user': 1, updatedAt: -1 });
+        await db.collection(PROJECTS).createIndex({ owner: 1, planDate: 1 });
         await db.collection(VERSIONS).createIndex({ projectId: 1, at: -1 });
         await db.collection(VERSIONS).createIndex({ owner: 1 });
         await db.collection(VERSIONS).createIndex({ by: 1 });
@@ -492,7 +540,7 @@ async function openCounts(db, ids) {
     return new Map(rows.map((r) => [String(r._id), r.n]));
 }
 
-const SUMMARY_FIELDS = { owner: 1, title: 1, stage: 1, kind: 1, color: 1, 'idea.score': 1, 'idea.tags': 1, updatedAt: 1, createdAt: 1, stats: 1, collaborators: 1 };
+const SUMMARY_FIELDS = { owner: 1, title: 1, stage: 1, kind: 1, color: 1, planDate: 1, planTime: 1, 'idea.score': 1, 'idea.tags': 1, updatedAt: 1, createdAt: 1, stats: 1, collaborators: 1 };
 
 async function listProjects(db, user) {
     await ensureIndexes(db);
@@ -517,6 +565,8 @@ async function createProject(db, user, body) {
         stage: oneOf(b.stage, STAGES, 'stage', 'idea'),
         kind: oneOf(b.kind, KINDS, 'kind', 'video'),
         color: '',
+        planDate: planDate(b.planDate),
+        planTime: planTime(b.planTime),
         metaRev: 0,
         idea: normaliseIdea(b.idea),
         script: { format: 'single', wpm: 150, blocks: [], rev: 0, updatedAt: null, updatedBy: '' },
@@ -528,6 +578,7 @@ async function createProject(db, user, body) {
         video: null,
         stats: { words: 0, blocks: 0, shots: 0, shotsDone: 0, frames: 0, cover: '', mood: 0, moodCover: '' },
     };
+    if (doc.planTime && !doc.planDate) throw timeNeedsDate();
     const n = await db.collection(PROJECTS).countDocuments({ owner: user });
     if (n >= LIMITS.projects) throw overLimit('projects', LIMITS.projects);
     const now = new Date();
@@ -550,6 +601,16 @@ async function patchProject(db, id, user, body) {
     if ('stage' in b) set.stage = oneOf(b.stage, STAGES, 'stage', 'idea');
     if ('kind' in b) set.kind = oneOf(b.kind, KINDS, 'kind', 'video');
     if ('color' in b) set.color = oneOf(b.color, COLORS, 'color', '');
+    if ('planDate' in b) set.planDate = planDate(b.planDate);
+    if ('planTime' in b) set.planTime = planTime(b.planTime);
+    if ('planDate' in b || 'planTime' in b) {
+        // Moving a project to another day keeps its time; taking it off the plan clears it.
+        const date = 'planDate' in set ? set.planDate : doc.planDate || '';
+        if (!date) {
+            if (set.planTime) throw timeNeedsDate();
+            set.planTime = '';
+        }
+    }
     if ('idea' in b) Object.assign(set, ideaPatch(b.idea));
     if ('video' in b) {
         const v = b.video;
@@ -773,13 +834,54 @@ async function deleteComment(db, id, user, cid) {
     return { ok: true };
 }
 
+// ── the content plan's rhythm ───────────────────────────────────────────
+
+// Posts a week for every kind (0 to LIMITS.cadence), and the day the week starts on
+// the calendar: 1 Monday, 0 Sunday. An account that never saved one gets these.
+const PLAN_DEFAULT = () => ({ cadence: Object.fromEntries(KINDS.map((k) => [k, 0])), weekStart: 1, updatedAt: null });
+
+function planOut(doc) {
+    const out = PLAN_DEFAULT();
+    if (!doc) return out;
+    const c = isObj(doc.cadence) ? doc.cadence : {};
+    for (const k of KINDS) if (Number.isInteger(c[k])) out.cadence[k] = c[k];
+    out.weekStart = doc.weekStart === 0 ? 0 : 1;
+    out.updatedAt = iso(doc.updatedAt);
+    return out;
+}
+
+async function getPlan(db, user) {
+    return { plan: planOut(await db.collection(PLANS).findOne({ _id: user })) };
+}
+
+/** PUT: the whole rhythm. A kind left out is 0 a week; a kind we do not know is refused. */
+async function savePlan(db, user, body) {
+    const b = isObj(body) ? body : {};
+    if (!isObj(b.cadence)) throw invalid('cadence', 'cadence is the posts a week for each kind.');
+    for (const k of Object.keys(b.cadence)) {
+        if (!KINDS.includes(k)) throw invalid(`cadence.${k}`, `Posts a week are set for ${KINDS.join(', ')}.`);
+    }
+    const cadence = {};
+    for (const k of KINDS) {
+        const v = b.cadence[k];
+        if (v === undefined || v === null) cadence[k] = 0;
+        else if (!Number.isInteger(v) || v < 0 || v > LIMITS.cadence) throw invalid(`cadence.${k}`, `Posts a week is 0 to ${LIMITS.cadence}.`);
+        else cadence[k] = v;
+    }
+    if (b.weekStart !== 0 && b.weekStart !== 1) throw invalid('weekStart', 'The week starts on Monday (1) or Sunday (0).');
+    const stored = { cadence, weekStart: b.weekStart, updatedAt: new Date() };
+    await db.collection(PLANS).updateOne({ _id: user }, { $set: stored }, { upsert: true });
+    return { plan: planOut(stored) };
+}
+
 module.exports = {
-    PROJECTS, VERSIONS, COMMENTS, STAGES, KINDS, COLORS, BLOCK_KINDS, SHOT_SIZES, SHOT_ANGLES, SHOT_MOVES, ROLES, PARTS, LIMITS, IMAGE_HOSTS,
+    PROJECTS, VERSIONS, COMMENTS, PLANS, STAGES, KINDS, COLORS, BLOCK_KINDS, SHOT_SIZES, SHOT_ANGLES, SHOT_MOVES, ROLES, PARTS, LIMITS, IMAGE_HOSTS,
     MOOD_KINDS, MOOD_PROVIDERS, MOOD_IMAGE_HOSTS, MOOD_PAGE_HOSTS,
     ScriptError,
     ensureIndexes, listProjects, createProject, getProject, patchProject, savePart, deleteProject, ping,
     listVersions, getVersion, saveVersion, setCollaborator, removeCollaborator,
     listComments, addComment, resolveComment, deleteComment,
+    getPlan, savePlan,
     _test: {
         reset() { indexesEnsured = false; accountExists = defaultAccountExists; accountCache.clear(); },
         setAccountCheck(fn) { accountExists = fn || defaultAccountExists; },

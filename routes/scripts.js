@@ -1,13 +1,15 @@
 /**
  * /scripts: plan a video from idea to upload (services/scripts.js; the site's
- * /scripts pages). Every route needs the site's day-long session vouch
- * (X-Points-User / -Signature / -Timestamp, utils/pointsAuth.js resolvePointsUser);
- * without it: 401 { message, code: 'session' }.
+ * /scripts pages), and /script-plan, the posting rhythm of the site's /plan
+ * calendar. Every route needs the site's day-long session vouch
+ * (X-Points-User / -Signature / -Timestamp): a Hive account's, or a warm-up
+ * account's `~handle` (utils/claimedUser.js provenUser, which asks
+ * utils/pointsAuth.js resolvePointsUser first); without it: 401 { message, code: 'session' }.
  *
  *   GET    /scripts                              { mine: [Summary], shared: [Summary] }
- *   POST   /scripts { title, kind?, stage?, idea? }               201 Project
+ *   POST   /scripts { title, kind?, stage?, idea?, planDate?, planTime? }   201 Project
  *   GET    /scripts/:id                          Project
- *   PATCH  /scripts/:id { title?, stage?, kind?, color?, idea?, video? }   Project
+ *   PATCH  /scripts/:id { title?, stage?, kind?, color?, planDate?, planTime?, idea?, video? }   Project
  *   PUT    /scripts/:id/script { rev, format, wpm, blocks }       { rev, updatedAt, updatedBy }
  *   PUT    /scripts/:id/shots  { rev, items }                     (same)
  *   PUT    /scripts/:id/frames { rev, items }                     (same)
@@ -23,6 +25,14 @@
  *   POST   /scripts/:id/comments { target, text }      201 Comment
  *   PATCH  /scripts/:id/comments/:cid { resolved }     Comment
  *   DELETE /scripts/:id/comments/:cid            { ok }
+ *   GET    /script-plan                          { plan }
+ *   PUT    /script-plan { cadence, weekStart }    { plan }
+ *
+ * planDate is '' or 'YYYY-MM-DD', planTime '' or 'HH:MM' (a time needs a date;
+ * planDate '' clears both). Plan = { cadence: { video, short, audio, live }
+ * (posts a week, 0 to 21), weekStart (1 Monday, 0 Sunday), updatedAt }, the
+ * defaults (all 0, Monday, null) until the account saves one. The rhythm is not
+ * under /scripts/: /scripts/plan would be read as a project id.
  *
  * Errors: { message, code } with code session 401, not_found 404 (also for a
  * project the caller has no access to), forbidden 403, invalid 400 (+ field),
@@ -33,14 +43,16 @@
  */
 const express = require('express');
 const { getDb } = require('../utils/db');
-const { resolvePointsUser } = require('../utils/pointsAuth');
+const { provenUser } = require('../utils/claimedUser');
 const scripts = require('../services/scripts');
 
 const router = express.Router();
 const bigJson = express.json({ limit: '1mb' });
 
+// The site sends a warm-up account as its `~handle` (its lib/scriptsApi.js), with
+// that account's own session vouch; the points routes take Hive accounts only.
 async function session(req, res, next) {
-    const user = await resolvePointsUser(req).catch(() => null);
+    const user = await provenUser(req).catch(() => null);
     if (!user) return res.status(401).json({ message: 'Sign in again to use Scripts.', code: 'session' });
     req.scriptsUser = user;
     return next();
@@ -99,6 +111,8 @@ router.get('/scripts/:id/comments', session, handle((db, user, req) => scripts.l
 router.post('/scripts/:id/comments', session, writes, commentLimit, handle((db, user, req) => scripts.addComment(db, req.params.id, user, req.body), 201));
 router.patch('/scripts/:id/comments/:cid', session, writes, handle((db, user, req) => scripts.resolveComment(db, req.params.id, user, req.params.cid, req.body)));
 router.delete('/scripts/:id/comments/:cid', session, writes, handle((db, user, req) => scripts.deleteComment(db, req.params.id, user, req.params.cid)));
+router.get('/script-plan', session, handle((db, user) => scripts.getPlan(db, user)));
+router.put('/script-plan', session, writes, handle((db, user, req) => scripts.savePlan(db, user, req.body)));
 
 router._test = { reset() { for (const w of windows) w.clear(); } };
 

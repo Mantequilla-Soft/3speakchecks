@@ -79,7 +79,7 @@ describe('which requests read from the mirror', () => {
 
   test('personal, money and admin paths do not', async () => {
     for (const path of [
-      '/points', '/points/alice', '/scripts', '/api/my-videos', '/premium/alice', '/user/hidden/alice',
+      '/points', '/points/alice', '/scripts', '/script-plan', '/api/my-videos', '/premium/alice', '/user/hidden/alice',
       '/stories/following', '/podcasts/verified', '/podcasts/subscriptions', '/advertise/inventory',
       '/m/x', '/healthz', '/health/latency', '/analytics/overview', '/gdpr-request/scope',
     ]) expect([path, await get(path)]).toEqual([path, false]);

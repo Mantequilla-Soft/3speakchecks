@@ -58,6 +58,8 @@ const OWNED = [
   { coll: 'script_versions', field: 'by', scope: 'scripts' },
   { coll: 'script_comments', field: 'owner', scope: 'scripts' },
   { coll: 'script_comments', field: 'author', scope: 'scripts' },
+  // The content plan's posting rhythm (posts a week per kind, the week's first day).
+  { coll: 'script_plans', field: '_id', scope: 'scripts' },
   { coll: 'reshares', field: 'username', scope: 'reshares' },
   { coll: 'viewer-tags', field: 'voter', scope: 'viewer-tags' },
   // Continue watching and the short-lived playback sessions (most are anonymous;
