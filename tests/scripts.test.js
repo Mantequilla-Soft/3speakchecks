@@ -332,17 +332,17 @@ describe('GET and PUT /script-plan (the posting rhythm)', () => {
 
   test('an account that never saved one gets the defaults', async () => {
     expect((await api('get', '/script-plan').expect(200)).body).toEqual({
-      plan: { cadence: { video: 0, short: 0, audio: 0, live: 0 }, weekStart: 1, updatedAt: null },
+      plan: { cadence: { video: 0, short: 0, audio: 0, live: 0 }, period: { video: 'week', short: 'week', audio: 'week', live: 'week' }, weekStart: 1, updatedAt: null },
     });
     expect(await plans().countDocuments()).toBe(0);
   });
 
   test('a save is stored under the account and read back; a kind left out is 0; others keep theirs', async () => {
     const saved = (await api('put', '/script-plan').send({ cadence: { video: 2, short: 5, live: 0 }, weekStart: 0, extra: 'x' }).expect(200)).body;
-    expect(saved).toEqual({ plan: { cadence: { video: 2, short: 5, audio: 0, live: 0 }, weekStart: 0, updatedAt: expect.any(String) } });
+    expect(saved).toEqual({ plan: { cadence: { video: 2, short: 5, audio: 0, live: 0 }, period: { video: 'week', short: 'week', audio: 'week', live: 'week' }, weekStart: 0, updatedAt: expect.any(String) } });
     expect((await api('get', '/script-plan').expect(200)).body).toEqual(saved);
     const row = await plans().findOne({ _id: 'badadib' });
-    expect(row).toEqual({ _id: 'badadib', cadence: { video: 2, short: 5, audio: 0, live: 0 }, weekStart: 0, updatedAt: expect.any(Date) });
+    expect(row).toEqual({ _id: 'badadib', cadence: { video: 2, short: 5, audio: 0, live: 0 }, period: { video: 'week', short: 'week', audio: 'week', live: 'week' }, weekStart: 0, updatedAt: expect.any(Date) });
     expect((await api('get', '/script-plan', 'carol').expect(200)).body.plan.updatedAt).toBeNull();
 
     // A second save replaces the first (one row per account).
@@ -351,7 +351,27 @@ describe('GET and PUT /script-plan (the posting rhythm)', () => {
     expect(await plans().countDocuments()).toBe(1);
   });
 
+  test('a kind can count per month instead of per week, with room for more posts', async () => {
+    const body = { cadence: { video: 40, short: 21 }, period: { video: 'month', short: 'week', audio: null }, weekStart: 1 };
+    const saved = (await api('put', '/script-plan').send(body).expect(200)).body.plan;
+    expect(saved).toMatchObject({
+      cadence: { video: 40, short: 21, audio: 0, live: 0 },
+      period: { video: 'month', short: 'week', audio: 'week', live: 'week' },
+    });
+    expect((await api('get', '/script-plan').expect(200)).body.plan.period.video).toBe('month');
+    // Saving without a period puts every kind back to a week.
+    const again = (await api('put', '/script-plan').send({ cadence: { video: 2 }, weekStart: 1 }).expect(200)).body.plan;
+    expect(again.period).toEqual({ video: 'week', short: 'week', audio: 'week', live: 'week' });
+  });
+
   test.each([
+    [{ cadence: { video: 61 }, period: { video: 'month' }, weekStart: 1 }, 'cadence.video'],
+    [{ cadence: { video: 22 }, period: { video: 'week' }, weekStart: 1 }, 'cadence.video'],
+    [{ cadence: { video: 1 }, period: { video: 'year' }, weekStart: 1 }, 'period.video'],
+    [{ cadence: { video: 1 }, period: { video: 'Month' }, weekStart: 1 }, 'period.video'],
+    [{ cadence: { video: 1 }, period: { podcast: 'month' }, weekStart: 1 }, 'period.podcast'],
+    [{ cadence: { video: 1 }, period: 'month', weekStart: 1 }, 'period'],
+    [{ cadence: { video: 1 }, period: ['month'], weekStart: 1 }, 'period'],
     [{ cadence: { video: 22 }, weekStart: 1 }, 'cadence.video'],
     [{ cadence: { short: -1 }, weekStart: 1 }, 'cadence.short'],
     [{ cadence: { audio: 2.5 }, weekStart: 1 }, 'cadence.audio'],
@@ -378,9 +398,9 @@ describe('GET and PUT /script-plan (the posting rhythm)', () => {
   });
 
   test('a stored row with odd values reads back as a valid plan', async () => {
-    await plans().insertOne({ _id: 'badadib', cadence: { video: 3, short: 'x', other: 9 }, weekStart: 5 });
+    await plans().insertOne({ _id: 'badadib', cadence: { video: 3, short: 'x', other: 9 }, period: { video: 'month', short: 'day', x: 'week' }, weekStart: 5 });
     expect((await api('get', '/script-plan').expect(200)).body).toEqual({
-      plan: { cadence: { video: 3, short: 0, audio: 0, live: 0 }, weekStart: 1, updatedAt: null },
+      plan: { cadence: { video: 3, short: 0, audio: 0, live: 0 }, period: { video: 'month', short: 'week', audio: 'week', live: 'week' }, weekStart: 1, updatedAt: null },
     });
   });
 });
