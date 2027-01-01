@@ -2,6 +2,8 @@
  * Scripts (routes/scripts.js over services/scripts.js) against the real test
  * database: projects, the three saved parts with their revs, versions, presence,
  * collaborators and their roles, comments, limits, and what GDPR export/erase do.
+ * Also the content plan: a project's plan day and time, and /script-plan (the
+ * posting rhythm), and warm-up `~handle` accounts signing in.
  */
 jest.mock('../utils/progressVouch', () => ({ proveProgressUser: jest.fn(async (b) => (b && b.signature === 'ok' ? b.user : null)) }));
 jest.mock('../utils/hive', () => ({ ...jest.requireActual('../utils/hive'), hiveRpcCall: jest.fn() }));
@@ -43,6 +45,28 @@ describe('signing in', () => {
     await request(app).get('/scripts').set({ ...as('badadib'), 'X-Points-Signature': 'bad' }).expect(401);
     await request(app).post('/scripts').send({ title: 'x' }).expect(401);
     await request(app).put('/scripts/0123456789abcdef01234567/script').send({ rev: 0 }).expect(401);
+    await request(app).get('/script-plan').expect(401);
+    await request(app).put('/script-plan').send({ cadence: {}, weekStart: 1 }).expect(401);
+  });
+
+  test('a warm-up account comes in as its ~handle with its own vouch', async () => {
+    const p = await create({ title: 'warm-up plan' }, '~mishu');
+    expect(p).toMatchObject({ owner: '~mishu', role: 'owner' });
+    expect((await api('get', '/scripts', '~mishu').expect(200)).body.mine.map((x) => x.id)).toEqual([p.id]);
+    await api('put', '/script-plan', '~mishu').send({ cadence: { short: 3 }, weekStart: 1 }).expect(200);
+    expect((await api('get', '/script-plan', '~mishu').expect(200)).body.plan.cadence.short).toBe(3);
+    await request(app).get('/script-plan').set({ ...as('~mishu'), 'X-Points-Signature': 'bad' }).expect(401);
+  });
+
+  test('the site may send PUT /script-plan with the X-Points-* headers from another origin', async () => {
+    const res = await request(app).options('/script-plan')
+      .set('Origin', 'https://3speak.tv')
+      .set('Access-Control-Request-Method', 'PUT')
+      .set('Access-Control-Request-Headers', 'content-type,x-points-user,x-points-signature,x-points-timestamp')
+      .expect(204);
+    expect(res.headers['access-control-allow-origin']).toBe('*');
+    expect(res.headers['access-control-allow-methods']).toMatch(/PUT/);
+    expect(res.headers['access-control-allow-headers']).toMatch(/x-points-user/);
   });
 });
 
@@ -50,7 +74,7 @@ describe('POST /scripts and GET /scripts/:id', () => {
   test('a new idea gets the defaults', async () => {
     const p = await create({ title: '  How I edit  ' });
     expect(p).toMatchObject({
-      owner: 'badadib', role: 'owner', title: 'How I edit', stage: 'idea', kind: 'video', color: '', metaRev: 0,
+      owner: 'badadib', role: 'owner', title: 'How I edit', stage: 'idea', kind: 'video', color: '', planDate: '', planTime: '', metaRev: 0,
       idea: { note: '', hook: '', titles: [], tags: [], links: [], score: 0 },
       script: { format: 'single', wpm: 150, blocks: [], rev: 0, updatedAt: null, updatedBy: '' },
       shots: { items: [], rev: 0 }, frames: { items: [], rev: 0 }, mood: { items: [], rev: 0 }, collaborators: [], video: null,
@@ -97,6 +121,44 @@ describe('POST /scripts and GET /scripts/:id', () => {
   ])('refuses %j (field %s)', async (body, field) => {
     const res = await api('post', '/scripts').send({ title: 'ok', ...body }).expect(400);
     expect(res.body).toMatchObject({ code: 'invalid', field });
+  });
+
+  test('a new project can be planned for a day, with or without a time', async () => {
+    const p = await create({ planDate: ' 2027-01-15 ', planTime: '18:30' });
+    expect(p).toMatchObject({ planDate: '2027-01-15', planTime: '18:30', metaRev: 0 });
+    expect((await api('get', `/scripts/${p.id}`).expect(200)).body).toMatchObject({ planDate: '2027-01-15', planTime: '18:30' });
+    expect(await create({ planDate: '2028-02-29' })).toMatchObject({ planDate: '2028-02-29', planTime: '' });
+    expect(await create({ planDate: '2000-01-01', planTime: '00:00' })).toMatchObject({ planDate: '2000-01-01', planTime: '00:00' });
+    expect(await create({ planDate: '2100-12-31', planTime: '23:59' })).toMatchObject({ planDate: '2100-12-31', planTime: '23:59' });
+    expect(await create({ planDate: '', planTime: '' })).toMatchObject({ planDate: '', planTime: '' });
+    expect(await create({ planDate: null, planTime: null })).toMatchObject({ planDate: '', planTime: '' });
+  });
+
+  test.each([
+    [{ planDate: '2027-02-30' }, 'planDate'],
+    [{ planDate: '2027-02-29' }, 'planDate'],
+    [{ planDate: '2027-04-31' }, 'planDate'],
+    [{ planDate: '2027-13-01' }, 'planDate'],
+    [{ planDate: '2027-00-10' }, 'planDate'],
+    [{ planDate: '2027-01-00' }, 'planDate'],
+    [{ planDate: '2027-1-5' }, 'planDate'],
+    [{ planDate: '15.01.2027' }, 'planDate'],
+    [{ planDate: '2027-01-15T10:00' }, 'planDate'],
+    [{ planDate: '1999-12-31' }, 'planDate'],
+    [{ planDate: '2101-01-01' }, 'planDate'],
+    [{ planDate: 20270115 }, 'planDate'],
+    [{ planDate: { $gt: '' } }, 'planDate'],
+    [{ planDate: '2027-01-15', planTime: '24:00' }, 'planTime'],
+    [{ planDate: '2027-01-15', planTime: '12:60' }, 'planTime'],
+    [{ planDate: '2027-01-15', planTime: '7:30' }, 'planTime'],
+    [{ planDate: '2027-01-15', planTime: '07:30:00' }, 'planTime'],
+    [{ planDate: '2027-01-15', planTime: 730 }, 'planTime'],
+    [{ planTime: '18:30' }, 'planTime'],
+    [{ planDate: '', planTime: '18:30' }, 'planTime'],
+  ])('refuses the plan %j (field %s)', async (body, field) => {
+    const res = await api('post', '/scripts').send({ title: 'ok', ...body }).expect(400);
+    expect(res.body).toMatchObject({ code: 'invalid', field, message: expect.any(String) });
+    expect(await projects().countDocuments()).toBe(0);
   });
 
   test('a list over its count is a limit, not invalid', async () => {
@@ -147,6 +209,27 @@ describe('GET /scripts', () => {
     expect(res.shared).toEqual([expect.objectContaining({ id: c.id, owner: 'carol', role: 'comment' })]);
     expect((await api('get', '/scripts', 'nobody').expect(200)).body).toEqual({ mine: [], shared: [] });
   });
+
+  test('cards carry the planned day and time, also for projects shared with me', async () => {
+    const a = await create({ title: 'planned', planDate: '2027-01-20', planTime: '09:05' });
+    const b = await create({ title: 'not planned' });
+    const c = await create({ title: 'theirs', planDate: '2027-02-01' }, 'carol');
+    await share(c.id, 'badadib', 'view', 'carol');
+    const res = (await api('get', '/scripts').expect(200)).body;
+    expect(res.mine.find((p) => p.id === a.id)).toMatchObject({ planDate: '2027-01-20', planTime: '09:05' });
+    expect(res.mine.find((p) => p.id === b.id)).toMatchObject({ planDate: '', planTime: '' });
+    expect(res.shared).toEqual([expect.objectContaining({ id: c.id, planDate: '2027-02-01', planTime: '' })]);
+  });
+
+  test('a project from before the content plan shows no date, and a time never shows without its day', async () => {
+    const now = new Date();
+    const { insertedId: old } = await projects().insertOne({ owner: 'badadib', title: 'old', stage: 'idea', kind: 'video', updatedAt: now, createdAt: now });
+    const { insertedId: odd } = await projects().insertOne({ owner: 'badadib', title: 'odd', stage: 'idea', kind: 'video', planDate: '', planTime: '10:00', updatedAt: now, createdAt: now });
+    const mine = (await api('get', '/scripts').expect(200)).body.mine;
+    expect(mine.find((p) => p.id === String(old))).toMatchObject({ planDate: '', planTime: '' });
+    expect(mine.find((p) => p.id === String(odd))).toMatchObject({ planDate: '', planTime: '' });
+    expect((await api('get', `/scripts/${odd}`).expect(200)).body).toMatchObject({ planDate: '', planTime: '' });
+  });
 });
 
 describe('PATCH /scripts/:id', () => {
@@ -182,6 +265,123 @@ describe('PATCH /scripts/:id', () => {
     await api('patch', `/scripts/${p.id}`, 'bob').send({ title: 'x' }).expect(403);
     await api('patch', `/scripts/${p.id}`, 'carol').send({ title: 'by carol' }).expect(200);
     await api('patch', `/scripts/${p.id}`, 'stranger').send({ title: 'x' }).expect(404);
+  });
+});
+
+describe('PATCH /scripts/:id planDate and planTime', () => {
+  const patch = (id, body, user) => api('patch', `/scripts/${id}`, user).send(body);
+
+  test('plan a day, add a time, move the day (the time stays), take it off the plan (both go)', async () => {
+    const p = await create();
+    expect((await patch(p.id, { planDate: '2027-03-10' }).expect(200)).body).toMatchObject({ planDate: '2027-03-10', planTime: '', metaRev: 1 });
+    expect((await patch(p.id, { planTime: '20:15' }).expect(200)).body).toMatchObject({ planDate: '2027-03-10', planTime: '20:15', metaRev: 2 });
+    expect((await patch(p.id, { planDate: '2027-03-12' }).expect(200)).body).toMatchObject({ planDate: '2027-03-12', planTime: '20:15', metaRev: 3 });
+    expect((await patch(p.id, { planDate: '2027-03-13', planTime: '08:00' }).expect(200)).body).toMatchObject({ planDate: '2027-03-13', planTime: '08:00', metaRev: 4 });
+    expect((await patch(p.id, { planTime: '' }).expect(200)).body).toMatchObject({ planDate: '2027-03-13', planTime: '', metaRev: 5 });
+    await patch(p.id, { planTime: '21:00' }).expect(200);
+    const off = (await patch(p.id, { planDate: '' }).expect(200)).body;
+    expect(off).toMatchObject({ planDate: '', planTime: '', metaRev: 7 });
+    const stored = await projects().findOne({ _id: new ObjectId(p.id) });
+    expect(stored).toMatchObject({ planDate: '', planTime: '' });
+    expect((await api('get', '/scripts').expect(200)).body.mine[0]).toMatchObject({ planDate: '', planTime: '' });
+  });
+
+  test('null clears like an empty string', async () => {
+    const p = await create({ planDate: '2027-03-10', planTime: '10:00' });
+    expect((await patch(p.id, { planDate: null }).expect(200)).body).toMatchObject({ planDate: '', planTime: '' });
+  });
+
+  test.each([
+    [{ planDate: '2027-02-30' }, 'planDate'],
+    [{ planDate: '2027/03/10' }, 'planDate'],
+    [{ planDate: '1999-12-31' }, 'planDate'],
+    [{ planDate: 5 }, 'planDate'],
+    [{ planTime: '24:00' }, 'planTime'],
+    [{ planTime: '9:00' }, 'planTime'],
+    [{ planTime: ['10:00'] }, 'planTime'],
+  ])('refuses %j on a planned project', async (body, field) => {
+    const p = await create({ planDate: '2027-03-10', planTime: '10:00' });
+    expect((await patch(p.id, body).expect(400)).body).toMatchObject({ code: 'invalid', field });
+    expect((await api('get', `/scripts/${p.id}`).expect(200)).body).toMatchObject({ planDate: '2027-03-10', planTime: '10:00', metaRev: 0 });
+  });
+
+  test('a time without a day is refused, also when the same patch clears the day', async () => {
+    const p = await create();
+    expect((await patch(p.id, { planTime: '10:00' }).expect(400)).body).toMatchObject({ code: 'invalid', field: 'planTime' });
+    const q = await create({ planDate: '2027-03-10' });
+    expect((await patch(q.id, { planDate: '', planTime: '10:00' }).expect(400)).body).toMatchObject({ code: 'invalid', field: 'planTime' });
+    expect((await api('get', `/scripts/${q.id}`).expect(200)).body).toMatchObject({ planDate: '2027-03-10', metaRev: 0 });
+  });
+
+  test('viewers and commenters cannot plan a project; editors can', async () => {
+    const p = await create();
+    await share(p.id, 'alice', 'view');
+    await share(p.id, 'bob', 'comment');
+    await share(p.id, 'carol', 'edit');
+    expect((await patch(p.id, { planDate: '2027-03-10' }, 'alice').expect(403)).body).toEqual({ message: expect.any(String), code: 'forbidden' });
+    await patch(p.id, { planDate: '2027-03-10', planTime: '10:00' }, 'bob').expect(403);
+    await patch(p.id, { planTime: '' }, 'alice').expect(403);
+    expect((await api('get', `/scripts/${p.id}`).expect(200)).body).toMatchObject({ planDate: '', planTime: '' });
+    expect((await patch(p.id, { planDate: '2027-03-10', planTime: '10:00' }, 'carol').expect(200)).body).toMatchObject({ planDate: '2027-03-10', planTime: '10:00', role: 'edit' });
+    expect((await api('get', '/scripts', 'alice').expect(200)).body.shared[0]).toMatchObject({ planDate: '2027-03-10', planTime: '10:00' });
+  });
+});
+
+describe('GET and PUT /script-plan (the posting rhythm)', () => {
+  const plans = () => db().collection(scripts.PLANS);
+
+  test('an account that never saved one gets the defaults', async () => {
+    expect((await api('get', '/script-plan').expect(200)).body).toEqual({
+      plan: { cadence: { video: 0, short: 0, audio: 0, live: 0 }, weekStart: 1, updatedAt: null },
+    });
+    expect(await plans().countDocuments()).toBe(0);
+  });
+
+  test('a save is stored under the account and read back; a kind left out is 0; others keep theirs', async () => {
+    const saved = (await api('put', '/script-plan').send({ cadence: { video: 2, short: 5, live: 0 }, weekStart: 0, extra: 'x' }).expect(200)).body;
+    expect(saved).toEqual({ plan: { cadence: { video: 2, short: 5, audio: 0, live: 0 }, weekStart: 0, updatedAt: expect.any(String) } });
+    expect((await api('get', '/script-plan').expect(200)).body).toEqual(saved);
+    const row = await plans().findOne({ _id: 'badadib' });
+    expect(row).toEqual({ _id: 'badadib', cadence: { video: 2, short: 5, audio: 0, live: 0 }, weekStart: 0, updatedAt: expect.any(Date) });
+    expect((await api('get', '/script-plan', 'carol').expect(200)).body.plan.updatedAt).toBeNull();
+
+    // A second save replaces the first (one row per account).
+    const next = (await api('put', '/script-plan').send({ cadence: { audio: 21, video: null }, weekStart: 1 }).expect(200)).body;
+    expect(next.plan).toMatchObject({ cadence: { video: 0, short: 0, audio: 21, live: 0 }, weekStart: 1 });
+    expect(await plans().countDocuments()).toBe(1);
+  });
+
+  test.each([
+    [{ cadence: { video: 22 }, weekStart: 1 }, 'cadence.video'],
+    [{ cadence: { short: -1 }, weekStart: 1 }, 'cadence.short'],
+    [{ cadence: { audio: 2.5 }, weekStart: 1 }, 'cadence.audio'],
+    [{ cadence: { live: '3' }, weekStart: 1 }, 'cadence.live'],
+    [{ cadence: { video: 1, podcast: 1 }, weekStart: 1 }, 'cadence.podcast'],
+    [{ cadence: { video: 1 }, weekStart: 2 }, 'weekStart'],
+    [{ cadence: { video: 1 }, weekStart: '1' }, 'weekStart'],
+    [{ cadence: { video: 1 } }, 'weekStart'],
+    [{ weekStart: 1 }, 'cadence'],
+    [{ cadence: [1, 2], weekStart: 1 }, 'cadence'],
+    [{ cadence: 3, weekStart: 1 }, 'cadence'],
+    [[], 'cadence'],
+  ])('refuses %j (field %s)', async (body, field) => {
+    await api('put', '/script-plan').send({ cadence: { video: 1 }, weekStart: 1 }).expect(200);
+    const res = await api('put', '/script-plan').send(body).expect(400);
+    expect(res.body).toMatchObject({ code: 'invalid', field, message: expect.any(String) });
+    expect((await api('get', '/script-plan').expect(200)).body.plan).toMatchObject({ cadence: { video: 1 }, weekStart: 1 });
+  });
+
+  test('a save counts as a write', async () => {
+    for (let i = 0; i < 120; i += 1) await api('put', '/script-plan').send({ cadence: {}, weekStart: 1 }).expect(200);
+    expect((await api('put', '/script-plan').send({ cadence: {}, weekStart: 1 }).expect(429)).body.code).toBe('too_many');
+    await api('get', '/script-plan').expect(200);
+  });
+
+  test('a stored row with odd values reads back as a valid plan', async () => {
+    await plans().insertOne({ _id: 'badadib', cadence: { video: 3, short: 'x', other: 9 }, weekStart: 5 });
+    expect((await api('get', '/script-plan').expect(200)).body).toEqual({
+      plan: { cadence: { video: 3, short: 0, audio: 0, live: 0 }, weekStart: 1, updatedAt: null },
+    });
   });
 });
 
@@ -640,7 +840,7 @@ describe('when something breaks', () => {
     await scripts.ensureIndexes(bad);
     expect(console.error).toHaveBeenCalledWith('[scripts] index setup failed:', 'no');
     await scripts.ensureIndexes(db());
-    expect((await projects().indexes()).map((i) => i.name)).toEqual(expect.arrayContaining(['owner_1_updatedAt_-1', 'collaborators.user_1_updatedAt_-1']));
+    expect((await projects().indexes()).map((i) => i.name)).toEqual(expect.arrayContaining(['owner_1_updatedAt_-1', 'collaborators.user_1_updatedAt_-1', 'owner_1_planDate_1']));
   });
 });
 
@@ -656,6 +856,8 @@ describe('GDPR', () => {
     await api('post', `/scripts/${theirs.id}/comments`, 'alice').send({ target: { kind: 'project' }, text: 'alice on carol' }).expect(201);
     await api('post', `/scripts/${theirs.id}/comments`, 'carol').send({ target: { kind: 'project' }, text: 'carol on carol' }).expect(201);
     await api('post', `/scripts/${theirs.id}/ping`, 'alice').send({ part: 'script' }).expect(200);
+    await api('put', '/script-plan', 'alice').send({ cadence: { video: 2 }, weekStart: 0 }).expect(200);
+    await api('put', '/script-plan', 'carol').send({ cadence: { short: 4 }, weekStart: 1 }).expect(200);
     return { own, theirs };
   }
 
@@ -666,17 +868,20 @@ describe('GDPR', () => {
     expect(ids).toEqual([own.id, theirs.id].sort());
     expect(out.data.script_versions).toHaveLength(2);
     expect(out.data.script_comments.map((c) => c.text).sort()).toEqual(['alice on carol', 'carol on alice']);
+    expect(out.data.script_plans).toEqual([expect.objectContaining({ _id: 'alice', cadence: { video: 2, short: 0, audio: 0, live: 0 }, weekStart: 0 })]);
   });
 
   test('erase: her projects go with their versions and comments; in others she is taken off', async () => {
     const { own, theirs } = await world();
     const res = await gdpr.deleteUser(db(), 'alice', { dryRun: false });
-    expect(res.breakdown).toMatchObject({ script_projects: 3, script_versions: 2, script_comments: 2 });
+    expect(res.breakdown).toMatchObject({ script_projects: 3, script_versions: 2, script_comments: 2, script_plans: 1 });
     expect(await projects().findOne({ _id: new ObjectId(own.id) })).toBeNull();
     const left = await projects().findOne({ _id: new ObjectId(theirs.id) });
     expect(left.collaborators).toEqual([]);
     expect(left.here).toEqual([]);
     expect(await comments().find({}).map((c) => c.text).toArray()).toEqual(['carol on carol']);
     expect(await versions().countDocuments({})).toBe(0);
+    expect(await db().collection(scripts.PLANS).find({}).map((p) => p._id).toArray()).toEqual(['carol']);
+    expect((await api('get', '/script-plan', 'alice').expect(200)).body.plan.updatedAt).toBeNull();
   });
 });
