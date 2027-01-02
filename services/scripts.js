@@ -70,7 +70,7 @@ const LIMITS = {
     moods: 200, moodNote: 1000, sourceTitle: 200, credit: 200, license: 80, palette: 6, imageSide: 20000,
     collaborators: 10, projects: 500, comments: 2000, comment: 2000, versionLabel: 80,
     keepVersions: 60, keepNamedVersions: 30,
-    cadence: 21, planFirstDay: '2000-01-01', planLastDay: '2100-12-31',
+    cadence: 21, cadenceMonth: 60, planFirstDay: '2000-01-01', planLastDay: '2100-12-31',
 };
 const SNAPSHOT_EVERY_MS = 15 * 60 * 1000;
 const HERE_MS = 45 * 1000;
@@ -836,15 +836,27 @@ async function deleteComment(db, id, user, cid) {
 
 // ── the content plan's rhythm ───────────────────────────────────────────
 
-// Posts a week for every kind (0 to LIMITS.cadence), and the day the week starts on
-// the calendar: 1 Monday, 0 Sunday. An account that never saved one gets these.
-const PLAN_DEFAULT = () => ({ cadence: Object.fromEntries(KINDS.map((k) => [k, 0])), weekStart: 1, updatedAt: null });
+// Posts per period for every kind, the period per kind ('week', 0 to
+// LIMITS.cadence, or 'month', 0 to LIMITS.cadenceMonth), and the day the week
+// starts on the calendar: 1 Monday, 0 Sunday. An account that never saved one
+// gets these; a rhythm saved before periods existed reads as every kind a week.
+const PERIODS = ['week', 'month'];
+const PLAN_DEFAULT = () => ({
+    cadence: Object.fromEntries(KINDS.map((k) => [k, 0])),
+    period: Object.fromEntries(KINDS.map((k) => [k, 'week'])),
+    weekStart: 1,
+    updatedAt: null,
+});
 
 function planOut(doc) {
     const out = PLAN_DEFAULT();
     if (!doc) return out;
     const c = isObj(doc.cadence) ? doc.cadence : {};
-    for (const k of KINDS) if (Number.isInteger(c[k])) out.cadence[k] = c[k];
+    const p = isObj(doc.period) ? doc.period : {};
+    for (const k of KINDS) {
+        if (Number.isInteger(c[k])) out.cadence[k] = c[k];
+        if (PERIODS.includes(p[k])) out.period[k] = p[k];
+    }
     out.weekStart = doc.weekStart === 0 ? 0 : 1;
     out.updatedAt = iso(doc.updatedAt);
     return out;
@@ -854,28 +866,44 @@ async function getPlan(db, user) {
     return { plan: planOut(await db.collection(PLANS).findOne({ _id: user })) };
 }
 
-/** PUT: the whole rhythm. A kind left out is 0 a week; a kind we do not know is refused. */
+/**
+ * PUT: the whole rhythm. A kind left out is 0, and a week; a kind we do not
+ * know is refused. `period` is optional (every kind a week without it).
+ */
 async function savePlan(db, user, body) {
     const b = isObj(body) ? body : {};
-    if (!isObj(b.cadence)) throw invalid('cadence', 'cadence is the posts a week for each kind.');
+    if (!isObj(b.cadence)) throw invalid('cadence', 'cadence is the posts per week or month for each kind.');
     for (const k of Object.keys(b.cadence)) {
-        if (!KINDS.includes(k)) throw invalid(`cadence.${k}`, `Posts a week are set for ${KINDS.join(', ')}.`);
+        if (!KINDS.includes(k)) throw invalid(`cadence.${k}`, `Posts are set for ${KINDS.join(', ')}.`);
+    }
+    if (b.period !== undefined && b.period !== null && !isObj(b.period)) throw invalid('period', 'period is week or month for each kind.');
+    const p = isObj(b.period) ? b.period : {};
+    const period = {};
+    for (const k of Object.keys(p)) {
+        if (!KINDS.includes(k)) throw invalid(`period.${k}`, `A period is set for ${KINDS.join(', ')}.`);
+    }
+    for (const k of KINDS) {
+        const v = p[k];
+        if (v === undefined || v === null) period[k] = 'week';
+        else if (!PERIODS.includes(v)) throw invalid(`period.${k}`, 'The period is week or month.');
+        else period[k] = v;
     }
     const cadence = {};
     for (const k of KINDS) {
         const v = b.cadence[k];
+        const max = period[k] === 'month' ? LIMITS.cadenceMonth : LIMITS.cadence;
         if (v === undefined || v === null) cadence[k] = 0;
-        else if (!Number.isInteger(v) || v < 0 || v > LIMITS.cadence) throw invalid(`cadence.${k}`, `Posts a week is 0 to ${LIMITS.cadence}.`);
+        else if (!Number.isInteger(v) || v < 0 || v > max) throw invalid(`cadence.${k}`, `Posts a ${period[k]} is 0 to ${max}.`);
         else cadence[k] = v;
     }
     if (b.weekStart !== 0 && b.weekStart !== 1) throw invalid('weekStart', 'The week starts on Monday (1) or Sunday (0).');
-    const stored = { cadence, weekStart: b.weekStart, updatedAt: new Date() };
+    const stored = { cadence, period, weekStart: b.weekStart, updatedAt: new Date() };
     await db.collection(PLANS).updateOne({ _id: user }, { $set: stored }, { upsert: true });
     return { plan: planOut(stored) };
 }
 
 module.exports = {
-    PROJECTS, VERSIONS, COMMENTS, PLANS, STAGES, KINDS, COLORS, BLOCK_KINDS, SHOT_SIZES, SHOT_ANGLES, SHOT_MOVES, ROLES, PARTS, LIMITS, IMAGE_HOSTS,
+    PROJECTS, VERSIONS, COMMENTS, PLANS, PERIODS, STAGES, KINDS, COLORS, BLOCK_KINDS, SHOT_SIZES, SHOT_ANGLES, SHOT_MOVES, ROLES, PARTS, LIMITS, IMAGE_HOSTS,
     MOOD_KINDS, MOOD_PROVIDERS, MOOD_IMAGE_HOSTS, MOOD_PAGE_HOSTS,
     ScriptError,
     ensureIndexes, listProjects, createProject, getProject, patchProject, savePart, deleteProject, ping,

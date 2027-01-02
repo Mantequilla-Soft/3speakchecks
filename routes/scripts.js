@@ -26,12 +26,13 @@
  *   PATCH  /scripts/:id/comments/:cid { resolved }     Comment
  *   DELETE /scripts/:id/comments/:cid            { ok }
  *   GET    /script-plan                          { plan }
- *   PUT    /script-plan { cadence, weekStart }    { plan }
+ *   PUT    /script-plan { cadence, period?, weekStart }    { plan }
  *
  * planDate is '' or 'YYYY-MM-DD', planTime '' or 'HH:MM' (a time needs a date;
  * planDate '' clears both). Plan = { cadence: { video, short, audio, live }
- * (posts a week, 0 to 21), weekStart (1 Monday, 0 Sunday), updatedAt }, the
- * defaults (all 0, Monday, null) until the account saves one. The rhythm is not
+ * (posts per period), period: { video, ... } ('week', 0 to 21, or 'month', 0
+ * to 60; 'week' when left out), weekStart (1 Monday, 0 Sunday), updatedAt },
+ * the defaults (all 0, every kind a week, Monday, null) until the account saves one. The rhythm is not
  * under /scripts/: /scripts/plan would be read as a project id.
  *
  * Errors: { message, code } with code session 401, not_found 404 (also for a
